@@ -1,0 +1,31 @@
+[package]
+name = "latency-backend"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93.1"
+license = "AGPL-3.0"
+description = "Fixed-response HTTP/1.1 backend for the Sōzu latency benchmark (bench/latency/PLAN.md §3)"
+publish = false
+
+# Its own workspace root, so it is not a member of the Sōzu workspace above
+# it: `cargo build` at the repository root ignores it, and building here does
+# not pull in the root workspace's lockfile or members.
+[workspace]
+
+[dependencies]
+anyhow = "1.0.104"
+mio = { version = "1.2.4", features = ["os-poll", "net"] }
+slab = "0.4.12"
+socket2 = { version = "0.6.5", features = ["all"] }
+thiserror = "2.0.21"
+
+# A worker that panics (a failed `debug_assert!` in a debug build) must take
+# the whole server down, so a broken backend fails a benchmark loudly instead
+# of silently serving with fewer threads. Cargo ignores this for test builds.
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
