@@ -26,9 +26,14 @@ Phase 1 covers HTTP/1.1 and HTTPS (HTTP/1.1 over TLS 1.3), on one machine.
   each one from when it was *scheduled*, which corrects for coordinated omission.
 - One tool covers HTTP/1.1 and HTTP/2 (`--http2`, `-p`), so phase 2 numbers stay
   comparable with phase 1.
-- `--output-format json` reports latency and time-to-first-byte percentiles up to
-  p99.99, plus status-code and error breakdowns. `--output-format csv` writes one
-  line per request if full histograms are ever needed.
+- `--output-format csv` writes one row per successful request (columns
+  `request-start`, `DNS`, `DNS+dialup`, `Response-delay`, `request-duration`,
+  `bytes`, `status`), so `analyze.py` can drop the warm-up and compute any
+  percentile from the full distribution. Failed requests (connect refused, reset,
+  timeout) get no row; they are counted as the shortfall between the scheduled
+  requests and the rows in the measured window. `--output-format json` (fixed
+  percentiles up to p99.99, status-code and error breakdowns) is used for the
+  smoke test and the ceiling measurement.
 - `--disable-keepalive` covers the no-keep-alive scenario; `--connect-to` maps a
   hostname to `127.0.0.1` so SNI works without editing `/etc/hosts`.
 
@@ -40,8 +45,10 @@ Caveats to handle:
 - A scheduled request can only leave when one of the `-c` connections is free, so
   `-c` needs headroom at high rates (the wait is counted as latency, but the
   achieved rate drops).
-- Percentiles are a fixed set rather than a full HdrHistogram; that is enough for
-  the charts.
+- oha has no warm-up option, and each `-c` connection is opened by its first
+  request, so connection (and TLS) setup lands in the first requests of a run.
+  A step is therefore one 70 s run whose first 10 s of rows are discarded (§4),
+  not a separate warm-up process followed by a fresh measured one.
 
 ## 3. Test bed
 
@@ -71,6 +78,10 @@ and adds no variable latency:
   headers and `Content-Length`;
 - keep-alive supported; multi-threaded, pinned to its two cores.
 
+#34 asks for load balancing over several backends so the backend is never the
+limit. Phase 1 uses one backend process instead: load-balancing cost is not
+measured, and the backend-headroom check in §6 stands in for that requirement.
+
 ### Making the proxies comparable
 
 | Setting | Sōzu | HAProxy | nginx | Traefik |
@@ -80,6 +91,16 @@ and adds no variable latency:
 | Access logs | off | off | `access_log off` | off (default) |
 | Backend keep-alive | per client session (see below) | `http-reuse safe` | `upstream keepalive` + `proxy_http_version 1.1` + empty `Connection` header | pooled by default |
 | TLS | ECDSA P-256 certificate, TLS 1.3 only, same certificate for all |
+| TLS session resumption | off: `send_tls13_tickets = 0` | `no-tls-tickets` + `tune.ssl.cachesize 0` | `ssl_session_tickets off` + `ssl_session_cache off` | `disableSessionTickets` TLS option (Traefik ≥ 3.4) |
+
+Resumption is off so that S6 measures a full handshake on every connection:
+oha shares one rustls client config, with its resumption cache, across all
+connections, and the proxies' defaults differ (stateless tickets for HAProxy,
+nginx and Traefik; a small stateful cache for Sōzu). Traefik is pinned to 3.4
+or later, the first release with `disableSessionTickets`.
+
+The configs follow each project's own tuning guidance and are published with
+the results, so a mistuned proxy can be spotted and corrected.
 
 Known differences, reported rather than hidden:
 
@@ -92,6 +113,10 @@ Known differences, reported rather than hidden:
 - **Single machine.** Client, proxy and backend share L3 cache and memory bandwidth,
   so absolute numbers are optimistic. Comparisons between proxies stay fair; the
   two-machine runs in phase 2 address this.
+- **Packaging.** The other proxies run in containers (`--network host`, no limits
+  beyond `--cpuset-cpus`) and Sōzu does not; one S1 sweep of Sōzu in a container
+  measures the difference, which is treated as negligible if it stays within
+  the 10% repetition spread of §6.
 
 Every version, image digest and a hash of every config file are recorded with the
 results.
@@ -100,27 +125,39 @@ results.
 
 | # | Scenario | What varies | Fixed |
 |---|---|---|---|
-| S1 | **Rate sweep** (the main curve) | Rate, in steps, until errors appear or p99 exceeds 10× the baseline | 64 connections, 1 KiB body, keep-alive |
+| S1 | **Rate sweep** (the main curve) | Rate, in steps, until the achieved rate falls below 99% of the target or p99 exceeds 10× the baseline | 64 connections, 1 KiB body, keep-alive |
 | S2 | Connection count | 16 / 256 / 4,096 / 16,384 connections | Moderate rate (about half of S1's knee), 1 KiB |
 | S3 | Response size | 0 B / 1 KiB / 100 KiB / 1 MiB | Moderate rate, 64 connections |
 | S4 | No keep-alive | Rate sweep with `--disable-keepalive` | 1 KiB |
 | S5 | HTTPS, kept-alive | S1 over TLS 1.3 | ECDSA P-256 |
-| S6 | HTTPS, new handshake per request | Rate sweep with `--disable-keepalive` over TLS | ECDSA P-256 |
+| S6 | HTTPS, full handshake per request | Rate sweep with `--disable-keepalive` over TLS | ECDSA P-256 |
 
 The S1 step sizes are set from a first coarse pass per proxy, then refined around
 the knee.
 
 For every step:
 
-- 10 s warm-up (discarded), then 60 s measured, repeated 3 times;
+- one 70 s run, of which the first 10 s are warm-up: their rows are dropped and
+  the remaining 60 s are measured; repeated 3 times;
 - the order of the proxies is shuffled between repetitions, so heat and background
   noise don't always fall on the same one;
 - the oha invocation is
-  `oha -z 60s -c <conns> -q <rate> --latency-correction --no-tui --output-format json [--disable-keepalive] [--connect-to ...] <url>`.
+  `oha -z 70s -w -c <conns> -q <rate> --latency-correction --no-tui --output-format csv [--disable-keepalive] [--connect-to ...] <url>`;
+  `-w` (`--wait-ongoing-requests-after-deadline`) lets the requests still in
+  flight at 70 s finish, so oha does not abort them and they do not land in the
+  failure shortfall.
 
-Recorded per step: p50 / p90 / p99 / p99.9 / max latency, time to first byte,
-target vs achieved rate, errors and non-200 responses, proxy CPU and RSS sampled
-from `/proc`, client CPU.
+Plotted per step: the median of the 3 repetitions, with min and max as error
+bars.
+
+Recorded per step: p50 / p90 / p99 / p99.9 / max latency (`request-duration`),
+time to first byte (`Response-delay`), target vs achieved rate, failed requests
+(scheduled − rows, rate × 60 s scheduled) and non-200 responses, proxy CPU and
+RSS sampled from `/proc`, client CPU.
+
+TTFB is measured from the actual send, not the scheduled time, so unlike latency
+it is not corrected for coordinated omission; it is reported as a secondary
+metric.
 
 ## 5. Layout
 
@@ -141,28 +178,32 @@ bench/latency/
 ```
 
 `run.py` and `analyze.py` use only the Python standard library (charts may need one
-plotting dependency, kept out of `run.py`) and are run with `python3 -I`, like the
-existing CI scripts.
+plotting dependency, kept out of `run.py`) and are run with `python3 -I`.
 
 ## 6. Validity checks (built into `run.py`)
 
 A step is marked **invalid** and excluded from the curves when any of these fails:
 
-- **Client headroom:** client CPU under 70%, and achieved rate ≥ 99% of the target.
-- **Backend headroom:** the direct-to-backend baseline must sustain a higher rate
-  than any proxy at the same settings.
-- **Correctness:** every response has the expected status and body size (from oha's
-  status-code and size statistics).
+- **Client headroom:** client CPU under 70% of its cpuset (3 cores, so 210% of
+  one core), and achieved rate ≥ 99% of the target.
+- **Backend headroom:** the baseline's knee rate must be above every proxy's knee
+  at the same settings.
+- **Correctness:** every row has the expected `status` and `bytes` (csv columns).
+  Failed requests, which have no row, are caught by the achieved-rate check.
 - **Sample count:** p99.9 is reported only when the step has at least 100,000
   measured requests.
 
-A step is shown **with a warning** when the spread between its 3 repetitions is
-over 10%.
+A step is shown **with a warning** when the spread of its p99 between the 3
+repetitions, (max − min) / median, is over 10%.
 
 ## 7. Milestones
 
 1. **Setup.** Backend server, the four proxy configs, `images.lock`, and a smoke
-   test: one low-rate step per proxy that checks status codes and body sizes.
+   test: one low-rate step per proxy that checks status codes and body sizes,
+   and an `openssl s_client -sess_out` / `-sess_in` pair per proxy that confirms
+   TLS resumption is refused. Confirm the pinned oha's csv header is
+   `request-start`, …, `Response-delay`, `request-duration`, `bytes`, `status`,
+   as §2 and §4 assume.
    Measure oha's ceiling against the backend directly. Cross-check one S1 sweep on
    the baseline with wrk2; p50 and p99 should agree within 10%.
 2. **S1 for all four proxies plus the baseline.** First real curves. Review the
@@ -176,13 +217,3 @@ over 10%.
    - two machines, on the `sozu-bench` CI runners;
    - an optional CI job that flags regressions;
    - Envoy and Caddy.
-
-## 8. Risks
-
-| Risk | Mitigation |
-|---|---|
-| oha's client cost limits the reachable rate | Measure its ceiling first; give it 3 cores; client checks in §6 |
-| Results depend on proxy tuning we get wrong | Configs reviewed against each project's own tuning guidance; configs published with results |
-| Single-machine contention | Strict CPU pinning, idle SMT siblings; two-machine runs later |
-| Noise between runs | 3 repetitions, shuffled order, warning above 10% spread |
-| Container overhead | `--network host` and no CPU limits beyond `--cpuset-cpus`; Sōzu-in-container can be run once to confirm the difference is negligible |
