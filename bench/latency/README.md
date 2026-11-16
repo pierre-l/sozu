@@ -5,7 +5,7 @@ against a direct-to-backend baseline. It is meant to answer the comparison asked
 [sozu-proxy/sozu#34](https://github.com/sozu-proxy/sozu/issues/34).
 
 - **Plan:** [`PLAN.md`](PLAN.md): goals, method, scenarios, validity checks and milestones.
-- **Status:** planning. No tooling or results yet; milestone 1 (backend, proxy configs, smoke test) is next.
+- **Status:** planning. No tooling or results yet; milestone 1 (the backend server) is next.
 
 How to run the benchmark will be documented here once `run.py` exists.
 

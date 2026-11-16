@@ -198,20 +198,50 @@ repetitions, (max − min) / median, is over 10%.
 
 ## 7. Milestones
 
-1. **Setup.** Backend server, the four proxy configs, `images.lock`, and a smoke
-   test: one low-rate step per proxy that checks status codes and body sizes,
-   and an `openssl s_client -sess_out` / `-sess_in` pair per proxy that confirms
-   TLS resumption is refused. Confirm the pinned oha's csv header is
-   `request-start`, …, `Response-delay`, `request-duration`, `bytes`, `status`,
-   as §2 and §4 assume.
-   Measure oha's ceiling against the backend directly. Cross-check one S1 sweep on
-   the baseline with wrk2; p50 and p99 should agree within 10%.
-2. **S1 for all four proxies plus the baseline.** First real curves. Review the
+Each milestone is one reviewable change with its own exit criterion. Milestones
+1–4 involve no proxy: they validate the measurement chain first, because if oha
+behaves differently from what §2 and §4 assume, the scenarios and checks change
+before any proxy config is written.
+
+1. **Backend.** The fixed-response server in `backend/` (§3).
+   *Done when* each endpoint returns the expected status, headers and body size,
+   and a short oha run against it shows it is not the limit.
+2. **`run.py` skeleton, baseline only.** Read the SMT sibling pairs from `lscpu -e`,
+   check the governor and boost state, record the environment, start and stop the
+   backend, run one oha step and write `results/<run-id>/`.
+   *Done when* one baseline step produces a complete result directory.
+3. **Client.** Confirm the pinned oha's csv header is `request-start`, …,
+   `Response-delay`, `request-duration`, `bytes`, `status`, as §2 and §4 assume.
+   Check the failure accounting (scheduled − rows, with `-w`) on a run pushed past
+   the backend's capacity. Measure oha's ceiling against the backend directly.
+   Add the client-headroom checks of §6.
+   *Done when* the ceiling is known and every assumption about oha is confirmed,
+   or this plan is corrected.
+4. **wrk2 cross-check.** One S1 sweep on the baseline with wrk2.
+   *Done when* p50 and p99 agree with oha within 10%.
+5. **Sōzu and HAProxy over HTTP.** Their configs, `images.lock` with the HAProxy
+   image, and the smoke test: one low-rate step per proxy that checks status codes
+   and body sizes. Two proxies settle the harness before it is repeated four times.
+   *Done when* both pass the smoke test.
+6. **nginx and Traefik over HTTP.** Their configs and image pins.
+   *Done when* all four pass the smoke test.
+7. **`analyze.py`.** Drop the warm-up rows, compute the percentiles, take the
+   median of the 3 repetitions with min and max, apply the spread warning and the
+   p99.9 sample threshold of §6. It only needs result directories, so it can be
+   built from those of milestones 2–3, alongside milestones 5–6.
+   *Done when* it turns a result directory into the summary CSV and the charts.
+8. **S1 for all four proxies plus the baseline.** First real curves. Review the
    method together before going further.
-3. **S2–S4**, then **S5–S6**.
-4. **Report.** Charts (p99 vs rate per proxy, percentile spectrum at a few rates)
-   and a write-up of the method, usable as a reply on #34.
-5. **Later phases:**
+9. **S2–S4.**
+10. **Report on HTTP.** Charts (p99 vs rate per proxy, percentile spectrum at a few
+    rates) and a write-up of the method, usable as a reply on #34.
+11. **TLS.** One ECDSA P-256 certificate shared by all four proxies, TLS 1.3 only,
+    resumption off (§3), checked with an `openssl s_client -sess_out` / `-sess_in`
+    pair per proxy. Then S5–S6, added to the report. #34 does not ask for TLS, so
+    the HTTP report does not wait for it; it stays in phase 1 because phase 2's
+    HTTP/2 is negotiated over TLS (ALPN).
+    *Done when* every proxy refuses resumption and S5–S6 are in the report.
+12. **Later phases:**
    - HTTP/2 on the client side (`--http2`), then backend H2;
    - scaling with more workers / threads;
    - two machines, on the `sozu-bench` CI runners;
