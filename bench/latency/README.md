@@ -15,6 +15,36 @@ against a direct-to-backend baseline. It is meant to answer the comparison asked
   Next: milestone 5 (Sōzu and HAProxy over HTTP). No
   published results yet.
 
+## Benchmark host
+
+[`setup-host.sh`](setup-host.sh) prepares a dedicated Debian or Ubuntu machine
+with at least 7 physical cores: it installs Docker, the build tools and Rust,
+and keeps everything but the benchmark off the CPUs `run.py` uses for the
+proxy, backend and client.
+
+```bash
+sudo ./setup-host.sh --dry-run   # what it would do
+sudo ./setup-host.sh             # then reboot, for the kernel parameters
+./setup-host.sh --check          # the host's state, no root needed
+bench-run python3 -I run.py ...  # run.py, its backend and its containers in bench.slice
+```
+
+It isolates with cgroup cpusets, not `isolcpus`, whose CPUs get no load
+balancing: systemd confines `init.scope`, `system.slice` and `user.slice` to
+the OS CPUs, the benchmark runs in `bench.slice` (Docker's `cgroup-parent`, and
+the `bench-run` wrapper), `irqaffinity=` and `rcu_nocbs=` keep interrupts and
+RCU callbacks off the benchmark CPUs, and a boot unit sets the governor and
+boost, PID 1's and unbound kernel threads' affinity, and the workqueue mask. It
+disables irqbalance, tuned, power-profiles-daemon and auto-cpufreq, which would
+undo part of it. `--uninstall` reverts it.
+
+Tested on a Ryzen 7 7700X (Ubuntu 26.04, kernel 7.0): after a reboot, no
+user-space task and only two ACPI kernel threads are allowed on the benchmark
+CPUs; the device interrupts left there are NVMe queues, one per CPU, which fire
+only for disk I/O issued from that CPU. A baseline step at 50,000 req/s (1 KiB,
+64 connections) had p99 0.29 ms, p99.9 0.33 ms and max 0.6 ms, against 0.89,
+2.40 and 6.2 ms on the desktop test bed of [`CLIENT.md`](CLIENT.md).
+
 ## Running
 
 `run.py` uses only the Python standard library. As it stands it runs steps
