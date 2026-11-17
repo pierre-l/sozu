@@ -1,0 +1,5 @@
+# Container images of the latency benchmark (PLAN.md §2, §5), pinned by digest.
+# One image per line: <name> <reference>. The reference must carry an
+# `@sha256:` digest; the tag before it is only there for the reader, Docker
+# resolves the image by its digest alone. run.py reads this file.
+oha ghcr.io/hatoo/oha:1.17.0@sha256:9e8cd7468794d692acda410de42738aa1d2fa0268a5c56d1d58581874ee2b0eb
