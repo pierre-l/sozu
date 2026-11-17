@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Runner of the latency benchmark (PLAN.md §3, §4, §6).
 
-Milestone 2 skeleton: it checks the test bed, records the environment, starts
-the backend pinned to its cores, runs one oha step against it directly (the
-baseline) and writes everything to ``results/<run-id>/``. Proxies, scenarios,
-the client checks and the analysis come in later milestones.
+Milestones 2 and 3: it checks the test bed, records the environment, starts
+the backend pinned to its cores, runs one oha step per target rate against it
+directly (the baseline), samples the client's and the backend's CPU over the measured
+window, applies the client-headroom checks of PLAN.md §6 and writes everything
+to ``results/<run-id>/``. Proxies, scenarios, the other checks and the
+analysis come in later milestones.
 
 Standard library only; run it with ``python3 -I run.py``. Every function that
 touches the system (sysfs, subprocesses, the clock) is kept small, so the
@@ -18,6 +20,7 @@ import argparse
 import contextlib
 import dataclasses
 import datetime
+import gzip
 import hashlib
 import json
 import os
@@ -33,7 +36,7 @@ import sys
 import time
 import tomllib
 from pathlib import Path
-from typing import Iterator, Sequence
+from typing import Callable, Iterable, Iterator, Sequence
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parent.parent
@@ -73,6 +76,34 @@ STEP_GRACE_S = 120
 # docker client is still alive, and how often (see stop_container).
 CONTAINER_STOP_TIMEOUT_S = 15.0
 CONTAINER_STOP_POLL_S = 0.2
+# How long to wait for a step's container to have a process, and how often to
+# ask the daemon, before its CPU is given up as unmeasured.
+CONTAINER_START_TIMEOUT_S = 30.0
+CONTAINER_START_POLL_S = 0.05
+
+# The header of oha's csv (oha 1.17.0, `print_csv` in src/printer.rs), as
+# PLAN.md §2 and §4 assume it. `request-start` is when the request was
+# actually sent, in seconds since oha's start; `request-duration` runs from
+# its scheduled time with --latency-correction; `Response-delay` (TTFB) from
+# the actual send. Only successful requests get a row.
+OHA_CSV_HEADER = "request-start,DNS,DNS+dialup,Response-delay,request-duration,bytes,status"
+# oha.csv is gzipped once the step is over (about 3.5 times smaller); level 1
+# is the fastest and only a few percent larger than the default level 6.
+CSV_GZIP_LEVEL = 1
+
+# PLAN.md §6, client headroom: the client's CPU over the measured window must
+# stay under this share of its cpuset, and the achieved rate must reach this
+# share of the target.
+CLIENT_CPU_MAX_SHARE = 0.70
+ACHIEVED_RATE_MIN_SHARE = 0.99
+# The client's and backend's CPU are sampled once a second from the start of
+# the oha container. The CPU window runs from the end of the warm-up to one
+# second before the step's end, so its last sample cannot race oha's exit
+# (after which the container's cgroup is gone).
+SAMPLE_INTERVAL_S = 1
+CPU_WINDOW_END_MARGIN_S = 1
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+PROC = Path("/proc")
 
 GOVERNOR_REQUIRED = "performance"
 
@@ -344,6 +375,259 @@ def plan_nofile(soft: int, hard: int, required: int) -> int:
 
 
 # --------------------------------------------------------------------------
+# CPU accounting (PLAN.md §4 "client CPU", §6 client headroom)
+
+
+def parse_cgroup_cpu_stat(text: str) -> dict[str, int]:
+    """cgroup v2 ``cpu.stat``: ``<key> <value>`` lines, in microseconds."""
+    stat = {}
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[1].isdigit():
+            stat[fields[0]] = int(fields[1])
+    for key in ("usage_usec", "user_usec", "system_usec"):
+        if key not in stat:
+            raise BenchError(f"cpu.stat has no {key}: {text!r}")
+    return stat
+
+
+def parse_proc_cgroup(text: str) -> str:
+    """The cgroup v2 path in ``/proc/<pid>/cgroup`` (its ``0::<path>`` line)."""
+    for line in text.splitlines():
+        if line.startswith("0::"):
+            return line[3:].strip()
+    raise BenchError(f"no cgroup v2 entry in /proc/<pid>/cgroup (cgroup v1?): {text!r}")
+
+
+def parse_proc_pid_stat(text: str, clock_ticks: int) -> int:
+    """User plus system CPU of a process, all threads, in microseconds.
+
+    ``/proc/<pid>/stat`` fields 14 and 15 (utime, stime) are in clock ticks;
+    the command name (field 2) can hold spaces and parentheses, so fields are
+    counted from its last ``)``.
+    """
+    try:
+        after_comm = text[text.rindex(")") + 1 :].split()
+        utime, stime = int(after_comm[11]), int(after_comm[12])
+    except (ValueError, IndexError):
+        raise BenchError(f"unexpected /proc/<pid>/stat: {text!r}") from None
+    return (utime + stime) * 1_000_000 // clock_ticks
+
+
+def parse_proc_stat_cpus(text: str) -> dict[int, tuple[int, int]]:
+    """Per-CPU ``(busy, total)`` clock ticks from ``/proc/stat``.
+
+    Busy is everything but idle and iowait; guest time is already counted in
+    user and nice, so it is not added again.
+    """
+    cpus = {}
+    for line in text.splitlines():
+        fields = line.split()
+        if not fields or not re.fullmatch(r"cpu\d+", fields[0]):
+            continue
+        values = [int(v) for v in fields[1:9]]  # user .. steal
+        if len(values) < 5:
+            raise BenchError(f"unexpected /proc/stat line: {line!r}")
+        idle = values[3] + values[4]
+        total = sum(values)
+        cpus[int(fields[0][3:])] = (total - idle, total)
+    return cpus
+
+
+def host_cpu_busy(
+    before: dict[int, tuple[int, int]], after: dict[int, tuple[int, int]]
+) -> dict[str, float | None]:
+    """Busy percentage of each CPU between two ``/proc/stat`` snapshots."""
+    busy: dict[str, float | None] = {}
+    for cpu in sorted(set(before) & set(after)):
+        d_busy = after[cpu][0] - before[cpu][0]
+        d_total = after[cpu][1] - before[cpu][1]
+        busy[str(cpu)] = round(100 * d_busy / d_total, 1) if d_total > 0 else None
+    return busy
+
+
+def parse_nofile_limit(limits: str) -> dict[str, str] | None:
+    """The ``Max open files`` soft and hard limits of ``/proc/<pid>/limits``."""
+    match = re.search(r"^Max open files\s+(\S+)\s+(\S+)", limits, re.MULTILINE)
+    return {"soft": match.group(1), "hard": match.group(2)} if match else None
+
+
+def window_cpu_percent(
+    samples: Sequence[dict[str, float]], key: str, start_s: float, end_s: float
+) -> float | None:
+    """Average CPU of ``key`` between the samples taken at ``start_s`` and ``end_s``.
+
+    ``samples`` carry their nominal time ``k`` (seconds since the container
+    started, on the sampling grid), the time ``t`` they were actually taken,
+    and cumulative microseconds per key. The result is in percent of one CPU
+    over the actual time between the two samples; None when either sample, or
+    ``key`` in it, is missing (the container exited early, or a read failed).
+    """
+    by_k = {sample["k"]: sample for sample in samples}
+    first, last = by_k.get(start_s), by_k.get(end_s)
+    if first is None or last is None or end_s <= start_s:
+        return None
+    if first.get(key) is None or last.get(key) is None:
+        return None
+    elapsed = last["t"] - first["t"]
+    if elapsed <= 0:
+        return None
+    return round((last[key] - first[key]) / 1e4 / elapsed, 1)
+
+
+def cpu_window(warmup_s: int, duration_s: int) -> tuple[int, int]:
+    """Start and end, in seconds since the container started, of the CPU window."""
+    return warmup_s, max(warmup_s, duration_s - CPU_WINDOW_END_MARGIN_S)
+
+
+# --------------------------------------------------------------------------
+# oha's csv (PLAN.md §2, §4)
+
+
+@dataclasses.dataclass
+class CsvSummary:
+    """Row counts of one oha csv, split by the measured window.
+
+    The window is ``[warmup_s, duration_s)`` of ``request-start``. Status
+    codes and body sizes are counted for the rows in the window only.
+    """
+
+    rows: int = 0
+    rows_warmup: int = 0
+    rows_window: int = 0
+    rows_after: int = 0
+    status: dict[str, int] = dataclasses.field(default_factory=dict)
+    bytes: dict[str, int] = dataclasses.field(default_factory=dict)
+    first_start_s: float | None = None
+    last_start_s: float | None = None
+
+
+def summarize_csv(chunks: Iterable[bytes], warmup_s: float, duration_s: float) -> CsvSummary:
+    """Counts oha csv rows from chunks of its bytes, split anywhere.
+
+    The first line must be ``OHA_CSV_HEADER``: a different oha would put
+    other columns where analyze.py expects these. A row without seven
+    fields, or with a non-numeric start, means the csv is cut or not oha's.
+    """
+    summary = CsvSummary()
+    pending = b""
+    header: bytes | None = None
+
+    def count(line: bytes) -> None:
+        fields = line.split(b",")
+        if len(fields) != 7:
+            raise BenchError(f"oha csv row {summary.rows + 1} has {len(fields)} fields: {line[:200]!r}")
+        try:
+            start = float(fields[0])
+        except ValueError:
+            raise BenchError(f"oha csv row {summary.rows + 1}: bad request-start {fields[0][:50]!r}") from None
+        summary.rows += 1
+        # oha sorts its rows by start, but nothing here relies on it.
+        summary.first_start_s = start if summary.first_start_s is None else min(summary.first_start_s, start)
+        summary.last_start_s = start if summary.last_start_s is None else max(summary.last_start_s, start)
+        if start < warmup_s:
+            summary.rows_warmup += 1
+        elif start < duration_s:
+            summary.rows_window += 1
+            status = fields[6].strip().decode()
+            size = fields[5].strip().decode()
+            summary.status[status] = summary.status.get(status, 0) + 1
+            summary.bytes[size] = summary.bytes.get(size, 0) + 1
+        else:
+            summary.rows_after += 1
+
+    def take(line: bytes) -> None:
+        nonlocal header
+        line = line.rstrip(b"\r")
+        if header is None:
+            header = line
+            if header.decode(errors="replace") != OHA_CSV_HEADER:
+                raise BenchError(f"oha csv header is {header[:200]!r}, expected {OHA_CSV_HEADER!r}")
+        elif line:
+            count(line)
+
+    for chunk in chunks:
+        lines = (pending + chunk).split(b"\n")
+        pending = lines.pop()
+        for line in lines:
+            take(line)
+    if pending:  # the last line, without its newline
+        take(pending)
+    if header is None:
+        raise BenchError("oha csv is empty: no header")
+    return summary
+
+
+def request_accounting(summary: CsvSummary, target_rate: int, warmup_s: int, duration_s: int) -> dict[str, object]:
+    """Scheduled requests, achieved rate and shortfall over the measured window.
+
+    oha with ``-q`` schedules ``target_rate`` requests per second, so the
+    window holds ``target_rate × (duration_s − warmup_s)`` of them. Failed
+    requests have no row, so ``shortfall = scheduled − rows``. It is
+    negative when requests scheduled during the warm-up are only sent in the
+    window (oha catching up a backlog).
+    """
+    window_s = duration_s - warmup_s
+    if window_s <= 0:
+        raise BenchError(f"empty measured window: duration {duration_s} s, warm-up {warmup_s} s")
+    scheduled = target_rate * window_s
+    return {
+        "window_s": [warmup_s, duration_s],
+        "scheduled": scheduled,
+        "rows": summary.rows,
+        "rows_warmup": summary.rows_warmup,
+        "rows_window": summary.rows_window,
+        "rows_after": summary.rows_after,
+        "shortfall": scheduled - summary.rows_window,
+        # Not rounded: the achieved-rate check compares this exact value.
+        "achieved_rate": summary.rows_window / window_s,
+        "status": dict(sorted(summary.status.items())),
+        "bytes": dict(sorted(summary.bytes.items())),
+        "first_start_s": summary.first_start_s,
+        "last_start_s": summary.last_start_s,
+    }
+
+
+# --------------------------------------------------------------------------
+# Validity checks (PLAN.md §6)
+
+
+def client_checks(
+    target_rate: int, achieved_rate: float, client_cpu_percent: float | None, client_cpus: int
+) -> dict[str, dict[str, object]]:
+    """The client-headroom checks of PLAN.md §6, each with its verdict.
+
+    ``client_cpu``: the client's average CPU over the window stays under 70%
+    of its cpuset (210% of one CPU for three); unmeasured counts as failed,
+    since the step then cannot show it had headroom. ``achieved_rate``: rows
+    in the window per second reach 99% of the target.
+    """
+    # Rounded only to drop float noise: 1.98 must stay 1.98.
+    cpu_limit = round(CLIENT_CPU_MAX_SHARE * 100 * client_cpus, 6)
+    rate_min = round(ACHIEVED_RATE_MIN_SHARE * target_rate, 6)
+    return {
+        "client_cpu": {
+            "value": client_cpu_percent,
+            "limit": cpu_limit,
+            "unit": "percent of one CPU, below",
+            "passed": client_cpu_percent is not None and client_cpu_percent < cpu_limit,
+        },
+        "achieved_rate": {
+            "value": achieved_rate,
+            "limit": rate_min,
+            "unit": "requests per second, at least",
+            "passed": achieved_rate >= rate_min,
+        },
+    }
+
+
+def validity(checks: dict[str, dict[str, object]]) -> tuple[bool, list[str]]:
+    """A step is valid when every check passed; else the failed checks' names."""
+    failed = [name for name, check in checks.items() if not check["passed"]]
+    return not failed, failed
+
+
+# --------------------------------------------------------------------------
 # Result directory
 
 
@@ -398,14 +682,25 @@ def sha256_file(path: Path) -> str:
 # Commands
 
 
-def oha_args(url: str, rate: int, connections: int, duration_s: int, keepalive: bool = True) -> list[str]:
-    """The oha invocation of PLAN.md §4 (without ``--connect-to`` for now)."""
+def oha_args(
+    url: str, rate: int, connections: int, duration_s: int, worker_threads: int, keepalive: bool = True
+) -> list[str]:
+    """The oha invocation of PLAN.md §4 (without ``--connect-to`` for now).
+
+    ``--worker-threads`` is the client's CPU count: oha's default is the
+    host's physical core count (8 on the test bed), whatever the cpuset. In a
+    closed loop, 8 threads on 3 CPUs cost about 20% of its throughput and most
+    of its tail; under ``-q`` (open loop), 3 threads take about 30% off the
+    median at 100k req/s, leave p99 unchanged within noise and use about 7%
+    more CPU (bench/latency/CLIENT.md).
+    """
     args = [
         "-z", f"{duration_s}s",
         "-w",
         "-c", str(connections),
         "-q", str(rate),
         "--latency-correction",
+        "--worker-threads", str(worker_threads),
         "--no-tui",
         "--output-format", "csv",
     ]  # fmt: skip
@@ -419,7 +714,10 @@ def docker_run_command(image: str, cpus: Sequence[int], name: str, args: Sequenc
 
     The csv comes out on the attached stdout; ``--log-driver none`` keeps
     dockerd from writing a second, JSON-wrapped copy of it to its own disk
-    (about 70 MB per 70 s at 20,000 req/s).
+    (about 70 MB per 70 s at 20,000 req/s). The file-descriptor limit is set
+    explicitly: a container otherwise inherits dockerd's, which is a soft
+    1024 when its systemd unit sets no LimitNOFILE, too few for S2's 16,384
+    connections (the test bed's dockerd happens to allow 2^31).
     """
     return [
         "docker", "run", "--rm",
@@ -427,6 +725,7 @@ def docker_run_command(image: str, cpus: Sequence[int], name: str, args: Sequenc
         "--log-driver", "none",
         "--network", "host",
         "--cpuset-cpus", format_cpu_list(cpus),
+        "--ulimit", f"nofile={NOFILE_REQUIRED}:{NOFILE_REQUIRED}",
         image,
         *args,
     ]  # fmt: skip
@@ -591,6 +890,150 @@ class StepSpec:
     rate: int
     duration_s: int = STEP_DURATION_S
     keepalive: bool = True
+    warmup_s: int = STEP_WARMUP_S
+
+
+def wait_exit(proc: subprocess.Popen, timeout: float) -> bool:
+    """Waits up to ``timeout`` seconds; True once the process has exited."""
+    if timeout <= 0:
+        return proc.poll() is not None
+    try:
+        proc.wait(timeout)
+    except subprocess.TimeoutExpired:
+        return False
+    return True
+
+
+def container_pid(name: str) -> int | None:
+    """The host pid of a running container's process, or None (not yet, or gone)."""
+    try:
+        done = subprocess.run(
+            ["docker", "inspect", "--format", "{{.State.Pid}}", name],
+            capture_output=True, text=True, timeout=10, check=False,
+        )  # fmt: skip
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    pid = done.stdout.strip()
+    return int(pid) if done.returncode == 0 and pid.isdigit() and int(pid) > 0 else None
+
+
+def read_parsed(path: Path, parse: Callable[[str], object]) -> object | None:
+    """``parse`` of a procfs or cgroupfs file; None if it is gone or unexpected.
+
+    Sampling must not abort a step: a value it cannot read is recorded as
+    missing, and the check that needs it then fails.
+    """
+    text = read_text(path)
+    if text is None:
+        return None
+    try:
+        return parse(text)
+    except BenchError:
+        return None
+
+
+def sample_step(
+    proc: subprocess.Popen,
+    container: str,
+    backend_pid: int | None,
+    warmup_s: int,
+    duration_s: int,
+    deadline: float,
+) -> dict[str, object]:
+    """Samples the client container's and the backend's CPU once a second.
+
+    The grid starts when the container's process is first seen, which is
+    within about a tenth of a second of oha's own start, and runs to the end
+    of the CPU window (``cpu_window``). The client is read from its cgroup's
+    ``cpu.stat`` (every thread of the container), the backend from
+    ``/proc/<pid>/stat``, and every CPU's busy time from ``/proc/stat`` at the
+    two ends of the window, which shows how much else ran on the measured
+    CPUs. None of it needs root. Returns early if the process exits.
+    """
+    record: dict[str, object] = {"client_pid": None, "client_cgroup": None, "client_nofile": None}
+    samples: list[dict[str, float | None]] = []
+    record["samples"] = samples
+    pid = None
+    give_up = min(deadline, time.monotonic() + CONTAINER_START_TIMEOUT_S)
+    while time.monotonic() < give_up:
+        pid = container_pid(container)
+        if pid is not None or wait_exit(proc, CONTAINER_START_POLL_S):
+            break
+    if pid is None:
+        record["error"] = "the client container was never seen running"
+        return record
+    t0 = time.monotonic()
+    record["client_pid"] = pid
+    cgroup = read_parsed(PROC / str(pid) / "cgroup", parse_proc_cgroup)
+    cgroup_dir = CGROUP_ROOT / str(cgroup).lstrip("/") if cgroup is not None else None
+    record["client_cgroup"] = str(cgroup_dir) if cgroup_dir else None
+    record["client_nofile"] = read_parsed(PROC / str(pid) / "limits", parse_nofile_limit)
+    clock_ticks = os.sysconf("SC_CLK_TCK")
+    window = cpu_window(warmup_s, duration_s)
+    host: list[object] = []
+    for k in range(0, window[1] + 1, SAMPLE_INTERVAL_S):
+        if t0 + k > deadline or wait_exit(proc, t0 + k - time.monotonic()):
+            break
+        sample: dict[str, float | None] = {"k": k, "t": round(time.monotonic() - t0, 4)}
+        stat = read_parsed(cgroup_dir / "cpu.stat", parse_cgroup_cpu_stat) if cgroup_dir else None
+        for key in ("usage_usec", "user_usec", "system_usec"):
+            sample[f"client_{key}"] = stat[key] if isinstance(stat, dict) else None
+        sample["backend_usec"] = (
+            read_parsed(PROC / str(backend_pid) / "stat", lambda text: parse_proc_pid_stat(text, clock_ticks))
+            if backend_pid is not None
+            else None
+        )  # type: ignore[assignment]
+        if k in window:
+            host.append(read_parsed(PROC / "stat", parse_proc_stat_cpus))
+        samples.append(sample)
+    if len(host) == 2 and all(isinstance(h, dict) for h in host):
+        record["host_cpu_busy_percent"] = host_cpu_busy(host[0], host[1])  # type: ignore[arg-type]
+    else:
+        record["host_cpu_busy_percent"] = None
+    return record
+
+
+def cpu_summary(record: dict[str, object], warmup_s: int, duration_s: int) -> dict[str, object]:
+    """The window averages of ``sample_step``'s samples, in percent of one CPU."""
+    start, end = cpu_window(warmup_s, duration_s)
+    samples: list[dict[str, float]] = record["samples"]  # type: ignore[assignment]
+    return {
+        "window_s": [start, end],
+        "client_percent": window_cpu_percent(samples, "client_usage_usec", start, end),
+        "client_user_percent": window_cpu_percent(samples, "client_user_usec", start, end),
+        "client_system_percent": window_cpu_percent(samples, "client_system_usec", start, end),
+        "backend_percent": window_cpu_percent(samples, "backend_usec", start, end),
+        "host_cpu_busy_percent": record.get("host_cpu_busy_percent"),
+    }
+
+
+def gzip_and_summarize(raw: Path, warmup_s: int, duration_s: int) -> tuple[Path, CsvSummary]:
+    """Gzips oha's csv in one pass that also counts its rows; drops the raw file.
+
+    The raw csv stays when it cannot be read as oha's, so it can be looked at.
+    """
+    packed = raw.with_name(raw.name + ".gz")
+    tmp = packed.with_name(packed.name + ".tmp")
+    try:
+        with raw.open("rb") as src, gzip.open(tmp, "wb", compresslevel=CSV_GZIP_LEVEL) as dst:
+
+            def chunks() -> Iterator[bytes]:
+                for chunk in iter(lambda: src.read(1 << 20), b""):
+                    dst.write(chunk)
+                    yield chunk
+
+            summary = summarize_csv(chunks(), warmup_s, duration_s)
+        tmp.replace(packed)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    raw.unlink()
+    return packed, summary
+
+
+def loadavg() -> list[str] | None:
+    text = read_text(PROC / "loadavg")
+    return text.split()[:3] if text else None
 
 
 def run_step(
@@ -602,12 +1045,20 @@ def run_step(
     base_url: str,
     oha_image: str,
     client_cpus: Sequence[int],
+    backend_pid: int | None = None,
 ) -> dict[str, object]:
-    """Runs one oha step; its csv, stderr and step.json go to ``steps/<name>``."""
+    """Runs one oha step; its csv, stderr and step.json go to ``steps/<name>``.
+
+    While oha runs, the client's and the backend's CPU are sampled
+    (``sample_step``); once it is done, its csv is gzipped and counted, and
+    the client-headroom checks of PLAN.md §6 decide whether the step is
+    valid. A failed check marks the step invalid in step.json and returns
+    normally: it never aborts the run.
+    """
     step_dir = run_dir / "steps" / name
     step_dir.mkdir(parents=True)
     url = base_url + spec.path
-    args = oha_args(url, spec.rate, spec.connections, spec.duration_s, spec.keepalive)
+    args = oha_args(url, spec.rate, spec.connections, spec.duration_s, len(client_cpus), spec.keepalive)
     # Named after the run, so a container left behind by a killed runner can
     # be traced back to it.
     container = f"latency-oha-{run_dir.name}-{index:03d}"
@@ -622,7 +1073,7 @@ def run_step(
         "url": url,
         "keepalive": spec.keepalive,
         "duration_s": spec.duration_s,
-        "warmup_s": STEP_WARMUP_S,
+        "warmup_s": spec.warmup_s,
         "client_cpus": format_cpu_list(client_cpus),
         "oha_args": args,
         "command": command,
@@ -631,28 +1082,62 @@ def run_step(
         "stderr": "oha.stderr",
         "status": "running",
         "started": isotime(utc_now()),
+        "loadavg_start": loadavg(),
     }
     write_json(step_dir / "step.json", meta)
     print(f"step {name}: {shlex.join(command)}", flush=True)
     proc = None
+    raw_csv = step_dir / "oha.csv"
     try:
         with (
-            (step_dir / "oha.csv").open("wb") as out,
+            raw_csv.open("wb") as out,
             (step_dir / "oha.stderr").open("wb") as err,
             signals_deferred(),
         ):
             proc = recorder.popen(
                 command, f"oha step {name}", stdin=subprocess.DEVNULL, stdout=out, stderr=err
             )
-        try:
-            exit_code = proc.wait(spec.duration_s + STEP_GRACE_S)
-        except subprocess.TimeoutExpired:
-            raise BenchError(f"oha still running {STEP_GRACE_S} s after its {spec.duration_s} s") from None
-        meta["exit_code"] = exit_code
+        deadline = time.monotonic() + spec.duration_s + STEP_GRACE_S
+        sampled = sample_step(proc, container, backend_pid, spec.warmup_s, spec.duration_s, deadline)
+        meta["loadavg_end"] = loadavg()
+        if not wait_exit(proc, deadline - time.monotonic()):
+            raise BenchError(f"oha still running {STEP_GRACE_S} s after its {spec.duration_s} s")
+        meta["exit_code"] = exit_code = proc.returncode
         if exit_code != 0:
             stderr = (step_dir / "oha.stderr").read_text(errors="replace").strip()
             raise BenchError(f"oha exited with status {exit_code}: {stderr}")
+        meta["csv_raw_bytes"] = raw_csv.stat().st_size
+        packed, summary = gzip_and_summarize(raw_csv, spec.warmup_s, spec.duration_s)
+        meta["csv"] = packed.name
+        requests = request_accounting(summary, spec.rate, spec.warmup_s, spec.duration_s)
+        cpu = cpu_summary(sampled, spec.warmup_s, spec.duration_s)
+        checks = client_checks(
+            spec.rate,
+            requests["achieved_rate"],  # type: ignore[arg-type]
+            cpu["client_percent"],  # type: ignore[arg-type]
+            len(client_cpus),
+        )
+        valid, failed = validity(checks)
+        meta.update(
+            client={k: v for k, v in sampled.items() if k not in ("samples", "host_cpu_busy_percent")},
+            requests=requests,
+            cpu=cpu,
+            checks=checks,
+            valid=valid,
+            invalid_reasons=failed,
+            cpu_samples=sampled["samples"],
+        )
         meta["status"] = "completed"
+        verdict = "valid"
+        if not valid:
+            verdict = "INVALID: " + ", ".join(
+                f"{check} {checks[check]['value']} vs limit {checks[check]['limit']}" for check in failed
+            )
+        print(
+            f"step {name}: achieved {requests['achieved_rate']:.1f} req/s of {spec.rate},"
+            f" client CPU {cpu['client_percent']}%, backend CPU {cpu['backend_percent']}%: {verdict}",
+            flush=True,
+        )
     except BaseException as err:
         meta["status"] = "interrupted" if isinstance(err, (KeyboardInterrupt, Interrupted)) else "failed"
         meta["error"] = str(err) or type(err).__name__
@@ -660,7 +1145,7 @@ def run_step(
         raise
     finally:
         meta["finished"] = isotime(utc_now())
-        csv = step_dir / "oha.csv"
+        csv = step_dir / str(meta["csv"])
         meta["csv_bytes"] = csv.stat().st_size if csv.exists() else 0
         write_json(step_dir / "step.json", meta)
     return meta
@@ -795,22 +1280,27 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
 
     parser = argparse.ArgumentParser(
         prog="run.py",
-        description="Latency benchmark runner (PLAN.md). Milestone 2: one baseline step.",
+        description="Latency benchmark runner (PLAN.md). Milestones 2-3: baseline steps with the client checks.",
     )
     parser.add_argument("--proxy", choices=("baseline",), default="baseline",
                         help="target of the step; only the direct-to-backend baseline exists yet")
-    parser.add_argument("--rate", type=positive, required=True, help="target requests per second (oha -q)")
+    parser.add_argument("--rate", type=positive, nargs="+", required=True,
+                        help="target requests per second (oha -q); several values run one step each, in order")
     parser.add_argument("--connections", type=positive, default=64, help="connections (oha -c), default 64")
     parser.add_argument("--path", choices=BACKEND_PATHS, default="/1kib",
                         help="backend endpoint, default /1kib")
     parser.add_argument("--duration", type=positive, default=STEP_DURATION_S,
-                        help=f"step length in seconds, default {STEP_DURATION_S} (PLAN.md §4);"
-                        f" the first {STEP_WARMUP_S} s are warm-up")
+                        help=f"step length in seconds, default {STEP_DURATION_S} (PLAN.md §4)")
+    parser.add_argument("--warmup", type=int, default=STEP_WARMUP_S,
+                        help=f"seconds at the start of a step that are not measured, default {STEP_WARMUP_S}")
     parser.add_argument("--backend-bin", type=Path, help="use this backend binary instead of building it")
     parser.add_argument("--results-dir", type=Path, default=RESULTS_DIR, help="default: results/ here")
     parser.add_argument("--dry-run", action="store_true",
                         help="check the test bed and print the CPU allocation, then exit")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if not 0 <= args.warmup < args.duration:
+        parser.error(f"--warmup must be at least 0 and below --duration ({args.duration} s)")
+    return args
 
 
 def on_signal(signum: int, _frame: object) -> None:
@@ -886,20 +1376,28 @@ def main(argv: Sequence[str]) -> int:
     write_json(run_dir / "run.json", run)
     print(f"results: {run_dir}", flush=True)
 
-    spec = StepSpec(args.proxy, args.path, args.connections, args.rate, args.duration)
+    specs = [
+        StepSpec(args.proxy, args.path, args.connections, rate, args.duration, warmup_s=args.warmup)
+        for rate in args.rate
+    ]
     steps: list[str] = run["steps"]  # type: ignore[assignment]
     backend = Backend(recorder, binary, allocation.backend, run_dir / "backend.log")
     try:
         with backend:
-            assert backend.address is not None
+            assert backend.address is not None and backend.proc is not None
             backend_info["address"] = "%s:%d" % backend.address
             # Later milestones put a proxy between the client and the
             # backend here; the baseline targets the backend directly.
             base_url = "http://%s:%d" % backend.address
-            name = step_dir_name(1, spec.proxy, spec.path, spec.connections, spec.rate)
-            steps.append(f"steps/{name}")
-            run_step(recorder, run_dir, name, 1, spec, base_url, oha["reference"], allocation.client)
-            backend.check_alive()
+            for index, spec in enumerate(specs, 1):
+                name = step_dir_name(index, spec.proxy, spec.path, spec.connections, spec.rate)
+                steps.append(f"steps/{name}")
+                run_step(
+                    recorder, run_dir, name, index, spec, base_url, oha["reference"], allocation.client,
+                    backend_pid=backend.proc.pid,
+                )
+                backend.check_alive()
+                write_json(run_dir / "run.json", run)
         run["status"] = "completed"
     except BaseException as err:
         run["status"] = "interrupted" if isinstance(err, (KeyboardInterrupt, Interrupted)) else "failed"

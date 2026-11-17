@@ -36,20 +36,64 @@ drop-in. CPU pinning is the point of the test bed (§3), so podman is not used.
   comparable with phase 1.
 - `--output-format csv` writes one row per successful request (columns
   `request-start`, `DNS`, `DNS+dialup`, `Response-delay`, `request-duration`,
-  `bytes`, `status`), so `analyze.py` can drop the warm-up and compute any
-  percentile from the full distribution. Failed requests (connect refused, reset,
-  timeout) get no row; they are counted as the shortfall between the scheduled
-  requests and the rows in the measured window. `--output-format json` (fixed
-  percentiles up to p99.99, status-code and error breakdowns) is used for the
-  smoke test and the ceiling measurement.
+  `bytes`, `status`; confirmed on the pinned 1.17.0, which `run.py` checks on
+  every step), so `analyze.py` can drop the warm-up and compute any
+  percentile from the full distribution. `request-start` is when the request
+  was actually sent, in seconds since oha started; `request-duration` runs
+  from its scheduled time with `--latency-correction` (as oha stamps it: see the
+  batches below), `Response-delay` (TTFB) from the send. Failed requests (connect refused, reset, timeout) get no row;
+  they are counted as the shortfall between the scheduled requests and the rows
+  in the measured window. So are requests still waiting in oha for a connection
+  at the deadline: with `-w` oha drops them without a row or an error.
+  `--output-format json` (fixed percentiles up to p99.99, status-code and error
+  breakdowns) is used for the smoke test; it was used to check the failure
+  accounting in milestone 3 ([`CLIENT.md`](CLIENT.md)).
 - `--disable-keepalive` covers the no-keep-alive scenario; `--connect-to` maps a
   hostname to `127.0.0.1` so SNI works without editing `/etc/hosts`.
 
 Caveats to handle:
 
 - oha uses a slower internal path when `-q` is set, so its CPU cost per request is
-  higher than wrk2's. Its ceiling on this machine must be measured first, against
-  the backend directly, and the client checks in §6 enforce it on every step.
+  higher than wrk2's. Its ceiling on this machine was measured first, against
+  the backend directly ([`CLIENT.md`](CLIENT.md)), and the client checks in §6
+  enforce it on every step.
+- oha's `--worker-threads` defaults to the host's physical core count (8 on the
+  test bed), whatever the container's cpuset. Eight threads on the client's 3
+  CPUs cost about 20% of oha's closed-loop throughput (167k instead of 210k
+  req/s) and most of its tail (p99 6.1 ms instead of 0.47 ms), so `run.py`
+  passes `--worker-threads` equal to the client's CPU count. Under `-q`, which
+  is how the benchmark runs, the gain is smaller: at 100k req/s, 3 threads take
+  about 30% off the median, leave p99 unchanged within noise, and use about 7%
+  more client CPU, which slightly lowers the rate at which the client-CPU check
+  of §6 fails.
+- With `-q`, oha releases requests in batches, one per millisecond: its
+  scheduler sleeps on tokio's timer, which rounds every deadline up to the next
+  millisecond, so at rate R about R/1000 requests leave together, each stamped
+  with the time of its release rather than its ideal slot. A batch then waits
+  for oha's own threads to send it and queues at the target. This wait grows
+  with the rate (median 0.06 ms at 25k req/s, 0.10 ms at 50k, 0.25 ms at 100k,
+  [`CLIENT.md`](CLIENT.md)) and is counted as latency. It is the same arrival
+  pattern for every proxy at a given rate, so comparisons stay fair, but the
+  absolute numbers are those of millisecond bursts, not of a smooth arrival.
+  `analyze.py` reports `request-duration − Response-delay` (the wait before the
+  send, plus the body's transfer) next to the latency, so the client's share
+  can be told apart, and milestone 4 compares with wrk2, which paces each
+  connection on its own.
+- The stamp is taken when the scheduler task runs, so a stall of oha's own
+  scheduler is not corrected for coordinated omission: only the target's
+  stalls are.
+- oha keeps every result in memory until the end, in one growing list, and
+  stalls for 10 to 100 ms each time that list doubles past 2^21, 2^22 and 2^23
+  entries. In a 70 s step this sets p99.9 at 100k req/s (42.7 ms, where TTFB's
+  p99.9 is 3.7 ms), not yet at 50k. It is client-side and much the same for
+  every proxy, but it hides the target's own p99.9 there. Whether to shorten
+  the steps at high rates (below 2^22 = 4.2 M rows), or to report p99.9 only
+  below about 50k req/s, waits for the wrk2 comparison of milestone 4.
+- Measured ceiling with the split of §3: the client-CPU check fails first, at
+  125k req/s for 1 KiB at 64 connections (217% of the 210% allowed), so valid
+  baseline steps stop near 120k req/s. At 200k req/s oha still achieves 99.5% of
+  the rate, with the client at 289% and the backend at 186% of its 200%
+  ([`CLIENT.md`](CLIENT.md)).
 - A scheduled request can only leave when one of the `-c` connections is free, so
   `-c` needs headroom at high rates (the wait is counted as latency, but the
   achieved rate drops).
@@ -150,7 +194,9 @@ For every step:
 - the order of the proxies is shuffled between repetitions, so heat and background
   noise don't always fall on the same one;
 - the oha invocation is
-  `oha -z 70s -w -c <conns> -q <rate> --latency-correction --no-tui --output-format csv [--disable-keepalive] [--connect-to ...] <url>`;
+  `oha -z 70s -w -c <conns> -q <rate> --latency-correction --worker-threads <client CPUs> --no-tui --output-format csv [--disable-keepalive] [--connect-to ...] <url>`,
+  in a container started with `--ulimit nofile=17408:17408` (enough for S2's
+  16,384 connections whatever dockerd's own limit);
   `-w` (`--wait-ongoing-requests-after-deadline`) lets the requests still in
   flight at 70 s finish, so oha does not abort them and they do not land in the
   failure shortfall.
@@ -161,7 +207,10 @@ bars.
 Recorded per step: p50 / p90 / p99 / p99.9 / max latency (`request-duration`),
 time to first byte (`Response-delay`), target vs achieved rate, failed requests
 (scheduled − rows, rate × 60 s scheduled) and non-200 responses, proxy CPU and
-RSS sampled from `/proc`, client CPU.
+RSS sampled from `/proc`, client CPU (its container's cgroup `cpu.stat`, seconds
+10 to 69), the busy share of every CPU over the same window (other host
+processes are not kept off the measured cores), and oha's wait before the send
+(`request-duration − Response-delay`, see §2).
 
 TTFB is measured from the actual send, not the scheduled time, so unlike latency
 it is not corrected for coordinated omission; it is reported as a secondary
@@ -173,6 +222,7 @@ metric.
 bench/latency/
   PLAN.md              this file
   README.md            method, how to reproduce, known differences
+  CLIENT.md            oha's behaviour and ceiling, measured in milestone 3
   backend/             fixed-response server (own crate, not a workspace member)
   configs/
     sozu.toml
@@ -193,7 +243,11 @@ plotting dependency, kept out of `run.py`) and are run with `python3 -I`.
 A step is marked **invalid** and excluded from the curves when any of these fails:
 
 - **Client headroom:** client CPU under 70% of its cpuset (3 cores, so 210% of
-  one core), and achieved rate ≥ 99% of the target.
+  one core), and achieved rate ≥ 99% of the target (rows in the measured window
+  / 60 s). Client CPU is the oha container's cgroup `cpu.stat` over seconds 10
+  to 69; a step whose client CPU could not be measured fails the check. A
+  failed check marks the step invalid in its `step.json`; it does not stop the
+  run.
 - **Backend headroom:** the baseline's knee rate must be above every proxy's knee
   at the same settings.
 - **Correctness:** every row has the expected `status` and `bytes` (csv columns).
@@ -224,7 +278,8 @@ before any proxy config is written.
    the backend's capacity. Measure oha's ceiling against the backend directly.
    Add the client-headroom checks of §6.
    *Done when* the ceiling is known and every assumption about oha is confirmed,
-   or this plan is corrected.
+   or this plan is corrected. Done: [`CLIENT.md`](CLIENT.md); §2, §4 and §6
+   carry the corrections.
 4. **wrk2 cross-check.** One S1 sweep on the baseline with wrk2.
    *Done when* p50 and p99 agree with oha within 10%.
 5. **Sōzu and HAProxy over HTTP.** Their configs, `images.lock` with the HAProxy

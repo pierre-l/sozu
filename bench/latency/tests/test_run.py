@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import gzip
 import hashlib
 import io
 import json
@@ -308,6 +309,343 @@ class ParsersTest(unittest.TestCase):
             run.plan_nofile(1024, 4096, 17408)
 
 
+class CpuAccountingTest(unittest.TestCase):
+    CPU_STAT = textwrap.dedent("""\
+        usage_usec 23355
+        user_usec 12739
+        system_usec 10615
+        nice_usec 0
+        core_sched.force_idle_usec 0
+        nr_periods 0
+        """)
+
+    def test_cgroup_cpu_stat(self):
+        stat = run.parse_cgroup_cpu_stat(self.CPU_STAT)
+        self.assertEqual((stat["usage_usec"], stat["user_usec"], stat["system_usec"]), (23355, 12739, 10615))
+        self.assertEqual(stat["core_sched.force_idle_usec"], 0)
+        with self.assertRaisesRegex(BenchError, "no usage_usec"):
+            run.parse_cgroup_cpu_stat("user_usec 1\nsystem_usec 2\n")
+
+    def test_proc_cgroup(self):
+        self.assertEqual(
+            run.parse_proc_cgroup("0::/system.slice/docker-76a9.scope\n"), "/system.slice/docker-76a9.scope"
+        )
+        # Hybrid hierarchy: the v1 lines come first.
+        self.assertEqual(run.parse_proc_cgroup("12:cpu,cpuacct:/docker/x\n1:name=systemd:/x\n0::/x.scope\n"),
+                         "/x.scope")
+        with self.assertRaisesRegex(BenchError, "no cgroup v2 entry"):
+            run.parse_proc_cgroup("12:cpu,cpuacct:/docker/x\n")
+
+    def test_proc_pid_stat(self):
+        # A command name can hold spaces and parentheses; utime 250 and
+        # stime 50 ticks at 100 Hz are 3 s.
+        rest = " ".join(["S"] + ["0"] * 10 + ["250", "50"] + ["0"] * 30)
+        self.assertEqual(run.parse_proc_pid_stat(f"1234 (a) b (c)) {rest}", 100), 3_000_000)
+        self.assertEqual(run.parse_proc_pid_stat(f"1 (x) {rest}", 250), 1_200_000)
+        for bad in ("", "1 (x) S 1 2", "1 x S"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(BenchError, "unexpected /proc/<pid>/stat"):
+                run.parse_proc_pid_stat(bad, 100)
+
+    def test_proc_pid_stat_of_this_process(self):
+        text = Path("/proc/self/stat").read_text()
+        self.assertGreaterEqual(run.parse_proc_pid_stat(text, os.sysconf("SC_CLK_TCK")), 0)
+
+    def test_proc_stat_cpus_and_busy(self):
+        before = run.parse_proc_stat_cpus(
+            "cpu  9 9 9 9 9 0 0 0 0 0\n"
+            "cpu0 100 0 50 800 50 0 0 0 0 0\n"
+            "cpu1 10 0 0 990 0 0 0 0 0 0\n"
+            "intr 1 2 3\nctxt 5\n"
+        )
+        self.assertEqual(before, {0: (150, 1000), 1: (10, 1000)})
+        after = run.parse_proc_stat_cpus(
+            "cpu0 150 0 75 1200 75 0 0 0 0 0\n"   # +75 busy of +500
+            "cpu1 10 0 0 990 0 0 0 0 0 0\n"       # no tick at all
+            "cpu2 1 0 0 1 0 0 0 0 0 0\n"          # only in one snapshot
+        )
+        self.assertEqual(run.host_cpu_busy(before, after), {"0": 15.0, "1": None})
+        self.assertIn(0, run.parse_proc_stat_cpus(Path("/proc/stat").read_text()))
+        with self.assertRaisesRegex(BenchError, "unexpected /proc/stat line"):
+            run.parse_proc_stat_cpus("cpu0 1 2 3\n")
+
+    def test_nofile_limit(self):
+        limits = textwrap.dedent("""\
+            Limit                     Soft Limit           Hard Limit           Units
+            Max processes             unlimited            unlimited            processes
+            Max open files            17408                17408                files
+            """)
+        self.assertEqual(run.parse_nofile_limit(limits), {"soft": "17408", "hard": "17408"})
+        self.assertIsNone(run.parse_nofile_limit("Limit Soft Hard\n"))
+
+    @staticmethod
+    def samples(*rows: tuple) -> list[dict]:
+        return [{"k": k, "t": t, "client_usage_usec": usage} for k, t, usage in rows]
+
+    def test_window_cpu_percent(self):
+        samples = self.samples((0, 0.0, 0), (10, 10.02, 1_000_000), (11, 11.0, 2_000_000),
+                               (69, 69.03, 117_000_000))
+        # 116 s of CPU over 59.01 s between the samples at 10 and 69.
+        self.assertEqual(run.window_cpu_percent(samples, "client_usage_usec", 10, 69), 196.6)
+        self.assertEqual(run.window_cpu_percent(samples, "client_usage_usec", 10, 11), 102.0)
+
+    def test_window_cpu_percent_missing(self):
+        samples = self.samples((10, 10.0, 0), (69, 69.0, 59_000_000))
+        cases = {
+            "end sample missing (oha exited early)": (samples[:1], "client_usage_usec", 10, 69),
+            "start sample missing": (samples[1:], "client_usage_usec", 10, 69),
+            "unknown key": (samples, "backend_usec", 10, 69),
+            "empty window": (samples, "client_usage_usec", 69, 69),
+            "backwards window": (samples, "client_usage_usec", 69, 10),
+            "no time between the samples": (self.samples((10, 5.0, 0), (69, 5.0, 1)), "client_usage_usec", 10, 69),
+            "unreadable value": (self.samples((10, 10.0, None), (69, 69.0, 1)), "client_usage_usec", 10, 69),
+        }
+        for label, args in cases.items():
+            with self.subTest(label):
+                self.assertIsNone(run.window_cpu_percent(*args))
+        self.assertEqual(run.window_cpu_percent(samples, "client_usage_usec", 10, 69), 100.0)
+
+    def test_cpu_window(self):
+        self.assertEqual(run.cpu_window(10, 70), (10, 69))
+        self.assertEqual(run.cpu_window(0, 2), (0, 1))
+        self.assertEqual(run.cpu_window(0, 1), (0, 0))  # empty: nothing measurable
+
+    def test_cpu_summary(self):
+        record = {"samples": [
+            {"k": 10, "t": 10.0, "client_usage_usec": 0, "client_user_usec": 0, "client_system_usec": 0,
+             "backend_usec": 0},
+            {"k": 69, "t": 69.0, "client_usage_usec": 118_000_000, "client_user_usec": 59_000_000,
+             "client_system_usec": 59_000_000, "backend_usec": None},
+        ], "host_cpu_busy_percent": {"4": 99.0}}
+        self.assertEqual(run.cpu_summary(record, 10, 70), {
+            "window_s": [10, 69], "client_percent": 200.0, "client_user_percent": 100.0,
+            "client_system_percent": 100.0, "backend_percent": None, "host_cpu_busy_percent": {"4": 99.0},
+        })
+
+
+def csv_text(starts: list[float], status: str = "200", size: str = "1024") -> bytes:
+    rows = "".join(f"{s},0.00001,0.0001,0.0002,0.0003,{size},{status}\n" for s in starts)
+    return (run.OHA_CSV_HEADER + "\n" + rows).encode()
+
+
+class CsvSummaryTest(unittest.TestCase):
+    def test_counts_by_window(self):
+        data = csv_text([0.5, 9.999, 10.0, 30.0, 69.9999, 70.0, 71.2])
+        summary = run.summarize_csv([data], 10, 70)
+        self.assertEqual(
+            (summary.rows, summary.rows_warmup, summary.rows_window, summary.rows_after), (7, 2, 3, 2)
+        )
+        self.assertEqual((summary.status, summary.bytes), ({"200": 3}, {"1024": 3}))
+        self.assertEqual((summary.first_start_s, summary.last_start_s), (0.5, 71.2))
+
+    def test_chunks_split_anywhere(self):
+        # oha's rows are counted the same whichever byte a chunk ends on,
+        # CRLF line ends and a missing final newline included.
+        data = csv_text([1.0, 11.0, 12.5]).replace(b"\n", b"\r\n").rstrip(b"\r\n")
+        expected = run.summarize_csv([data], 10, 70)
+        self.assertEqual((expected.rows, expected.rows_window), (3, 2))
+        for cut in range(len(data) + 1):
+            with self.subTest(cut=cut):
+                self.assertEqual(run.summarize_csv([data[:cut], data[cut:]], 10, 70), expected)
+        self.assertEqual(run.summarize_csv([bytes([b]) for b in data], 10, 70), expected)
+
+    def test_status_and_size_are_counted_in_the_window_only(self):
+        data = csv_text([1.0], "502", "0") + csv_text([20.0, 21.0], "200", "1024")[len(run.OHA_CSV_HEADER) + 1:]
+        data += b"22.0,0,0,0,0,0,503\n"
+        summary = run.summarize_csv([data], 10, 70)
+        self.assertEqual(summary.status, {"200": 2, "503": 1})
+        self.assertEqual(summary.bytes, {"1024": 2, "0": 1})
+
+    def test_header_only(self):
+        summary = run.summarize_csv([run.OHA_CSV_HEADER.encode() + b"\n"], 10, 70)
+        self.assertEqual((summary.rows, summary.first_start_s, summary.last_start_s), (0, None, None))
+        self.assertEqual(run.summarize_csv([run.OHA_CSV_HEADER.encode()], 10, 70).rows, 0)
+
+    def test_errors(self):
+        header = run.OHA_CSV_HEADER.encode() + b"\n"
+        cases = {
+            b"": "empty: no header",
+            b"start,status\n1,200\n": "header is",
+            b"request-start,DNS": "header is",
+            header + b"1,2,3\n": "row 1 has 3 fields",
+            header + b"0.1,0,0,0,0,1024,200\nx,0,0,0,0,1024,200\n": "row 2: bad request-start",
+        }
+        for data, message in cases.items():
+            with self.subTest(data=data), self.assertRaisesRegex(BenchError, message):
+                run.summarize_csv([data], 10, 70)
+
+    def test_header_matches_the_pinned_oha(self):
+        # oha 1.17.0, src/printer.rs `print_csv`; confirmed against the
+        # pinned image in milestone 3 (CLIENT.md).
+        self.assertEqual(run.OHA_CSV_HEADER.split(","), [
+            "request-start", "DNS", "DNS+dialup", "Response-delay", "request-duration", "bytes", "status",
+        ])
+
+
+class RequestAccountingTest(unittest.TestCase):
+    def summary(self, warmup: int, window: int, after: int = 0) -> run.CsvSummary:
+        return run.CsvSummary(rows=warmup + window + after, rows_warmup=warmup, rows_window=window,
+                              rows_after=after, status={"200": window}, bytes={"1024": window},
+                              first_start_s=0.0, last_start_s=70.0)
+
+    def test_on_target(self):
+        acc = run.request_accounting(self.summary(200_000, 1_200_000), 20_000, 10, 70)
+        self.assertEqual((acc["scheduled"], acc["shortfall"], acc["achieved_rate"]), (1_200_000, 0, 20_000.0))
+        self.assertEqual((acc["window_s"], acc["rows"], acc["status"]), ([10, 70], 1_400_000, {"200": 1_200_000}))
+
+    def test_shortfall(self):
+        # Failed requests and requests never sent both lack a row.
+        acc = run.request_accounting(self.summary(10, 1_188_000, 5), 20_000, 10, 70)
+        self.assertEqual((acc["shortfall"], acc["achieved_rate"], acc["rows_after"]), (12_000, 19_800.0, 5))
+
+    def test_catch_up_makes_a_negative_shortfall(self):
+        acc = run.request_accounting(self.summary(0, 1_200_060), 20_000, 10, 70)
+        self.assertEqual((acc["shortfall"], acc["achieved_rate"]), (-60, 20_001.0))
+
+    def test_empty_window(self):
+        with self.assertRaisesRegex(BenchError, "empty measured window"):
+            run.request_accounting(self.summary(0, 0), 1, 10, 10)
+
+
+class ClientChecksTest(unittest.TestCase):
+    def verdicts(self, rate: int, achieved: float, cpu: float | None, cpus: int = 3) -> dict[str, bool]:
+        return {name: check["passed"] for name, check in run.client_checks(rate, achieved, cpu, cpus).items()}
+
+    def test_limits_of_plan_section_6(self):
+        checks = run.client_checks(100_000, 99_000.0, 150.0, 3)
+        self.assertEqual((checks["client_cpu"]["limit"], checks["achieved_rate"]["limit"]), (210.0, 99_000.0))
+        self.assertEqual(run.client_checks(1, 1.0, 1.0, 4)["client_cpu"]["limit"], 280.0)
+        self.assertEqual(checks["client_cpu"]["value"], 150.0)
+
+    def test_boundaries(self):
+        self.assertEqual(self.verdicts(100_000, 99_000.0, 209.9), {"client_cpu": True, "achieved_rate": True})
+        # CPU must stay under the limit; the rate may sit exactly on it.
+        self.assertEqual(self.verdicts(100_000, 98_999.9, 210.0), {"client_cpu": False, "achieved_rate": False})
+        self.assertEqual(self.verdicts(100_000, 120_000.0, 0.0), {"client_cpu": True, "achieved_rate": True})
+
+    def test_unmeasured_cpu_fails(self):
+        self.assertEqual(self.verdicts(1000, 1000.0, None)["client_cpu"], False)
+
+    def test_validity(self):
+        self.assertEqual(run.validity(run.client_checks(1000, 1000.0, 10.0, 3)), (True, []))
+        self.assertEqual(run.validity(run.client_checks(1000, 1.0, 10.0, 3)), (False, ["achieved_rate"]))
+        self.assertEqual(run.validity(run.client_checks(1000, 1.0, None, 3)), (False, ["client_cpu", "achieved_rate"]))
+
+
+class GzipCsvTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.raw = Path(self.tmp.name) / "oha.csv"
+
+    def test_gzips_counts_and_removes_the_raw_csv(self):
+        # More than one read chunk, so the tee and the line split meet.
+        data = csv_text([10 + i / 1000 for i in range(30_000)])
+        self.assertGreater(len(data), 1 << 20)
+        self.raw.write_bytes(data)
+        packed, summary = run.gzip_and_summarize(self.raw, 10, 70)
+        self.assertEqual(packed, self.raw.with_name("oha.csv.gz"))
+        self.assertEqual(gzip.decompress(packed.read_bytes()), data)
+        self.assertEqual((summary.rows, summary.rows_window), (30_000, 30_000))
+        self.assertEqual(os.listdir(self.tmp.name), ["oha.csv.gz"])
+
+    def test_unreadable_csv_is_kept(self):
+        self.raw.write_bytes(b"not oha\n")
+        with self.assertRaisesRegex(BenchError, "header is"):
+            run.gzip_and_summarize(self.raw, 10, 70)
+        self.assertEqual(os.listdir(self.tmp.name), ["oha.csv"])
+
+
+class SampleStepTest(unittest.TestCase):
+    def test_container_never_seen(self):
+        proc = subprocess.Popen([sys.executable, "-I", "-c", "pass"])
+        with mock.patch.object(run, "container_pid", return_value=None) as pid:
+            record = run.sample_step(proc, "c", None, 0, 2, time.monotonic() + 30)
+        self.assertEqual(record["error"], "the client container was never seen running")
+        self.assertEqual((record["samples"], record["client_pid"]), ([], None))
+        self.assertGreaterEqual(pid.call_count, 1)
+
+    def test_sampling_stops_at_the_deadline(self):
+        proc = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(30)"])
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        started = time.monotonic()
+        with tempfile.TemporaryDirectory() as cgroups, \
+                mock.patch.object(run, "CGROUP_ROOT", Path(cgroups)), \
+                mock.patch.object(run, "container_pid", return_value=proc.pid):
+            record = run.sample_step(proc, "c", proc.pid, 10, 70, time.monotonic() + 1.5)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual([s["k"] for s in record["samples"]], [0, 1])
+        self.assertIsNone(record["host_cpu_busy_percent"])  # the window was never reached
+        self.assertIsNotNone(record["samples"][0]["backend_usec"])
+
+    def test_host_busy_covers_the_window_not_the_warmup(self):
+        # warm-up 1 s, duration 3 s: the window is [1, 2] s after the start.
+        self.assertEqual(run.cpu_window(1, 3), (1, 2))
+        proc = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(30)"])
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        seen: list[float] = []
+        reads: list[float] = []
+        snapshots = iter([{0: (100, 1000)}, {0: (150, 1100)}, {0: (0, 0)}])
+
+        def container_pid(_name):
+            seen.append(time.monotonic())
+            return proc.pid
+
+        def proc_stat(_text):
+            reads.append(time.monotonic())
+            return next(snapshots)
+
+        with tempfile.TemporaryDirectory() as cgroups, \
+                mock.patch.object(run, "CGROUP_ROOT", Path(cgroups)), \
+                mock.patch.object(run, "container_pid", side_effect=container_pid), \
+                mock.patch.object(run, "parse_proc_stat_cpus", side_effect=proc_stat):
+            record = run.sample_step(proc, "c", None, 1, 3, time.monotonic() + 30)
+        self.assertEqual([s["k"] for s in record["samples"]], [0, 1, 2])
+        # Read at the window's two ends only: the first a second after the
+        # start, not at the start (which would fold the warm-up in).
+        self.assertEqual(len(reads), 2)
+        self.assertGreaterEqual(reads[0] - seen[-1], 0.9)
+        self.assertGreaterEqual(reads[1] - reads[0], 0.9)
+        self.assertEqual(record["host_cpu_busy_percent"], {"0": 50.0})
+
+    def test_without_backend_and_with_unreadable_files(self):
+        proc = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(30)"])
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        with tempfile.TemporaryDirectory() as tmp:
+            # A cpu.stat that is there but not one: recorded as missing.
+            stat = Path(tmp) / run.parse_proc_cgroup(Path(f"/proc/{proc.pid}/cgroup").read_text()).lstrip("/")
+            stat.mkdir(parents=True)
+            (stat / "cpu.stat").write_text("garbage\n")
+            with mock.patch.object(run, "CGROUP_ROOT", Path(tmp)), \
+                    mock.patch.object(run, "container_pid", return_value=proc.pid):
+                record = run.sample_step(proc, "c", None, 0, 2, time.monotonic() + 0.5)
+        self.assertEqual(record["samples"], [{"k": 0, "t": record["samples"][0]["t"], "client_usage_usec": None,
+                                             "client_user_usec": None, "client_system_usec": None,
+                                             "backend_usec": None}])
+        self.assertEqual(record["client_cgroup"], str(stat))
+
+    def test_read_parsed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cpu.stat"
+            self.assertIsNone(run.read_parsed(path, run.parse_cgroup_cpu_stat))  # missing
+            path.write_text("usage_usec 1\n")
+            self.assertIsNone(run.read_parsed(path, run.parse_cgroup_cpu_stat))  # unexpected
+            path.write_text("usage_usec 1\nuser_usec 1\nsystem_usec 0\n")
+            self.assertEqual(run.read_parsed(path, run.parse_cgroup_cpu_stat)["usage_usec"], 1)
+
+    def test_container_pid(self):
+        def inspect(stdout: str, code: int = 0):
+            return mock.patch.object(run.subprocess, "run", return_value=subprocess.CompletedProcess([], code, stdout))
+
+        for stdout, code, expected in (("1234\n", 0, 1234), ("0\n", 0, None), ("", 1, None), ("x", 0, None)):
+            with self.subTest(stdout=stdout, code=code), inspect(stdout, code):
+                self.assertEqual(run.container_pid("c"), expected)
+        with mock.patch.object(run.subprocess, "run", side_effect=OSError("no docker")):
+            self.assertIsNone(run.container_pid("c"))
+
+
 class ResultDirTest(unittest.TestCase):
     MOMENT = datetime.datetime(2026, 11, 17, 10, 30, 5, 123, tzinfo=datetime.timezone.utc)
 
@@ -340,18 +678,20 @@ class ResultDirTest(unittest.TestCase):
 class CommandsTest(unittest.TestCase):
     def test_oha_args_follow_plan_section_4(self):
         self.assertEqual(
-            run.oha_args("http://127.0.0.1:1/1kib", 20000, 64, 70),
-            "-z 70s -w -c 64 -q 20000 --latency-correction --no-tui --output-format csv"
+            run.oha_args("http://127.0.0.1:1/1kib", 20000, 64, 70, 3),
+            "-z 70s -w -c 64 -q 20000 --latency-correction --worker-threads 3 --no-tui --output-format csv"
             " http://127.0.0.1:1/1kib".split(),
         )
-        self.assertEqual(run.oha_args("u", 1, 2, 3, keepalive=False)[-2:], ["--disable-keepalive", "u"])
+        self.assertEqual(run.oha_args("u", 1, 2, 3, 4, keepalive=False)[-2:], ["--disable-keepalive", "u"])
 
     def test_docker_run(self):
         self.assertEqual(
             run.docker_run_command("img@sha256:x", [6, 4, 5], "n", ["-z", "1s"]),
             "docker run --rm --name n --log-driver none --network host --cpuset-cpus 4-6"
-            " img@sha256:x -z 1s".split(),
+            " --ulimit nofile=17408:17408 img@sha256:x -z 1s".split(),
         )
+        # Enough descriptors for S2's largest step (PLAN.md §4).
+        self.assertGreater(run.NOFILE_REQUIRED, 16_384)
 
     def test_backend(self):
         self.assertEqual(
@@ -374,10 +714,18 @@ class CommandsTest(unittest.TestCase):
 
     def test_parse_args(self):
         args = run.parse_args(["--rate", "20000"])
-        self.assertEqual((args.proxy, args.rate, args.connections, args.path, args.duration),
-                         ("baseline", 20000, 64, "/1kib", 70))
+        self.assertEqual((args.proxy, args.rate, args.connections, args.path, args.duration, args.warmup),
+                         ("baseline", [20000], 64, "/1kib", 70, 10))
+        args = run.parse_args(["--rate", "1000", "2000", "--duration", "20", "--warmup", "0"])
+        self.assertEqual((args.rate, args.duration, args.warmup), ([1000, 2000], 20, 0))
+        bads = (
+            ["--rate", "0"], [], ["--rate"], ["--rate", "1", "--proxy", "sozu"], ["--rate", "1", "--path", "/x"],
+            ["--rate", "1", "--duration", "10"],  # no measured window after the 10 s warm-up
+            ["--rate", "1", "--duration", "5", "--warmup", "5"],
+            ["--rate", "1", "--warmup", "-1"],
+        )
         with mock.patch("sys.stderr"):
-            for bad in (["--rate", "0"], [], ["--rate", "1", "--proxy", "sozu"], ["--rate", "1", "--path", "/x"]):
+            for bad in bads:
                 with self.subTest(argv=bad), self.assertRaises(SystemExit):
                     run.parse_args(bad)
 
@@ -511,11 +859,20 @@ class BackendTest(unittest.TestCase):
 
 
 # A container is a detached process, registered in <log>.<name>.pid once
-# "created"; `rm -f` kills it. Like the real client, `run` ignores SIGTERM and
-# exits once its container is gone.
+# "created"; `rm -f` kills it and `inspect` prints its pid. Like the real
+# client, `run` ignores SIGTERM and exits once its container is gone. In "ok"
+# mode the client is its own container for FAKE_DOCKER_RUN_S seconds, writing
+# a cpu.stat that grows by FAKE_CPU_RATE CPUs (to FAKE_CPU_STAT, if set), then
+# prints a csv with one row per start in FAKE_DOCKER_STARTS.
 FAKE_DOCKER = """\
 import json, os, signal, subprocess, sys, time
 log = os.environ["FAKE_DOCKER_LOG"]
+if sys.argv[1] == "inspect":  # polled; not logged, to keep the log readable
+    try:
+        with open(f"{log}.{sys.argv[-1]}.pid") as f:
+            sys.exit(print(f.read()))
+    except FileNotFoundError:
+        sys.exit(f"No such object: {sys.argv[-1]}")
 with open(log, "a") as f:
     f.write(" ".join(sys.argv[1:]) + "\\n")
 if sys.argv[1] == "rm":
@@ -552,8 +909,23 @@ if mode in ("hang", "late"):
     with open(f"{log}.{name}.pid", "w") as f:
         f.write(str(container.pid))
     sys.exit(137 if container.wait() else 0)
+name = sys.argv[sys.argv.index("--name") + 1]
+pidfile = f"{log}.{name}.pid"
+with open(pidfile, "w") as f:
+    f.write(str(os.getpid()))
+started = time.monotonic()
+stat, cpus = os.environ.get("FAKE_CPU_STAT"), float(os.environ.get("FAKE_CPU_RATE", "0"))
+while time.monotonic() - started < float(os.environ.get("FAKE_DOCKER_RUN_S", "0")):
+    if stat:
+        usage = int((time.monotonic() - started) * cpus * 1e6)
+        with open(stat + ".tmp", "w") as f:
+            f.write(f"usage_usec {usage}\\nuser_usec {usage // 4}\\nsystem_usec {usage - usage // 4}\\n")
+        os.replace(stat + ".tmp", stat)
+    time.sleep(0.02)
+os.remove(pidfile)
 print("request-start,DNS,DNS+dialup,Response-delay,request-duration,bytes,status")
-print("0.001,0,0.0001,0.0002,0.0003,1024,200")
+for start in os.environ.get("FAKE_DOCKER_STARTS", "0.001").split(","):
+    print(f"{start},0,0.0001,0.0002,0.0003,1024,200")
 """
 
 
@@ -577,13 +949,23 @@ class FakeToolsTest(unittest.TestCase):
         write_script(bindir / "docker", FAKE_DOCKER)
         write_script(bindir / "taskset", FAKE_TASKSET)
         self.log = self.dir / "docker.log"
-        patch = mock.patch.dict(os.environ, {
-            "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}",
-            "FAKE_DOCKER_LOG": str(self.log),
-            "FAKE_DOCKER_MODE": "ok",
-        })
-        patch.start()
-        self.addCleanup(patch.stop)
+        # The fake client runs in this process's cgroup; its cpu.stat is
+        # faked under a private cgroup root.
+        cgroup_root = self.dir / "cgroup"
+        own_cgroup = run.parse_proc_cgroup(Path("/proc/self/cgroup").read_text())
+        self.cpu_stat = cgroup_root / own_cgroup.lstrip("/") / "cpu.stat"
+        self.cpu_stat.parent.mkdir(parents=True)
+        for patch in (
+            mock.patch.dict(os.environ, {
+                "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}",
+                "FAKE_DOCKER_LOG": str(self.log),
+                "FAKE_DOCKER_MODE": "ok",
+                "FAKE_CPU_STAT": str(self.cpu_stat),
+            }),
+            mock.patch.object(run, "CGROUP_ROOT", cgroup_root),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
         self.addCleanup(self.kill_left_containers)
 
     def left_containers(self) -> list[str]:
@@ -598,39 +980,101 @@ class FakeToolsTest(unittest.TestCase):
 class RunStepTest(FakeToolsTest):
     def setUp(self):
         super().setUp()
-        self.spec = run.StepSpec("baseline", "/1kib", 64, 20000, duration_s=1)
+        self.spec = run.StepSpec("baseline", "/1kib", 64, 20000, duration_s=1, warmup_s=0)
         self.run_dir = self.dir / "20261117T000000Z-abc"
         self.step_dir = self.run_dir / "steps" / "001-baseline-1kib-c64-q20000"
 
-    def run_step(self, mode: str) -> dict:
-        os.environ["FAKE_DOCKER_MODE"] = mode
+    def run_step(self, mode: str, spec: run.StepSpec | None = None, **env: str) -> dict:
+        os.environ.update(FAKE_DOCKER_MODE=mode, **env)
         with contextlib.redirect_stdout(io.StringIO()):
             return run.run_step(
-                run.Recorder(), self.run_dir, self.step_dir.name, 1, self.spec,
-                "http://127.0.0.1:9", "img@sha256:x", [4, 5, 6],
+                run.Recorder(), self.run_dir, self.step_dir.name, 1, spec or self.spec,
+                "http://127.0.0.1:9", "img@sha256:x", [4, 5, 6], backend_pid=os.getpid(),
             )
 
     def step_json(self) -> dict:
         return json.loads((self.step_dir / "step.json").read_text())
 
+    # 2 s at 2 req/s, measured from 0 s: the window holds 4 scheduled
+    # requests, and the CPU window runs from 0 s to 1 s.
+    MEASURED = run.StepSpec("baseline", "/1kib", 64, 2, duration_s=2, warmup_s=0)
+
     def test_completed_step(self):
-        meta = self.run_step("ok")
+        meta = self.run_step("ok", self.MEASURED, FAKE_DOCKER_RUN_S="1.4", FAKE_CPU_RATE="1",
+                             FAKE_DOCKER_STARTS="0.1,0.6,1.1,1.6,2.1")
         self.assertEqual(meta, self.step_json())
         self.assertEqual(meta["status"], "completed")
         self.assertEqual(meta["exit_code"], 0)
         self.assertEqual(
             {k: meta[k] for k in ("proxy", "target_rate", "connections", "url", "duration_s", "warmup_s")},
-            {"proxy": "baseline", "target_rate": 20000, "connections": 64,
-             "url": "http://127.0.0.1:9/1kib", "duration_s": 1, "warmup_s": 10},
+            {"proxy": "baseline", "target_rate": 2, "connections": 64,
+             "url": "http://127.0.0.1:9/1kib", "duration_s": 2, "warmup_s": 0},
         )
         self.assertLessEqual(meta["started"], meta["finished"])
         self.assertEqual(meta["command"][:2], ["docker", "run"])
-        self.assertIn("--cpuset-cpus 4-6", " ".join(meta["command"]))
+        command = " ".join(meta["command"])
+        self.assertIn("--cpuset-cpus 4-6", command)
+        self.assertIn(f"--ulimit nofile={run.NOFILE_REQUIRED}:{run.NOFILE_REQUIRED}", command)
+        self.assertIn("--worker-threads 3", command)
         self.assertEqual(meta["container"], "latency-oha-20261117T000000Z-abc-001")
-        csv = (self.step_dir / "oha.csv").read_text()
-        self.assertTrue(csv.startswith("request-start,"))
-        self.assertEqual(meta["csv_bytes"], len(csv))
-        self.assertEqual(sorted(os.listdir(self.step_dir)), ["oha.csv", "oha.stderr", "step.json"])
+        # The csv is gzipped, and the raw one removed.
+        self.assertEqual(sorted(os.listdir(self.step_dir)), ["oha.csv.gz", "oha.stderr", "step.json"])
+        with gzip.open(self.step_dir / "oha.csv.gz", "rt") as f:
+            csv = f.read()
+        self.assertTrue(csv.startswith(run.OHA_CSV_HEADER + "\n"))
+        self.assertEqual(meta["csv"], "oha.csv.gz")
+        self.assertEqual(meta["csv_raw_bytes"], len(csv))
+        self.assertEqual(meta["csv_bytes"], (self.step_dir / "oha.csv.gz").stat().st_size)
+        # The row after the window is not counted.
+        requests = meta["requests"]
+        self.assertEqual(
+            {k: requests[k] for k in ("window_s", "scheduled", "rows", "rows_window", "rows_after",
+                                      "shortfall", "achieved_rate", "status", "bytes")},
+            {"window_s": [0, 2], "scheduled": 4, "rows": 5, "rows_window": 4, "rows_after": 1,
+             "shortfall": 0, "achieved_rate": 2.0, "status": {"200": 4}, "bytes": {"1024": 4}},
+        )
+        # About one CPU, of which a quarter in user space; the backend
+        # (this test process) is measured too.
+        cpu = meta["cpu"]
+        self.assertEqual(cpu["window_s"], [0, 1])
+        self.assertAlmostEqual(cpu["client_percent"], 100, delta=15)
+        self.assertAlmostEqual(cpu["client_user_percent"], 25, delta=5)
+        self.assertIsNotNone(cpu["backend_percent"])
+        self.assertLessEqual({str(c) for c in os.sched_getaffinity(0)}, set(cpu["host_cpu_busy_percent"]))
+        self.assertEqual([s["k"] for s in meta["cpu_samples"]], [0, 1])
+        self.assertEqual(meta["client"]["client_cgroup"], str(self.cpu_stat.parent))
+        self.assertEqual(set(meta["client"]["client_nofile"]), {"soft", "hard"})
+        self.assertEqual(meta["checks"]["client_cpu"]["limit"], 210.0)
+        self.assertEqual(meta["checks"]["achieved_rate"]["limit"], 1.98)
+        self.assertEqual((meta["valid"], meta["invalid_reasons"]), (True, []))
+        self.assertEqual(len(meta["loadavg_start"]), 3)
+
+    def test_failed_checks_mark_the_step_invalid_without_aborting(self):
+        # 2.5 CPUs is over 70% of 3, and 1 row of 4 is under 99% of the rate.
+        meta = self.run_step("ok", self.MEASURED, FAKE_DOCKER_RUN_S="1.4", FAKE_CPU_RATE="2.5",
+                             FAKE_DOCKER_STARTS="0.5")
+        self.assertEqual(meta["status"], "completed")
+        self.assertGreater(meta["cpu"]["client_percent"], 210)
+        self.assertEqual(meta["requests"]["shortfall"], 3)
+        self.assertEqual((meta["valid"], meta["invalid_reasons"]), (False, ["client_cpu", "achieved_rate"]))
+        self.assertEqual(self.step_json()["valid"], False)
+
+    def test_unmeasured_client_cpu_fails_its_check(self):
+        # oha exits before the end of the CPU window: no CPU average.
+        meta = self.run_step("ok", self.MEASURED, FAKE_DOCKER_STARTS="0.1,0.6,1.1,1.6")
+        self.assertEqual(meta["status"], "completed")
+        self.assertIsNone(meta["cpu"]["client_percent"])
+        self.assertEqual(meta["checks"]["achieved_rate"]["passed"], True)
+        self.assertEqual((meta["valid"], meta["invalid_reasons"]), (False, ["client_cpu"]))
+
+    def test_bad_csv_fails_the_step_and_keeps_it(self):
+        meta_dir = self.step_dir
+        with self.assertRaisesRegex(BenchError, "csv row 1 has 1 fields"):
+            self.run_step("ok", FAKE_DOCKER_STARTS="0.1\nnot-a-row")
+        meta = self.step_json()
+        self.assertEqual(meta["status"], "failed")
+        self.assertEqual(sorted(os.listdir(meta_dir)), ["oha.csv", "oha.stderr", "step.json"])
+        self.assertEqual(meta["csv_bytes"], (meta_dir / "oha.csv").stat().st_size)
 
     def test_failed_oha_is_recorded(self):
         with self.assertRaisesRegex(BenchError, "oha exited with status 1: connection refused"):
@@ -839,9 +1283,9 @@ class MainRunTest(FakeToolsTest):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def main(self) -> Path:
-        argv = ["--rate", "20000", "--duration", "1", "--backend-bin", str(self.backend),
-                "--results-dir", str(self.results)]
+    def main(self, *rates: str) -> Path:
+        argv = ["--rate", *(rates or ["20000"]), "--duration", "1", "--warmup", "0",
+                "--backend-bin", str(self.backend), "--results-dir", str(self.results)]
         with contextlib.redirect_stdout(io.StringIO()):
             try:
                 self.assertEqual(run.main(argv), 0)
@@ -855,7 +1299,7 @@ class MainRunTest(FakeToolsTest):
         self.assertEqual(
             sorted(str(p.relative_to(run_dir)) for p in run_dir.rglob("*") if p.is_file()),
             ["backend.log", "lscpu-e.txt", "run.json",
-             f"{step}/oha.csv", f"{step}/oha.stderr", f"{step}/step.json"],
+             f"{step}/oha.csv.gz", f"{step}/oha.stderr", f"{step}/step.json"],
         )
         meta = json.loads((run_dir / "run.json").read_text())
         self.assertEqual(meta["status"], "completed")
@@ -870,8 +1314,24 @@ class MainRunTest(FakeToolsTest):
         purposes = [c["purpose"] for c in meta["commands"]]
         self.assertEqual(purposes[0], "cpu topology")
         self.assertEqual(purposes[-2:], ["backend", f"oha step {Path(step).name}"])
-        self.assertEqual(json.loads((run_dir / step / "step.json").read_text())["status"], "completed")
+        step_meta = json.loads((run_dir / step / "step.json").read_text())
+        self.assertEqual(step_meta["status"], "completed")
+        # One row of 20,000 scheduled: invalid, recorded, and the run goes on.
+        self.assertEqual((step_meta["valid"], step_meta["requests"]["shortfall"]), (False, 19_999))
+        self.assertIn("achieved_rate", step_meta["invalid_reasons"])
         self.assertEqual((run_dir / "lscpu-e.txt").read_text(), LSCPU_5800X3D)
+
+    def test_several_rates_run_one_step_each_on_one_backend(self):
+        run_dir = self.main("1000", "2000")
+        meta = json.loads((run_dir / "run.json").read_text())
+        self.assertEqual(meta["status"], "completed")
+        self.assertEqual(meta["steps"], ["steps/001-baseline-1kib-c64-q1000", "steps/002-baseline-1kib-c64-q2000"])
+        purposes = [c["purpose"] for c in meta["commands"]]
+        self.assertEqual(purposes.count("backend"), 1)
+        for index, step in enumerate(meta["steps"], 1):
+            step_meta = json.loads((run_dir / step / "step.json").read_text())
+            self.assertEqual((step_meta["index"], step_meta["status"]), (index, "completed"))
+            self.assertEqual(step_meta["container"], f"latency-oha-{run_dir.name}-{index:03d}")
 
     def test_failed_step_still_stops_the_backend_and_records_why(self):
         os.environ["FAKE_DOCKER_MODE"] = "fail"

@@ -5,21 +5,24 @@ against a direct-to-backend baseline. It is meant to answer the comparison asked
 [sozu-proxy/sozu#34](https://github.com/sozu-proxy/sozu/issues/34).
 
 - **Plan:** [`PLAN.md`](PLAN.md): goals, method, scenarios, validity checks and milestones.
-- **Status:** milestones 1 (the backend server, [`backend/`](backend/README.md)) and 2
-  (the `run.py` skeleton, baseline only) are done; milestone 3 (confirming oha's
-  behaviour and measuring its ceiling) is next. No published results yet.
+- **Status:** milestones 1 (the backend server, [`backend/`](backend/README.md)),
+  2 (the `run.py` skeleton, baseline only) and 3 (oha's behaviour, its ceiling and
+  the client-headroom checks, [`CLIENT.md`](CLIENT.md)) are done; milestone 4 (the
+  wrk2 cross-check) is next. No published results yet.
 
 ## Running
 
-`run.py` uses only the Python standard library. As it stands it runs one step
-against the backend directly (the baseline); proxies, scenarios, the validity
-checks and `analyze.py` come with later milestones.
+`run.py` uses only the Python standard library. As it stands it runs steps
+against the backend directly (the baseline) and applies the client-headroom
+checks of PLAN.md §6; proxies, scenarios, the other checks and `analyze.py`
+come with later milestones.
 
 ```bash
 cd bench/latency
 python3 -I run.py --rate 20000                # 70 s at 20,000 req/s, 64 connections, /1kib
+python3 -I run.py --rate 50000 100000 150000  # one step per rate, in order, on one backend
 python3 -I run.py --rate 20000 --dry-run      # only check the machine and print the CPU split
-python3 -I run.py --help                      # --connections, --path, --duration, --backend-bin, ...
+python3 -I run.py --help                      # --connections, --path, --duration, --warmup, --backend-bin, ...
 python3 -I -m unittest                        # unit tests of run.py
 ```
 
@@ -44,9 +47,34 @@ What a run does, in order:
 3. Raises its soft `RLIMIT_NOFILE` for the backend if needed, builds the backend,
    starts it with `taskset` on its cores on a free loopback port, and waits until
    it accepts connections.
-4. Runs oha in its container, on the client cores:
-   `docker run --rm --log-driver none --network host --cpuset-cpus <client> <oha image> -z 70s -w -c <conns> -q <rate> --latency-correction --no-tui --output-format csv <url>`.
-5. Stops the backend, also on errors, Ctrl-C and SIGTERM (oha's container is then
+4. Runs oha in its container, on the client cores, once per `--rate`:
+   `docker run --rm --log-driver none --network host --cpuset-cpus <client> --ulimit nofile=17408:17408 <oha image> -z 70s -w -c <conns> -q <rate> --latency-correction --worker-threads <client CPUs> --no-tui --output-format csv <url>`.
+   `--worker-threads` matters: oha defaults to the host's physical core count
+   (8), whatever the cpuset, which in a closed loop costs it about 20% of its
+   throughput and most of its tail on 3 CPUs. In the open loop run here, 3
+   threads take about 30% off the median at 100,000 req/s, leave p99 as it was
+   and use about 7% more CPU ([`CLIENT.md`](CLIENT.md)). With the plan's split,
+   the client-CPU check fails from about 120,000 req/s at 1 KiB.
+5. While oha runs, samples once a second, from the moment its container has a
+   process: the container's CPU from its cgroup's `cpu.stat` (all of oha's
+   threads), the backend's from `/proc/<pid>/stat`, and every CPU's busy time
+   from `/proc/stat` at both ends of the window, which shows what else ran on
+   the measured cores. None of it needs root.
+6. Once oha exits, gzips its csv (about 3.5 times smaller) in one pass that
+   also counts its rows, and applies the client-headroom checks of PLAN.md §6:
+   - **client CPU** averaged over seconds 10 to 69 (with the default 70 s step
+     and 10 s warm-up) under 70% of its cpuset
+     (210% of one CPU for 3); the window stops one second short of the end so
+     its last sample cannot race oha's exit, and a CPU it could not measure
+     fails the check;
+   - **achieved rate**, the rows whose `request-start` is in [10 s, 70 s)
+     divided by 60 s, at least 99% of the target. Failed requests have no
+     row, nor do the ones oha never sent before the deadline, so the
+     shortfall, `rate × 60 − rows`, counts both.
+
+   A failed check marks the step `"valid": false` in its `step.json`, with
+   the failed checks in `invalid_reasons`; the run goes on.
+7. Stops the backend, also on errors, Ctrl-C and SIGTERM (oha's container is then
    removed too, retrying until its docker client has exited, since the client
    may still create it after a first removal), and marks the run `completed`,
    `failed` or `interrupted`.
@@ -58,8 +86,8 @@ Each run writes `results/<UTC time>-<git sha>[-dirty]/` (gitignored):
 | `run.json` | Status, start and end times, kernel, CPU model, governor, boost, git SHA and dirty state, the CPU split, oha's image digest, the backend binary's SHA-256 and version, and every command run |
 | `lscpu-e.txt` | The `lscpu -e` output the CPU split was derived from |
 | `backend.log` | The backend's stdout and stderr |
-| `steps/<NNN>-<proxy>-<path>-c<conns>-q<rate>/step.json` | Target rate, connections, URL, proxy (`baseline`), duration and warm-up, the exact oha command, start and end times, exit code |
-| `steps/.../oha.csv` | oha's raw csv, one row per successful request (about 70 MB for 70 s at 20,000 req/s) |
+| `steps/<NNN>-<proxy>-<path>-c<conns>-q<rate>/step.json` | Target rate, connections, URL, proxy (`baseline`), duration and warm-up, the exact oha command, start and end times, load average, exit code; then `requests` (scheduled, rows before, in and after the window, shortfall, achieved rate, status codes and body sizes in the window), `cpu` (client total, user and system, and backend CPU over the window, in percent of one CPU, and every CPU's busy share), `client` (oha's pid, cgroup and file-descriptor limit), `checks` with each check's value, limit and verdict, `valid`, `invalid_reasons`, and the raw once-a-second `cpu_samples` |
+| `steps/.../oha.csv.gz` | oha's csv, gzipped, one row per successful request (about 20 MB for 70 s at 20,000 req/s, 200 MB at 200,000); left as `oha.csv` if oha failed or its csv is not oha's |
 | `steps/.../oha.stderr` | oha's stderr |
 
 ## Background: issue #34 transcript
