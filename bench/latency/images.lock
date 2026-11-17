@@ -1,5 +1,28 @@
-# Container images of the latency benchmark (PLAN.md §2, §5), pinned by digest.
-# One image per line: <name> <reference>. The reference must carry an
+# Container images of the latency benchmark (PLAN.md §2, §5). run.py reads
+# this file and checks every image a run uses before its first timed step.
+#
+# A registry image: <name> <reference>. The reference must carry an
 # `@sha256:` digest; the tag before it is only there for the reader, Docker
-# resolves the image by its digest alone. run.py reads this file.
+# resolves the image by its digest alone, and run.py pulls it if absent.
 oha ghcr.io/hatoo/oha:1.17.0@sha256:9e8cd7468794d692acda410de42738aa1d2fa0268a5c56d1d58581874ee2b0eb
+
+# A locally built image has no registry digest. It is pinned by its image id
+# (`id=`), which steps run, together with how it was built: `source=` (repo
+# and commit), `dockerfile=` (a path in that source, or here relative to
+# bench/latency/) and `base=` (the base images, by digest). run.py refuses to
+# run when the id is absent or its tag points at another image; it never
+# builds one.
+#
+# oha 1.17.0 plus one commit that reserves the result list before the run and
+# adds --prefault-results (CLIENT.md, "Result-list stalls"). The commit is
+# a77950e on branch perf/preallocate-results of a local clone of
+# github.com/hatoo/oha, on top of v1.17.0 (4098f12); it is not published.
+# Built with that repository's own Dockerfile (`docker build -t
+# oha-bench:prealloc .`), whose base images are tags; their digests are those
+# below, so with them a rebuild from a77950e gives this id (checked
+# 2026-11-17 with `docker buildx build --build-context`, see CLIENT.md).
+oha-prealloc oha-bench:prealloc id=sha256:b87ea08a6158410af8872195bd1b21577d63b04a1f294974b269393fe2940097 source=hatoo/oha@a77950ee55ef9cbcbc7dfa4673ccdd11eaa99139 dockerfile=Dockerfile base=docker.io/library/rust:slim@sha256:cc9edbcadf2c27013a642b1d1bb7504e26b1142d6b5ebe58f64cf2eb2bc128ae,registry.fedoraproject.org/fedora-minimal:latest@sha256:1157143a94cded6caec88763298aca87ba8e7c2146e069ca9337a16a18e3b2b5
+#
+# wrk2 at its last upstream commit, built by wrk2/Dockerfile here
+# (`docker build -t latency-wrk2:44a94c1 wrk2`), base pinned in it.
+wrk2 latency-wrk2:44a94c1 id=sha256:2cdd31f4ce560c48eeb948ba64abcbf1a6e96769eaea46526cb441c546fe7d13 source=https://github.com/giltene/wrk2@44a94c17d8e6a0bac8559b53da76848e430cb7a7 dockerfile=wrk2/Dockerfile base=debian:bookworm-slim@sha256:f06537653ac770703bc45b4b113475bd402f451e85223f0f2837acbf89ab020a

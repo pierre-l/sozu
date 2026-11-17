@@ -7,8 +7,14 @@ against a direct-to-backend baseline. It is meant to answer the comparison asked
 - **Plan:** [`PLAN.md`](PLAN.md): goals, method, scenarios, validity checks and milestones.
 - **Status:** milestones 1 (the backend server, [`backend/`](backend/README.md)),
   2 (the `run.py` skeleton, baseline only) and 3 (oha's behaviour, its ceiling and
-  the client-headroom checks, [`CLIENT.md`](CLIENT.md)) are done; milestone 4 (the
-  wrk2 cross-check) is next. No published results yet.
+  the client-headroom checks, [`CLIENT.md`](CLIENT.md)) are done. Milestone 4 (the
+  wrk2 cross-check) is built but blocked on the user. `run.py` runs wrk2, oha and
+  a locally built oha (`oha-prealloc`), interleaved. The sweep waits for the CPU
+  governor to be set back to `performance` with boost off, which takes root, and
+  for a decision on its 10% criterion, which wrk2's ±1 ms resolution cannot meet
+  at sub-millisecond latency ([`CLIENT.md`](CLIENT.md#decisions-waiting-for-the-user)).
+  Next: run the sweep, then milestone 5 (Sōzu and HAProxy over HTTP). No
+  published results yet.
 
 ## Running
 
@@ -21,16 +27,36 @@ come with later milestones.
 cd bench/latency
 python3 -I run.py --rate 20000                # 70 s at 20,000 req/s, 64 connections, /1kib
 python3 -I run.py --rate 50000 100000 150000  # one step per rate, in order, on one backend
+python3 -I run.py --rate 50000 100000 --client oha oha-prealloc wrk2 --repetitions 3
+                                              # at each rate one step per client; the order rotates per repetition
 python3 -I run.py --rate 20000 --dry-run      # only check the machine and print the CPU split
 python3 -I run.py --help                      # --connections, --path, --duration, --warmup, --backend-bin, ...
 python3 -I -m unittest                        # unit tests of run.py
 ```
 
+The clients (`--client`, default `oha`) are:
+
+- `oha`, the published oha 1.17.0, the benchmark's client;
+- `oha-prealloc`, oha 1.17.0 plus a local patch that reserves its result list
+  before the run, run with `--prefault-results` ([`CLIENT.md`](CLIENT.md));
+- `wrk2`, the cross-check of milestone 4, with `-t <client CPUs> -c <conns>
+  -d <duration> -R <rate> --latency -U`. wrk2 measures only after its own
+  calibration, 10 s plus 5 ms per connection and thread (10.105 s for 64
+  connections on 3 threads), and opens `conns / threads` connections per
+  thread (63 for 64). It ignores `--warmup`, so with wrk2 `run.py` requires
+  `--warmup` to be that start rounded down (10 by default), and oha's window
+  and the CPU window start within the same second as wrk2's.
+
 Requirements: Linux with `lscpu` and `taskset` (util-linux), `cargo` (it builds
 the backend in release mode unless `--backend-bin` is given), `git`, and Docker
 with the current user in the `docker` group (see [`PLAN.md`](PLAN.md) §2 for why
 not podman). The oha image is pulled by the digest in [`images.lock`](images.lock)
-if it is not present yet. Nothing needs root and `run.py` changes no system setting.
+if it is not present yet. Locally built images are pinned there by image id and
+are never pulled or built by `run.py`. Before any timed step, `run.py` checks
+that each one is present and that its tag still points at it, and runs it by
+id. `images.lock` says how to build each one: the wrk2 image with
+`docker build -t latency-wrk2:44a94c1 wrk2`, from [`wrk2/Dockerfile`](wrk2/Dockerfile).
+Nothing needs root and `run.py` changes no system setting.
 
 What a run does, in order:
 
@@ -47,7 +73,8 @@ What a run does, in order:
 3. Raises its soft `RLIMIT_NOFILE` for the backend if needed, builds the backend,
    starts it with `taskset` on its cores on a free loopback port, and waits until
    it accepts connections.
-4. Runs oha in its container, on the client cores, once per `--rate`:
+4. Runs the client in its container, on the client cores, once per `--rate`
+   and `--client` (wrk2's invocation is above). For oha:
    `docker run --rm --log-driver none --network host --cpuset-cpus <client> --ulimit nofile=17408:17408 <oha image> -z 70s -w -c <conns> -q <rate> --latency-correction --worker-threads <client CPUs> --no-tui --output-format csv <url>`.
    `--worker-threads` matters: oha defaults to the host's physical core count
    (8), whatever the cpuset, which in a closed loop costs it about 20% of its
@@ -72,9 +99,13 @@ What a run does, in order:
      row, nor do the ones oha never sent before the deadline, so the
      shortfall, `rate × 60 − rows`, counts both.
 
+   For wrk2, it parses wrk2's report into `step.json` instead. Its achieved
+   rate is the corrected histogram's count over wrk2's own measured window
+   ([10.105 s, 70 s) for 64 connections on 3 threads).
+
    A failed check marks the step `"valid": false` in its `step.json`, with
    the failed checks in `invalid_reasons`; the run goes on.
-7. Stops the backend, also on errors, Ctrl-C and SIGTERM (oha's container is then
+7. Stops the backend, also on errors, Ctrl-C and SIGTERM (the client's container is then
    removed too, retrying until its docker client has exited, since the client
    may still create it after a first removal), and marks the run `completed`,
    `failed` or `interrupted`.
@@ -83,12 +114,13 @@ Each run writes `results/<UTC time>-<git sha>[-dirty]/` (gitignored):
 
 | File | Content |
 |---|---|
-| `run.json` | Status, start and end times, kernel, CPU model, governor, boost, git SHA and dirty state, the CPU split, oha's image digest, the backend binary's SHA-256 and version, and every command run |
+| `run.json` | Status, start and end times, kernel, CPU model, governor, boost, git SHA and dirty state, the CPU split, every client's image (`clients`: its lock name, the reference or id it runs by, its id, and for a local image its tag's id and how it was built), the repetitions, the backend binary's SHA-256 and version, and every command run |
 | `lscpu-e.txt` | The `lscpu -e` output the CPU split was derived from |
 | `backend.log` | The backend's stdout and stderr |
-| `steps/<NNN>-<proxy>-<path>-c<conns>-q<rate>/step.json` | Target rate, connections, URL, proxy (`baseline`), duration and warm-up, the exact oha command, start and end times, load average, exit code; then `requests` (scheduled, rows before, in and after the window, shortfall, achieved rate, status codes and body sizes in the window), `cpu` (client total, user and system, and backend CPU over the window, in percent of one CPU, and every CPU's busy share), `client` (oha's pid, cgroup and file-descriptor limit), `checks` with each check's value, limit and verdict, `valid`, `invalid_reasons`, and the raw once-a-second `cpu_samples` |
-| `steps/.../oha.csv.gz` | oha's csv, gzipped, one row per successful request (about 20 MB for 70 s at 20,000 req/s, 200 MB at 200,000); left as `oha.csv` if oha failed or its csv is not oha's |
-| `steps/.../oha.stderr` | oha's stderr |
+| `steps/<NNN>-<proxy>-<path>-c<conns>-q<rate>-<client>/step.json` | Target rate, connections, URL, proxy (`baseline`), the client (`client_name`, `client_tool`), the exact `image` it ran, its `client_args` and the whole `command`, the repetition, duration and warm-up, start and end times, load average, exit code; then `requests` (for oha: scheduled, rows before, in and after the window, shortfall, achieved rate, status codes and body sizes in the window; for wrk2: its measured window, scheduled, measured, shortfall, achieved rate, the whole run's request count, socket errors and non-2xx/3xx responses), for wrk2 a `wrk2` section (corrected and uncorrected p50, p90, p99, p99.9, p99.99 and max in ms, the full percentile spectra, calibration, connections opened), `cpu` (client total, user and system, and backend CPU over the window, in percent of one CPU, and every CPU's busy share), `client` (the container's pid, cgroup and file-descriptor limit), `checks` with each check's value, limit and verdict, `valid`, `invalid_reasons`, and the raw once-a-second `cpu_samples` |
+| `steps/.../oha.csv.gz` | oha's csv (both oha clients), gzipped, one row per successful request (about 20 MB for 70 s at 20,000 req/s, 200 MB at 200,000); left as `oha.csv` if oha failed or its csv is not oha's |
+| `steps/.../wrk2.out` | wrk2's report (stdout), which `step.json`'s `wrk2` section is parsed from |
+| `steps/.../oha.stderr`, `wrk2.stderr` | the client's stderr |
 
 ## Background: issue #34 transcript
 
