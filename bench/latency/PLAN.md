@@ -15,8 +15,8 @@ Phase 1 covers HTTP/1.1 and HTTPS (HTTP/1.1 over TLS 1.3), on one machine.
 
 | Topic | Decision |
 |---|---|
-| Load generator | **oha** (`hatoo/oha`, v1.17.0 at the time of writing), with wrk2 used once as a cross-check |
-| Packaging | HAProxy, nginx, Traefik and the oha client in **digest-pinned Docker containers** (`docker run --network host --cpuset-cpus`, digests in `images.lock`); Sōzu as a release build of the current branch, pinned the same way |
+| Load generator | **oha** (`hatoo/oha`, v1.17.0 at the time of writing), with wrk2 used once as a cross-check. `run.py --client` also runs wrk2 and `oha-prealloc`, a local oha build ([`CLIENT.md`](CLIENT.md)) |
+| Packaging | HAProxy, nginx, Traefik and the oha client in **digest-pinned Docker containers** (`docker run --network host --cpuset-cpus`, digests in `images.lock`); Sōzu as a release build of the current branch, pinned the same way. Locally built images (wrk2, `oha-prealloc`) are pinned in `images.lock` by image id, with how they were built |
 | Location | `bench/latency/` in this repo |
 | Proxies compared | Sōzu, HAProxy, nginx, Traefik, and a direct-to-backend baseline |
 
@@ -77,18 +77,28 @@ Caveats to handle:
   absolute numbers are those of millisecond bursts, not of a smooth arrival.
   `analyze.py` reports `request-duration − Response-delay` (the wait before the
   send, plus the body's transfer) next to the latency, so the client's share
-  can be told apart, and milestone 4 compares with wrk2, which paces each
-  connection on its own.
+  can be told apart. Milestone 4 was expected to separate the client's share
+  by comparing with wrk2, which paces each connection on its own; this
+  turned out wrong: wrk2 waits on a 1 ms timer too, and that wait counts in
+  its corrected latency, so only the uncorrected comparison (oha's TTFB
+  against wrk2's `-U`) leaves both schedulers out
+  ([`CLIENT.md`](CLIENT.md#what-the-comparison-can-and-cannot-settle)).
 - The stamp is taken when the scheduler task runs, so a stall of oha's own
   scheduler is not corrected for coordinated omission: only the target's
   stalls are.
 - oha keeps every result in memory until the end, in one growing list, and
-  stalls for 10 to 100 ms each time that list doubles past 2^21, 2^22 and 2^23
-  entries. In a 70 s step this sets p99.9 at 100k req/s (42.7 ms, where TTFB's
-  p99.9 is 3.7 ms), not yet at 50k. It is client-side and much the same for
-  every proxy, but it hides the target's own p99.9 there. Whether to shorten
-  the steps at high rates (below 2^22 = 4.2 M rows), or to report p99.9 only
-  below about 50k req/s, waits for the wrk2 comparison of milestone 4.
+  can stall for 10 to 100 ms when that list doubles past 2^21, 2^22 and 2^23
+  entries. Milestone 3 took this stall for the cause of p99.9 at 100k req/s
+  (42.7 ms, where TTFB's p99.9 is 3.7 ms); a later A/B test corrected that
+  ([`CLIENT.md`](CLIENT.md#result-list-stalls-after-milestone-3)): the
+  doubling stall is intermittent (one stock run in five), and the usual
+  p99.9 at 100k is 7 to 11 ms, set by 10 to 16 ms stalls of unknown origin
+  (host noise is suspected) that a build reserving the list does not remove.
+  At 50k every variant has a p99.9 of 2.7 to 2.9 ms. Either stall is
+  client-side or host-side and much the same for every proxy, but it hides
+  the target's own p99.9 at high rates. Whether to shorten the steps, report
+  p99.9 only below about 50k req/s, or change the client waits for the wrk2
+  comparison of milestone 4 and a decision of the user (`CLIENT.md`).
 - Measured ceiling with the split of §3: the client-CPU check fails first, at
   125k req/s for 1 KiB at 64 connections (217% of the 210% allowed), so valid
   baseline steps stop near 120k req/s. At 200k req/s oha still achieves 99.5% of
@@ -222,14 +232,15 @@ metric.
 bench/latency/
   PLAN.md              this file
   README.md            method, how to reproduce, known differences
-  CLIENT.md            oha's behaviour and ceiling, measured in milestone 3
+  CLIENT.md            oha's behaviour and ceiling (milestone 3), the wrk2 cross-check (milestone 4)
   backend/             fixed-response server (own crate, not a workspace member)
   configs/
     sozu.toml
     haproxy.cfg
     nginx.conf
     traefik.yml        plus dynamic config for routes
-  images.lock          pinned image digests for HAProxy, nginx, Traefik and oha
+  images.lock          pinned image digests for HAProxy, nginx, Traefik and oha; local images by id
+  wrk2/Dockerfile      wrk2 built from a pinned upstream commit, for milestone 4
   run.py               start the stack, pin CPUs, run the sweeps, stop; writes results/<run-id>/
   analyze.py           aggregate into CSV and charts
   results/             gitignored, except an example summary
@@ -282,6 +293,13 @@ before any proxy config is written.
    carry the corrections.
 4. **wrk2 cross-check.** One S1 sweep on the baseline with wrk2.
    *Done when* p50 and p99 agree with oha within 10%.
+   Status: `run.py` runs wrk2 and both oha builds interleaved
+   ([`CLIENT.md`](CLIENT.md#milestone-4-wrk2-cross-check)); the sweep waits
+   for the governor to be restored (root). wrk2 resolves latency to ±1 ms
+   only (its README and its millisecond timers), which this criterion did
+   not take into account: at sub-millisecond latency its corrected p50
+   cannot agree with oha's within 10%. Whether the criterion changes is the
+   user's decision (`CLIENT.md`).
 5. **Sōzu and HAProxy over HTTP.** Their configs, `images.lock` with the HAProxy
    image, and the smoke test: one low-rate step per proxy that checks status codes
    and body sizes. Two proxies settle the harness before it is repeated four times.

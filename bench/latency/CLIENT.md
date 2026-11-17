@@ -1,8 +1,11 @@
-# Client measurements (milestone 3)
+# Client measurements (milestones 3 and 4)
 
 What milestone 3 of [`PLAN.md`](PLAN.md) found out about oha 1.17.0 (the image
 pinned in [`images.lock`](images.lock)) on the test bed of PLAN.md §3, and
-what changed because of it. Measured on 2026-11-17: Ryzen 7 5800X3D, Linux 7.0,
+what changed because of it; then what is known since about oha's
+[result-list stalls](#result-list-stalls-after-milestone-3), and
+[milestone 4](#milestone-4-wrk2-cross-check), the comparison with wrk2.
+Milestone 3 was measured on 2026-11-17: Ryzen 7 5800X3D, Linux 7.0,
 governor `performance` on every CPU, boost off, branch `bench/http-latency` at
 `96696b68` plus this milestone's uncommitted `run.py`. The desktop session was
 running and nothing kept other processes off the measured cores (that takes
@@ -43,7 +46,10 @@ the sweep (`sweep1-report.txt`).
 - oha stalls for 10 to 100 ms each time its in-memory list of results doubles
   past 2^21, 2^22 and 2^23 entries. In a 70 s step this sets p99.9 at 100,000
   req/s (42.7 ms, where TTFB's p99.9 is 3.7 ms); at 50,000 the stall (21 ms)
-  only reaches the top 0.03%.
+  only reaches the top 0.03%. Corrected since: the doubling stall is real but
+  intermittent, and 42.7 ms was a run where it hit; the usual p99.9 at
+  100,000 req/s is 7 to 11 ms, set by 10 to 16 ms stalls of another, unknown
+  origin ([Result-list stalls](#result-list-stalls-after-milestone-3)).
 - The oha container's open-files limit is high enough on this test bed (2^31,
   dockerd's own), but would be a soft 1024 under a dockerd unit without
   `LimitNOFILE`. `run.py` now sets `--ulimit nofile=17408:17408`, enough for
@@ -252,3 +258,275 @@ to 5.3 during the sweep (the benchmark's own threads count in it). TTFB's
 p99.9 of about 3.3 ms in most steps, where p99 is under 1 ms, can come from
 that too. Keeping other work off these cores takes `isolcpus` or systemd
 `AllowedCPUs=`, both root.
+
+## Result-list stalls (after milestone 3)
+
+Established after milestone 3, on 2026-11-17, by the author with a patched
+oha; not re-measured here.
+
+- **The mechanism is confirmed in oha's source** (v1.17.0). With `-q` and
+  `--no-tui`, one collector task (in `src/main.rs`) pushes every
+  `RequestResult`, about 120 bytes, into `ResultData::success`, a
+  `Vec<RequestResult>` (`src/result_data.rs`). When that `Vec` doubles, the
+  copy runs on a runtime worker, which then sends nothing.
+- **A patch reserves the `Vec` before the run starts**: exactly
+  `floor(qps × duration) + 1` results for `-q`, the most the scheduler can
+  release. With `--prefault-results`, opt-in, it also zeroes that memory up
+  front, so the run takes no page fault on it (about 1.3 GB for 150,000 req/s
+  over 70 s). The patch is commit `a77950e` on branch
+  `perf/preallocate-results` of a local clone of `github.com/hatoo/oha`, on
+  top of v1.17.0 (`4098f12`), and is not published. Its image,
+  `oha-bench:prealloc`, was built with that repository's own Dockerfile. Its
+  id is `sha256:b87ea08a6158…`. It is pinned in [`images.lock`](images.lock)
+  as the `oha-prealloc` client, which `run.py` runs with
+  `--prefault-results`.
+  - The image was built before the commit was made, so it was checked
+    against the commit. `docker buildx build`, run from `a77950e` with the
+    Dockerfile's two base tags pinned (`--build-context` to the
+    `rust:slim@sha256:cc9edbca…` and `fedora-minimal@sha256:1157143a…`
+    digests that the build cache recorded), reused every cached layer. It
+    wrote the same image id, `b87ea08a6158…`, so the image is exactly that
+    commit.
+- **An A/B test at 100,000 req/s** (1 KiB, 64 connections, `run.py`'s
+  pinning). It had 5 stock runs (2 of them with the pinned published image),
+  3 with the reservation only and 3 with the reservation and the
+  pre-faulting:
+
+  | Variant | p99.9 (ms) | max (ms) |
+  |---|---|---|
+  | stock | 7.6, 7.0, 9.4, 7.6, 11.1 | 13.2, 12.4, 13.8, 13.9, 39.1 |
+  | reserve only | 11.5, 15.7, 8.2 | 19, 26, 16 |
+  | reserve + `--prefault-results` | 8.3, 7.3, 6.6 | 14.2, 12.3, 11.9 |
+
+  - The 39 ms stall came right after 4.03 Mi results (2^22). So the doubling
+    stall is real but intermittent: one stock run in five hit it, and
+    milestone 3's p99.9 of 42.7 ms was such a run.
+  - No patched run stalled at 2^21 or 2^22.
+  - Every variant shows stalls of 10 to 16 ms at random times, unrelated to
+    the `Vec`. They bound p99.9 at about 7 to 9 ms.
+  - During these runs, the SMT siblings of the client and backend cores,
+    which `run.py` leaves idle, were 27 to 31% busy (desktop session, load
+    average 4 to 9). Host noise is therefore the main suspect for the random
+    stalls, but that is not proven.
+  - Reserve-only looking worse than stock is not trusted: 3 runs, and no
+    mechanism for it.
+  - At 50,000 req/s every variant had a p99.9 of 2.7 to 2.9 ms.
+  - Transparent huge pages are `madvise`-only on the test bed, and there were
+    no THP faults.
+
+## Milestone 4: wrk2 cross-check
+
+Status on 2026-11-17: the three-client support is built and tested, but **the
+sweep has not run**. The test bed rebooted at 22:11 and came back with the
+`powersave` governor (`amd-pstate-epp`, EPP `balance_performance`) and boost
+on, the desktop's power-profiles-daemon defaults. `run.py` refuses to start
+in that state, and setting the governor back takes root
+(see [Running the sweep](#running-the-sweep)).
+
+### What was built
+
+- **wrk2 image**: [`wrk2/Dockerfile`](wrk2/Dockerfile) builds giltene/wrk2 at
+  its last upstream commit, `44a94c17d8e6` (2019, wrk 4.0.0, LuaJIT 2.0.3
+  bundled). The commit is pinned with a BuildKit git source, and the base is
+  `debian:bookworm-slim@sha256:f0653765…`, an 8-month-old index digest.
+  The Debian packages are not pinned, so a rebuild may give another id. The
+  image built here is `latency-wrk2:44a94c1`, id `sha256:2cdd31f4ce56…`,
+  pinned in `images.lock`.
+- **Local images in `images.lock`**: a locally built image has no registry
+  digest, so its line pins it by image id (`id=`) and records how it was
+  built (`source=`, `dockerfile=`, `base=`). Before any timed step, `run.py`
+  checks that the id is present and that the tag still points at it, and
+  refuses otherwise. It runs the image by id, so a moved tag cannot change
+  what runs. It never pulls or builds a local image.
+- **Three clients in `run.py`**: `--client oha oha-prealloc wrk2`.
+  - Every client goes through the same pinning, CPU sampling, client-CPU and
+    achieved-rate checks.
+  - At every rate, `run.py` runs one step per client, in the given order,
+    and `--repetitions` rotates that order by one place per repetition.
+  - `run.json` records every client's image, with its id, tag and build
+    provenance (`clients`).
+  - `step.json` records `client_name`, `client_tool`, the exact `image` run
+    and `client_args`.
+  - For wrk2, `step.json` holds its corrected and uncorrected percentiles
+    (p50, p90, p99, p99.9, p99.99, max), the full percentile spectra, the
+    measured and total request counts, socket errors and non-2xx/3xx
+    responses. Its raw report is kept as `wrk2.out`.
+  - oha clients keep their gzipped csv as before.
+
+### How wrk2 measures (from its source, `src/wrk.c` and `src/wrk.h`)
+
+- **Threads and connections.** `-t 3`, the same as oha's `--worker-threads`.
+  Each thread opens `connections / threads` connections, so `-c 64` gives
+  63 (21 per thread); `step.json` records that as `connections_opened`.
+  Each connection is paced on its own schedule at `rate / connections`, and
+  the 63 together send at the full target rate.
+- **Calibration.** Each thread resets its latency histograms once, `10,000 +
+  5 × 21 = 10,105` ms after it starts, so its percentiles cover only what
+  completes after 10.105 s. All threads stop at `-d` after the start, and
+  responses that complete after that are not recorded. With `-d 70s`, the
+  measured window is therefore [10.105 s, 70 s), against oha's [10 s, 70 s)
+  by send time. `run.py` uses wrk2's window for its achieved rate: the
+  histogram's count over 59.895 s.
+  - The smoke run below confirms the window: 97,892 requests measured in a
+    15 s run at 20,000 req/s is 4.89 s.
+  - wrk2's "N requests in" line counts the whole run, calibration included,
+    and so does its error count.
+- **Latency corrected from the schedule.** Each request is measured from when
+  its connection's schedule says it should have been sent:
+  `thread_start + complete / throughput`. Unlike oha's, this correction
+  covers stalls of wrk2 itself too.
+- **Timer granularity of about 1 ms.** Between requests a connection waits on
+  the event loop's millisecond timer, `round(wait_ms + 0.5)`. A request
+  therefore leaves up to about 1 ms after its slot, and that delay counts in
+  the corrected latency. wrk2's README says so too: "measured latencies are
+  [only] accurate to a +/- ~1 msec granularity, due to OS sleep time
+  behavior".
+  - With `-U` it also reports the uncorrected latency, from the actual
+    write to the response. That is the counterpart of oha's TTFB
+    (`Response-delay`).
+- **Errors.** Socket errors are printed only when not zero. wrk2 counts as
+  non-2xx/3xx only the responses with a status above 399, and does not check
+  body sizes.
+
+### Smoke and functional checks (not measurements)
+
+These ran under `powersave` and boost on, at low rate and with short
+measured windows, so their numbers are only indicative.
+
+| Run | Client | Corrected p50 / p90 / p99 (ms) | Uncorrected or TTFB p50 / p99 (ms) |
+|---|---|---|---|
+| 15 s at 20,000 req/s, 4.9 s measured | wrk2 | 0.88 / 1.42 / 1.96 | 0.063 / 0.696 |
+| 15 s at 5,000 req/s, 5 s measured | wrk2 | 0.70 / 1.16 / 1.66 | 0.040 / 0.267 |
+| same, 5 s measured | oha | 0.074 / 0.115 / 0.561 | 0.055 / 0.528 |
+| same, 5 s measured | oha-prealloc | 0.075 / 0.115 / 0.681 | 0.054 / 0.662 |
+
+All three clients ran end to end through `run_step` with the pinned images,
+the two local ones by id, and every step passed the client checks.
+
+- wrk2's corrected p50 is 10 times oha's and its p99 3 times. Its
+  uncorrected latency is close to oha's TTFB, so the difference is wrk2's
+  timer slot, as its source predicts. The corrected latency spreads almost
+  uniformly over 0.36–1.4 ms (spectrum of the 20,000 req/s run).
+- So at the rates and latencies of this benchmark, where oha's p50 is 0.1 to
+  0.5 ms, the 10% criterion of milestone 4 on corrected p50 cannot pass. It
+  compares wrk2's millisecond timer with oha's millisecond batches, not the
+  target. p99 can agree only where the tail is well above 1 ms.
+
+### Running the sweep
+
+**NEEDS USER INPUT**: restore the governor and boost, which takes root, for
+example:
+
+```bash
+sudo cpupower frequency-set -g performance        # or write each scaling_governor
+echo 0 | sudo tee /sys/devices/system/cpu/cpufreq/boost
+```
+
+Then run, from `bench/latency/`, the two runs that make the sweep: one
+repetition at 10k, 25k, 75k, 120k and 150k req/s, then three at 50k and
+100k, the three clients interleaved and their order rotated per repetition.
+150k is outside the valid range (oha's client-CPU check fails from 125k) and
+is there for information. Then run the ad hoc comparison:
+
+```bash
+python3 -I run.py --client oha oha-prealloc wrk2 --rate 10000 25000 75000 120000 150000 \
+  --backend-bin backend/target/release/latency-backend
+python3 -I run.py --client oha oha-prealloc wrk2 --repetitions 3 --rate 50000 100000 \
+  --backend-bin backend/target/release/latency-backend
+python3 -I results/20261117-m4-client-comparison/scripts/compare.py results/<run 1> results/<run 2> \
+  > results/20261117-m4-client-comparison/report.txt
+```
+
+The two runs take about 45 minutes and 3 GB.
+`results/20261117-m4-client-comparison/scripts/compare.py` (gitignored)
+prints:
+
+- one table per rate, with each client's p50, p90, p99, p99.9, max, the
+  count over 10 ms, TTFB or uncorrected p50/p99, client CPU and achieved
+  rate;
+- the median, min and max where there are repetitions;
+- the verdict of each oha client against wrk2 on p50 and p99 (10%);
+- oha's stall episodes: runs of 100 ms slots, by release time, holding a
+  request over 10 ms, with the result index each starts at (the `Vec`
+  length then) and its distance from the nearest power of two;
+- the busy share of the client and backend CPUs and of their SMT siblings.
+
+It writes each oha step's summary to `<step>/compare.json` and then deletes
+its csv, unless given `--keep-csv`.
+
+### What the comparison can and cannot settle
+
+These points come from wrk2's source and the smoke checks above. The sweep
+still has to confirm them with numbers.
+
+- **Random 10–16 ms stalls.** wrk2 corrects from its schedule, so a stall of
+  the host on the client CPUs shows in its tail as it does in oha's.
+  - If wrk2's p99.9 and max show comparable events at the same rates, host
+    noise is the cause. Its count over 10 ms comes from its percentile
+    spectrum, which is fine enough to tell 0 from a few thousand.
+  - If wrk2 is clean where both oha variants are not, oha is.
+  - Both oha variants are measured in the same runs, so whether
+    `oha-prealloc` improves on stock oha beyond noise is read from the three
+    repetitions at 50k and 100k. The A/B test above suggests: no stall at
+    the doublings, otherwise within noise.
+- **The 10% criterion on p50.** It cannot pass at sub-millisecond latency
+  (see the smoke checks above). What decides milestone 4 is a user decision,
+  not taken here.
+- **oha's batches.** [Batches](#batches) expected wrk2 to tell how much of
+  oha's latency its 1 ms batches add. It cannot: wrk2's own timer slot is of
+  the same size and counts in its corrected latency too. The uncorrected
+  comparison (oha's TTFB against wrk2's `-U`) leaves both schedulers out,
+  and the gap between each client's corrected and uncorrected latency is
+  its own scheduling cost.
+
+### Decisions waiting for the user
+
+**NEEDS USER INPUT.** The sweep cannot run without root (above). Three
+decisions are the user's. The evidence so far is wrk2's source, the smoke
+checks, and the A/B test of the previous section; the sweep is meant to
+confirm or overturn each recommendation.
+
+1. **The exit criterion of milestone 4** (p50 and p99 within 10% of wrk2).
+   On corrected latency it compares wrk2's ±1 ms timer with oha's 1 ms
+   batches, so it fails by construction below a few milliseconds. The
+   options:
+   - (a) Keep it as written: milestone 4 then fails, and that says nothing
+     about the target.
+   - (b) Apply it to the latency measured from the actual send, oha's TTFB
+     against wrk2's `-U` uncorrected latency. Both measure the target and
+     the client's receive path, without either scheduler. It does not test
+     the coordinated-omission correction.
+   - (c) Apply it to the corrected tails only where they are well above
+     1 ms (p99.9, max, counts over 10 ms), which is what the stall question
+     needs.
+   - (d) Use another reference client with sub-millisecond pacing.
+
+   *Recommended*: (b) for p50 and p99, plus (c) for the tails.
+2. **The p99.9 question of PLAN.md §2** (shorter steps, p99.9 only below
+   about 50k req/s, or another client). The A/B test already shows two
+   things. Without the doubling stall, p99.9 at 100,000 req/s is still
+   7–11 ms, set by random 10–16 ms stalls. At 50,000 every variant agrees
+   (2.7–2.9 ms). Shorter steps would remove only the doubling stall (at
+   100k, a step must end before 2^22 results, about 42 s including the
+   warm-up), not the random ones. The options:
+   - (a) Report p99.9 only below about 50k req/s, for every proxy.
+   - (b) Shorter steps at high rates.
+   - (c) Switch to oha-prealloc. It is unpublished, so it can be pinned
+     only by local image id, which others cannot pull.
+   - (d) Keep other work off the measured cores (`isolcpus` or systemd
+     `AllowedCPUs=`, root). If the sweep shows wrk2 with the same tail
+     events, this is the only option that recovers p99.9 at high rates.
+
+   *Recommended*: (a) now, then (d) if wrk2 confirms that the host causes
+   the random stalls. Separately, offer the reservation patch upstream to
+   hatoo/oha, so that a published, digest-pinned image can replace stock
+   oha later.
+3. **The phase-1 client.** wrk2 cannot be the main client:
+   - it resolves only ±1 ms, where the proxies differ by tenths of a
+     millisecond;
+   - it has no HTTP/2 for phase 2;
+   - S4/S6 would need a `Connection: close` header, which `run.py` does
+     not pass (it refuses `keepalive=False` for wrk2).
+
+   *Recommended*: keep stock oha (published, digest-pinned) as PLAN.md §2
+   says, with wrk2 as a tail cross-check only.
