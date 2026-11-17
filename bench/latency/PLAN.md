@@ -293,13 +293,12 @@ before any proxy config is written.
    carry the corrections.
 4. **wrk2 cross-check.** One S1 sweep on the baseline with wrk2.
    *Done when* p50 and p99 agree with oha within 10%.
-   Status: `run.py` runs wrk2 and both oha builds interleaved
-   ([`CLIENT.md`](CLIENT.md#milestone-4-wrk2-cross-check)); the sweep waits
-   for the governor to be restored (root). wrk2 resolves latency to ±1 ms
-   only (its README and its millisecond timers), which this criterion did
-   not take into account: at sub-millisecond latency its corrected p50
-   cannot agree with oha's within 10%. Whether the criterion changes is the
-   user's decision (`CLIENT.md`).
+   Status: done on 2026-11-17, with the criterion changed by the user. wrk2
+   resolves latency to ±1 ms only (its README and its millisecond timers),
+   so at sub-millisecond latency its corrected p50 cannot agree with oha's
+   within 10%; the cross-check became a comparison of the tails instead
+   ([`CLIENT.md`](CLIENT.md#sweep-results-2026-11-17)). wrk2 shows the same
+   random 10–16 ms stalls as oha at 100,000 req/s, so they are not oha's.
 5. **Sōzu and HAProxy over HTTP.** Their configs, `images.lock` with the HAProxy
    image, and the smoke test: one low-rate step per proxy that checks status codes
    and body sizes. Two proxies settle the harness before it is repeated four times.

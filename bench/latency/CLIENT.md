@@ -414,14 +414,7 @@ the two local ones by id, and every step passed the client checks.
 
 ### Running the sweep
 
-**NEEDS USER INPUT**: restore the governor and boost, which takes root, for
-example:
-
-```bash
-sudo cpupower frequency-set -g performance        # or write each scaling_governor
-echo 0 | sudo tee /sys/devices/system/cpu/cpufreq/boost
-```
-
+With the governor on `performance` and boost off (`run.py` refuses otherwise),
 Then run, from `bench/latency/`, the two runs that make the sweep: one
 repetition at 10k, 25k, 75k, 120k and 150k req/s, then three at 50k and
 100k, the three clients interleaved and their order rotated per repetition.
@@ -433,13 +426,10 @@ python3 -I run.py --client oha oha-prealloc wrk2 --rate 10000 25000 75000 120000
   --backend-bin backend/target/release/latency-backend
 python3 -I run.py --client oha oha-prealloc wrk2 --repetitions 3 --rate 50000 100000 \
   --backend-bin backend/target/release/latency-backend
-python3 -I results/20261117-m4-client-comparison/scripts/compare.py results/<run 1> results/<run 2> \
-  > results/20261117-m4-client-comparison/report.txt
+python3 -I compare.py results/<run 1> results/<run 2> > results/<report>.txt
 ```
 
-The two runs take about 45 minutes and 3 GB.
-`results/20261117-m4-client-comparison/scripts/compare.py` (gitignored)
-prints:
+The two runs take about 45 minutes and 3 GB. [`compare.py`](compare.py) prints:
 
 - one table per rate, with each client's p50, p90, p99, p99.9, max, the
   count over 10 ms, TTFB or uncorrected p50/p99, client CPU and achieved
@@ -479,54 +469,72 @@ still has to confirm them with numbers.
   and the gap between each client's corrected and uncorrected latency is
   its own scheduling cost.
 
-### Decisions waiting for the user
+### Sweep results (2026-11-17)
 
-**NEEDS USER INPUT.** The sweep cannot run without root (above). Three
-decisions are the user's. The evidence so far is wrk2's source, the smoke
-checks, and the A/B test of the previous section; the sweep is meant to
-confirm or overturn each recommendation.
+Run on 2026-11-17, 22:56–23:42 CET, with the governor on `performance` and
+boost off, as set out in [Running the sweep](#running-the-sweep): run
+`20261117T215644Z-3a8702e0` (10k, 25k, 75k, 120k, 150k) and run
+`20261117T221724Z-3a8702e0` (three repetitions at 50k and 100k), 1 KiB at 64
+connections. The full output of `compare.py` was kept in
+`results/20261117-m4-client-comparison/report.txt` (gitignored).
 
-1. **The exit criterion of milestone 4** (p50 and p99 within 10% of wrk2).
-   On corrected latency it compares wrk2's ±1 ms timer with oha's 1 ms
-   batches, so it fails by construction below a few milliseconds. The
-   options:
-   - (a) Keep it as written: milestone 4 then fails, and that says nothing
-     about the target.
-   - (b) Apply it to the latency measured from the actual send, oha's TTFB
-     against wrk2's `-U` uncorrected latency. Both measure the target and
-     the client's receive path, without either scheduler. It does not test
-     the coordinated-omission correction.
-   - (c) Apply it to the corrected tails only where they are well above
-     1 ms (p99.9, max, counts over 10 ms), which is what the stall question
-     needs.
-   - (d) Use another reference client with sub-millisecond pacing.
+Tails per client, as p99.9 / max in ms, then the count of requests over
+10 ms. At 50k and 100k, the median of three repetitions, with the range of the
+count in brackets. wrk2's count is a range read from its percentile spectrum.
 
-   *Recommended*: (b) for p50 and p99, plus (c) for the tails.
-2. **The p99.9 question of PLAN.md §2** (shorter steps, p99.9 only below
-   about 50k req/s, or another client). The A/B test already shows two
-   things. Without the doubling stall, p99.9 at 100,000 req/s is still
-   7–11 ms, set by random 10–16 ms stalls. At 50,000 every variant agrees
-   (2.7–2.9 ms). Shorter steps would remove only the doubling stall (at
-   100k, a step must end before 2^22 results, about 42 s including the
-   warm-up), not the random ones. The options:
-   - (a) Report p99.9 only below about 50k req/s, for every proxy.
-   - (b) Shorter steps at high rates.
-   - (c) Switch to oha-prealloc. It is unpublished, so it can be pinned
-     only by local image id, which others cannot pull.
-   - (d) Keep other work off the measured cores (`isolcpus` or systemd
-     `AllowedCPUs=`, root). If the sweep shows wrk2 with the same tail
-     events, this is the only option that recovers p99.9 at high rates.
+| Rate | oha | oha-prealloc | wrk2 |
+|---|---|---|---|
+| 10,000 | 2.72 / 3.8 · 0 | 2.70 / 3.8 · 0 | 3.68 / 5.5 · 0 |
+| 25,000 | 2.75 / 4.1 · 0 | 2.73 / 4.1 · 0 | 3.46 / 5.4 · 0 |
+| 50,000 | 2.40 / 6.2 · 0 | 2.50 / 6.5 · 0 | 3.64 / 7.2 · 0 |
+| 75,000 | 3.05 / 10.6 · 2 | 10.93 / 19.2 · 6,996 | 4.14 / 7.4 · 0 |
+| 100,000 | 5.76 / 11.3 · 203 (0–1,158) | 6.32 / 13.1 · 89 (36–2,815) | 10.22 / 15.6 · 5,848–7,013 (2,330–14,005) |
+| 120,000 | 28.73 / 37.1 · 433,547 | 29.83 / 37.0 · 335,299 | 259.07 / 288.5 · 2.9–3.2 M |
+| 150,000 | 139.39 / 145.8 · 2.0 M (invalid) | 94.25 / 107.7 · 1.9 M (invalid) | not measured (see below) |
 
-   *Recommended*: (a) now, then (d) if wrk2 confirms that the host causes
-   the random stalls. Separately, offer the reservation patch upstream to
-   hatoo/oha, so that a published, digest-pinned image can replace stock
-   oha later.
-3. **The phase-1 client.** wrk2 cannot be the main client:
-   - it resolves only ±1 ms, where the proxies differ by tenths of a
-     millisecond;
-   - it has no HTTP/2 for phase 2;
-   - S4/S6 would need a `Connection: close` header, which `run.py` does
-     not pass (it refuses `keepalive=False` for wrk2).
+Every step up to 120,000 req/s passed both client checks; at 150,000 the two
+oha clients failed the client-CPU check (234% against 210%).
 
-   *Recommended*: keep stock oha (published, digest-pinned) as PLAN.md §2
-   says, with wrk2 as a tail cross-check only.
+- **Up to 50,000 req/s every client is clean**: no request over 10 ms. wrk2's
+  tail sits about 1 ms above oha's, its timer slot.
+- **The random 10–16 ms stalls are not oha's.** At 100,000 req/s wrk2 shows
+  them in all three repetitions, more of them than either oha client. The
+  clients share only the host and the backend, so the stalls come from one of
+  those. The host is the likelier: the third 100k repetition was the worst for
+  all three clients, and during it the load average reached 7.8–9.1 and the
+  idle SMT siblings of the client and backend cores were 31–39% busy, against
+  2–15% in the other two.
+- **oha-prealloc does not improve on stock oha within the valid range**: the
+  same at 50k, within noise at 100k, and its single 19 ms event at 75k is a
+  one-off. In these runs stock oha showed no doubling stall below 150k. At
+  150k, outside the valid range, it did (51 ms at 2^21 + 30 results, 81 ms
+  just before 2^22), and oha-prealloc's tail was lower there.
+- **The client saturates before the client-CPU check fails.** At 120,000 req/s
+  every check passed (oha at 199% against 210%), yet p99 was about 20 ms for
+  both oha clients and 180 ms for wrk2. TTFB's p99 also rose, from 1.2 ms at
+  100k to 3.3 ms, so the backend or the loopback path cannot be ruled out
+  entirely. In practice the client's range ends at about 100,000 req/s for
+  1 KiB at 64 connections, not 120,000.
+- **wrk2 at 150,000 req/s** printed a latency distribution without a p50;
+  `run.py` then failed the whole run instead of marking the step invalid. The
+  14 steps before it are complete. This is a known bug, not yet fixed.
+
+### Decisions (2026-11-17)
+
+Taken by the user after the sweep:
+
+1. **Milestone 4's exit criterion**: the 10% agreement on corrected p50 and
+   p99 is dropped, since it compares wrk2's ±1 ms timer with oha's 1 ms
+   batches. The cross-check is the comparison of the tails above, which is
+   what the stall question needed. Milestone 4 is done on that basis.
+2. **wrk2** is not used in routine runs. Its image and its support in
+   `run.py` stay, for occasional tail cross-checks.
+3. **The phase-1 client** stays stock oha, published and digest-pinned, as
+   PLAN.md §2 says. oha-prealloc stays available but gains nothing below
+   saturation.
+
+Still open: the p99.9 question of PLAN.md §2 and the client's valid range,
+now that the client saturates near 100,000 req/s while its checks still pass
+at 120,000. Keeping other work off the measured cores (`isolcpus` or systemd
+`AllowedCPUs=`, root) is the remaining way to tell host noise from the
+backend.
