@@ -16,9 +16,17 @@ Phase 1 covers HTTP/1.1 and HTTPS (HTTP/1.1 over TLS 1.3), on one machine.
 | Topic | Decision |
 |---|---|
 | Load generator | **oha** (`hatoo/oha`, v1.17.0 at the time of writing), with wrk2 used once as a cross-check |
-| Packaging | HAProxy, nginx and Traefik in **digest-pinned containers** (`--network host --cpuset-cpus`); Sōzu as a release build of the current branch, pinned the same way |
+| Packaging | HAProxy, nginx, Traefik and the oha client in **digest-pinned Docker containers** (`docker run --network host --cpuset-cpus`, digests in `images.lock`); Sōzu as a release build of the current branch, pinned the same way |
 | Location | `bench/latency/` in this repo |
 | Proxies compared | Sōzu, HAProxy, nginx, Traefik, and a direct-to-backend baseline |
+
+### Why Docker
+
+The containers run under the rootful Docker daemon, by a user in the `docker`
+group. Rootless podman cannot apply `--cpuset-cpus` on the test bed: its
+containers live in the user's systemd slice, which is not delegated the
+`cpuset` cgroup controller, and delegating it takes a root-owned systemd
+drop-in. CPU pinning is the point of the test bed (§3), so podman is not used.
 
 ### Why oha
 

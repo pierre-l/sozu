@@ -5,10 +5,62 @@ against a direct-to-backend baseline. It is meant to answer the comparison asked
 [sozu-proxy/sozu#34](https://github.com/sozu-proxy/sozu/issues/34).
 
 - **Plan:** [`PLAN.md`](PLAN.md): goals, method, scenarios, validity checks and milestones.
-- **Status:** milestone 1 (the backend server, [`backend/`](backend/README.md)) is done;
-  milestone 2 (the `run.py` skeleton, baseline only) is next. No results yet.
+- **Status:** milestones 1 (the backend server, [`backend/`](backend/README.md)) and 2
+  (the `run.py` skeleton, baseline only) are done; milestone 3 (confirming oha's
+  behaviour and measuring its ceiling) is next. No published results yet.
 
-How to run the benchmark will be documented here once `run.py` exists.
+## Running
+
+`run.py` uses only the Python standard library. As it stands it runs one step
+against the backend directly (the baseline); proxies, scenarios, the validity
+checks and `analyze.py` come with later milestones.
+
+```bash
+cd bench/latency
+python3 -I run.py --rate 20000                # 70 s at 20,000 req/s, 64 connections, /1kib
+python3 -I run.py --rate 20000 --dry-run      # only check the machine and print the CPU split
+python3 -I run.py --help                      # --connections, --path, --duration, --backend-bin, ...
+python3 -I -m unittest                        # unit tests of run.py
+```
+
+Requirements: Linux with `lscpu` and `taskset` (util-linux), `cargo` (it builds
+the backend in release mode unless `--backend-bin` is given), `git`, and Docker
+with the current user in the `docker` group (see [`PLAN.md`](PLAN.md) §2 for why
+not podman). The oha image is pulled by the digest in [`images.lock`](images.lock)
+if it is not present yet. Nothing needs root and `run.py` changes no system setting.
+
+What a run does, in order:
+
+1. Reads the SMT sibling pairs from `lscpu -e` and splits the physical cores as
+   PLAN.md §3 says: core 0 for the OS, then 1 core for the proxy, 2 for the
+   backend and 3 for the client, one hardware thread each; the other threads of
+   those cores stay idle, and the remaining cores go to the OS and to `run.py`
+   itself. On the test bed that is proxy `1`, backend `2,3`, client `4-6`,
+   OS `0,7,8,15`, idle `9-14`. "Idle" means that `run.py` puts nothing there;
+   it does not keep the rest of the system off those CPUs (that would take
+   `isolcpus` or systemd `AllowedCPUs=`, both root), so close what you can.
+2. Refuses to start unless every CPU's governor is `performance`, and records the
+   boost state (with a warning when it is not off).
+3. Raises its soft `RLIMIT_NOFILE` for the backend if needed, builds the backend,
+   starts it with `taskset` on its cores on a free loopback port, and waits until
+   it accepts connections.
+4. Runs oha in its container, on the client cores:
+   `docker run --rm --log-driver none --network host --cpuset-cpus <client> <oha image> -z 70s -w -c <conns> -q <rate> --latency-correction --no-tui --output-format csv <url>`.
+5. Stops the backend, also on errors, Ctrl-C and SIGTERM (oha's container is then
+   removed too, retrying until its docker client has exited, since the client
+   may still create it after a first removal), and marks the run `completed`,
+   `failed` or `interrupted`.
+
+Each run writes `results/<UTC time>-<git sha>[-dirty]/` (gitignored):
+
+| File | Content |
+|---|---|
+| `run.json` | Status, start and end times, kernel, CPU model, governor, boost, git SHA and dirty state, the CPU split, oha's image digest, the backend binary's SHA-256 and version, and every command run |
+| `lscpu-e.txt` | The `lscpu -e` output the CPU split was derived from |
+| `backend.log` | The backend's stdout and stderr |
+| `steps/<NNN>-<proxy>-<path>-c<conns>-q<rate>/step.json` | Target rate, connections, URL, proxy (`baseline`), duration and warm-up, the exact oha command, start and end times, exit code |
+| `steps/.../oha.csv` | oha's raw csv, one row per successful request (about 70 MB for 70 s at 20,000 req/s) |
+| `steps/.../oha.stderr` | oha's stderr |
 
 ## Background: issue #34 transcript
 
