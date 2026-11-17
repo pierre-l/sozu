@@ -6,14 +6,13 @@ against a direct-to-backend baseline. It is meant to answer the comparison asked
 
 - **Plan:** [`PLAN.md`](PLAN.md): goals, method, scenarios, validity checks and milestones.
 - **Status:** milestones 1 (the backend server, [`backend/`](backend/README.md)),
-  2 (the `run.py` skeleton, baseline only) and 3 (oha's behaviour, its ceiling and
-  the client-headroom checks, [`CLIENT.md`](CLIENT.md)) are done. Milestone 4 (the
-  wrk2 cross-check) is built but blocked on the user. `run.py` runs wrk2, oha and
-  a locally built oha (`oha-prealloc`), interleaved. The sweep waits for the CPU
-  governor to be set back to `performance` with boost off, which takes root, and
-  for a decision on its 10% criterion, which wrk2's ±1 ms resolution cannot meet
-  at sub-millisecond latency ([`CLIENT.md`](CLIENT.md#decisions-waiting-for-the-user)).
-  Next: run the sweep, then milestone 5 (Sōzu and HAProxy over HTTP). No
+  2 (the `run.py` skeleton, baseline only), 3 (oha's behaviour, its ceiling and
+  the client-headroom checks) and 4 (the client cross-check, with wrk2 and a
+  patched oha, [`CLIENT.md`](CLIENT.md#sweep-results-2026-11-17)) are done.
+  Stock oha stays the client. Up to 50,000 req/s every client is clean; at
+  100,000 the tail is set by stalls that wrk2 shows too, so they come from the
+  host or the backend, not oha.
+  Next: milestone 5 (Sōzu and HAProxy over HTTP). No
   published results yet.
 
 ## Running
