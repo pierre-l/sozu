@@ -96,14 +96,19 @@ Caveats to handle:
   (host noise is suspected) that a build reserving the list does not remove.
   At 50k every variant has a p99.9 of 2.7 to 2.9 ms. Either stall is
   client-side or host-side and much the same for every proxy, but it hides
-  the target's own p99.9 at high rates. Whether to shorten the steps, report
-  p99.9 only below about 50k req/s, or change the client waits for the wrk2
-  comparison of milestone 4 and a decision of the user (`CLIENT.md`).
-- Measured ceiling with the split of §3: the client-CPU check fails first, at
-  125k req/s for 1 KiB at 64 connections (217% of the 210% allowed), so valid
-  baseline steps stop near 120k req/s. At 200k req/s oha still achieves 99.5% of
-  the rate, with the client at 289% and the backend at 186% of its 200%
-  ([`CLIENT.md`](CLIENT.md)).
+  the target's own p99.9 at high rates. Resolved by the reference host of §3:
+  wrk2 showed the 10 to 16 ms stalls too (milestone 4), and on the isolated
+  host they are gone, with no request over 10 ms up to 200k req/s and p99.9
+  0.62 ms at 100k
+  ([`CLIENT.md`](CLIENT.md#baseline-on-the-isolated-reference-host-2026-11-18)).
+  There, the doubling stall shows only once the client is saturated (250k and
+  above), so p99.9 is reported at every valid rate and stock oha stays.
+- Measured ceiling with the split of §3, 1 KiB at 64 connections: on the
+  reference host the client-CPU check fails first at 250k req/s (215% of the
+  210% allowed), and every step up to 200k is clean (p99 under 1 ms, backend at
+  109% of its 200%). On the desktop machine first used, it failed at 125k
+  (217%), and the client already saturated near 100k while its checks still
+  passed, because of host noise ([`CLIENT.md`](CLIENT.md)).
 - A scheduled request can only leave when one of the `-c` connections is free, so
   `-c` needs headroom at high rates (the wait is counted as latency, but the
   achieved rate drops).
@@ -114,8 +119,20 @@ Caveats to handle:
 
 ## 3. Test bed
 
-Machine: AMD Ryzen 7 5800X3D (8 cores / 16 threads, one CCD, shared L3), 60 GiB RAM,
-Linux 7.0. Everything runs over loopback.
+Reference host: a dedicated AMD Ryzen 7 7700X (8 cores / 16 threads, one CCD,
+shared L3), 61 GiB RAM, Ubuntu 26.04, Linux 7.0, prepared by
+[`setup-host.sh`](setup-host.sh), which keeps everything but the benchmark off
+the proxy, backend and client CPUs (cgroup cpusets, `irqaffinity=`,
+`rcu_nocbs=`, kernel-thread and workqueue affinity). Everything runs over
+loopback, and `run.py` runs under `bench-run`.
+
+Milestones 1 to 4 were measured on a desktop machine instead, an AMD Ryzen 7
+5800X3D with a desktop session running and no isolation. Host noise there set
+p99.9 from 75k req/s up and capped the client near 100k req/s
+([`CLIENT.md`](CLIENT.md#baseline-on-the-isolated-reference-host-2026-11-18)), so
+results from the two machines are not mixed, and every proxy result comes from
+the reference host. The reference host is rented: one prepared the same way
+replaces it, and its baseline sweep is rerun first.
 
 | Component | CPUs |
 |---|---|
