@@ -9,9 +9,10 @@ against a direct-to-backend baseline. It is meant to answer the comparison asked
   2 (the `run.py` skeleton, baseline only), 3 (oha's behaviour, its ceiling and
   the client-headroom checks) and 4 (the client cross-check, with wrk2 and a
   patched oha, [`CLIENT.md`](CLIENT.md#sweep-results-2026-11-17)) are done.
-  Stock oha stays the client. Up to 50,000 req/s every client is clean; at
-  100,000 the tail is set by stalls that wrk2 shows too, so they come from the
-  host or the backend, not oha.
+  Stock oha stays the client. On the isolated reference host prepared by
+  `setup-host.sh` (PLAN.md §3), the baseline is clean up to 200,000 req/s
+  (p99 under 1 ms, nothing over 10 ms): the stalls seen on the desktop machine
+  were host noise.
   Next: milestone 5 (Sōzu and HAProxy over HTTP). No
   published results yet.
 

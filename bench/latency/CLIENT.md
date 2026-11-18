@@ -538,3 +538,45 @@ now that the client saturates near 100,000 req/s while its checks still pass
 at 120,000. Keeping other work off the measured cores (`isolcpus` or systemd
 `AllowedCPUs=`, root) is the remaining way to tell host noise from the
 backend.
+
+## Baseline on the isolated reference host (2026-11-18)
+
+Milestone 3's baseline sweep, rerun on a dedicated Ryzen 7 7700X prepared by
+[`setup-host.sh`](setup-host.sh) (Ubuntu 26.04, Linux 7.0, governor
+`performance`, boost off, `run.py` under `bench-run`): run
+`20261117T235057Z-fc9136ed`, 1 KiB at 64 connections, one repetition per rate,
+stock oha. The step metadata (no csv) is kept in the gitignored
+`results/20261117T235057Z-fc9136ed-server/`, with `compare.py`'s report.
+
+| Rate | Valid | Client CPU (limit 210) | Backend CPU (of 200) | p50 / p99 / p99.9 / max (ms) | Over 10 ms | Desktop, milestone 3: p50 / p99 / p99.9 |
+|---|---|---|---|---|---|---|
+| 25,000 | yes | 25.8 | 14.2 | 0.070 / 0.148 / 0.16 / 0.2 | 0 | 0.144 / 0.610 / 2.51 |
+| 50,000 | yes | 47.0 | 27.6 | 0.134 / 0.283 / 0.31 / 0.8 | 0 | 0.260 / 1.04 / 2.83 |
+| 100,000 | yes | 87.3 | 54.2 | 0.244 / 0.418 / 0.62 / 1.8 | 0 | 0.519 / 4.34 / 42.7 |
+| 125,000 | yes | 108.3 | 67.7 | 0.306 / 0.586 / 0.89 / 3.1 | 0 | 0.988 / 35.8 / 61.3 (invalid) |
+| 150,000 | yes | 128.0 | 81.5 | 0.348 / 0.709 / 1.09 / 5.3 | 0 | 0.974 / 72.9 / 104 (invalid) |
+| 175,000 | yes | 146.8 | 94.6 | 0.393 / 0.799 / 1.29 / 4.7 | 0 | 1.31 / 218 / 280 (invalid) |
+| 200,000 | yes | 168.1 | 108.5 | 0.442 / 0.976 / 2.82 / 4.7 | 0 | 364 / 580 / 592 (invalid) |
+| 250,000 | no, client CPU | 214.7 | 136.2 | 0.581 / 81.3 / 131.5 / 146.1 | 580,107 | — |
+| 300,000 | no, client CPU | 249.9 | 162.7 | 0.756 / 201.9 / 247.3 / 249.2 | 2,079,855 | — |
+
+- **Host noise was the main source of the tail on the desktop machine.** The
+  idle SMT siblings of the client and backend cores were 0.0% busy in every
+  step here, against 2–39% there. At 100,000 req/s p99.9 falls from 42.7 ms
+  to 0.62 ms, and even at 25,000 from 2.5 to 0.16 ms. This confirms what
+  milestone 4 suggested, where wrk2 showed the same random stalls as oha.
+- **The client's range doubles**, to 200,000 req/s: oha costs about 0.84% of a
+  core per 1,000 req/s here, against about 1.55% on the desktop. The 70%
+  client-CPU check now matches the tails: every step through 200k is clean,
+  and it fails at 250k, where p99 jumps to 81 ms. On the desktop machine it
+  let steps through after the client had saturated.
+- **The doubling stall of oha's result list is the only large stall left, and
+  only once the client is saturated.** At 250k and 300k every large stall
+  starts just past a doubling (2^22 + 43,880 and 2^23 + 20,012 results at
+  250k; 2^22 + 11,057, 2^23 + 8,362 and 2^24 + 10,147 at 300k). Up to 200k the
+  list crosses 2^21 to 2^23 with no request over 10 ms. oha-prealloc would
+  matter only outside the valid range.
+- **The backend has headroom**: 109% of its 200% at 200,000 req/s.
+- Absolute latencies are about half the desktop's, from the faster Zen 4
+  cores as well as the quiet host, so results from the two machines are not
+  mixed (PLAN.md §3).
