@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="520" viewBox="0 0 880 520" role="img" aria-label="p99 latency vs request rate, /1kib, 64 connections, keep-alive">
+<title>p99 latency vs request rate, /1kib, 64 connections, keep-alive</title>
+<style>
+text{font-family:system-ui, -apple-system, 'Segoe UI', sans-serif} .ln{fill:none;stroke-width:2} .eb{stroke-width:1.25}
+.mk{stroke-width:1.5} .hollow{stroke-width:2} .grid{stroke-width:1} .axis{stroke-width:1}
+.bg{fill:#fcfcfb} .t{fill:#0b0b0b} .m{fill:#52514e} .grid{stroke:#e8e7e3}
+.axis{stroke:#a3a29c} .mk{stroke:#fcfcfb} .hollow{fill:#fcfcfb}
+.flag{fill:#d03b3b}
+.c-baseline{stroke:#52514e} .f-baseline{fill:#52514e}
+.c-sozu{stroke:#2a78d6} .f-sozu{fill:#2a78d6}
+.c-haproxy{stroke:#eb6834} .f-haproxy{fill:#eb6834}
+.c-nginx{stroke:#1baf7a} .f-nginx{fill:#1baf7a}
+.c-traefik{stroke:#eda100} .f-traefik{fill:#eda100}
+.c-other{stroke:#6250d6} .f-other{fill:#6250d6}
+@media (prefers-color-scheme: dark) {
+.bg{fill:#1a1a19} .t{fill:#f0efec} .m{fill:#c3c2b7} .grid{stroke:#383835}
+.axis{stroke:#6b6a64} .mk{stroke:#1a1a19} .hollow{fill:#1a1a19}
+.flag{fill:#e66767}
+.c-baseline{stroke:#c3c2b7} .f-baseline{fill:#c3c2b7}
+.c-sozu{stroke:#3987e5} .f-sozu{fill:#3987e5}
+.c-haproxy{stroke:#d95926} .f-haproxy{fill:#d95926}
+.c-nginx{stroke:#199e70} .f-nginx{fill:#199e70}
+.c-traefik{stroke:#c98500} .f-traefik{fill:#c98500}
+.c-other{stroke:#9085e9} .f-other{fill:#9085e9}
+}
+</style>
+<rect class="bg" x="0" y="0" width="880" height="520"/>
+<text x="76.0" y="26.0" class="t" font-size="16" text-anchor="start" font-weight="600">p99 latency vs request rate, /1kib, 64 connections, keep-alive</text>
+<text x="76.0" y="46.0" class="m" font-size="12" text-anchor="start" font-weight="normal">run 20261117T235057Z-fc9136ed · AMD Ryzen 7 7700X 8-Core Processor · governor performance, boost off</text>
+<line class="grid" x1="76" x2="660" y1="456.0" y2="456.0"/>
+<text x="68.0" y="460.0" class="m" font-size="11" text-anchor="end" font-weight="normal">0.1</text>
+<line class="grid" x1="76" x2="660" y1="348.8" y2="348.8"/>
+<text x="68.0" y="352.8" class="m" font-size="11" text-anchor="end" font-weight="normal">0.2</text>
+<line class="grid" x1="76" x2="660" y1="207.2" y2="207.2"/>
+<text x="68.0" y="211.2" class="m" font-size="11" text-anchor="end" font-weight="normal">0.5</text>
+<line class="grid" x1="76" x2="660" y1="100.0" y2="100.0"/>
+<text x="68.0" y="104.0" class="m" font-size="11" text-anchor="end" font-weight="normal">1</text>
+<line class="axis" x1="76.0" x2="76.0" y1="456" y2="461"/>
+<text x="76.0" y="475.0" class="m" font-size="11" text-anchor="middle" font-weight="normal">0</text>
+<line class="axis" x1="222.0" x2="222.0" y1="456" y2="461"/>
+<text x="222.0" y="475.0" class="m" font-size="11" text-anchor="middle" font-weight="normal">50k</text>
+<line class="axis" x1="368.0" x2="368.0" y1="456" y2="461"/>
+<text x="368.0" y="475.0" class="m" font-size="11" text-anchor="middle" font-weight="normal">100k</text>
+<line class="axis" x1="514.0" x2="514.0" y1="456" y2="461"/>
+<text x="514.0" y="475.0" class="m" font-size="11" text-anchor="middle" font-weight="normal">150k</text>
+<line class="axis" x1="660.0" x2="660.0" y1="456" y2="461"/>
+<text x="660.0" y="475.0" class="m" font-size="11" text-anchor="middle" font-weight="normal">200k</text>
+<line class="axis" x1="76" x2="660" y1="456" y2="456"/>
+<line class="axis" x1="76" x2="76" y1="100" y2="456"/>
+<text x="368.0" y="502.0" class="t" font-size="12" text-anchor="middle" font-weight="normal">Target rate (requests per second)</text>
+<text x="18.0" y="278.0" class="t" font-size="12" text-anchor="middle" font-weight="normal" transform="rotate(-90 18 278.0)">Latency, request-duration (ms, log scale)</text>
+<polyline class="ln c-baseline" points="149.0,395.4 222.0,295.4 368.0,234.7 441.0,182.8 514.0,153.1 587.0,134.6 660.0,103.7"/>
+<circle cx="149.0" cy="395.4" r="4.5" class="f-baseline mk"><title>baseline (oha), 25k req/s: p99 0.148 ms (min 0.148, max 0.148), 1 of 1 repetitions valid</title></circle>
+<circle cx="222.0" cy="295.4" r="4.5" class="f-baseline mk"><title>baseline (oha), 50k req/s: p99 0.2826 ms (min 0.2826, max 0.2826), 1 of 1 repetitions valid</title></circle>
+<circle cx="368.0" cy="234.7" r="4.5" class="f-baseline mk"><title>baseline (oha), 100k req/s: p99 0.4184 ms (min 0.4184, max 0.4184), 1 of 1 repetitions valid</title></circle>
+<circle cx="441.0" cy="182.8" r="4.5" class="f-baseline mk"><title>baseline (oha), 125k req/s: p99 0.5855 ms (min 0.5855, max 0.5855), 1 of 1 repetitions valid</title></circle>
+<circle cx="514.0" cy="153.1" r="4.5" class="f-baseline mk"><title>baseline (oha), 150k req/s: p99 0.7092 ms (min 0.7092, max 0.7092), 1 of 1 repetitions valid</title></circle>
+<circle cx="587.0" cy="134.6" r="4.5" class="f-baseline mk"><title>baseline (oha), 175k req/s: p99 0.7993 ms (min 0.7993, max 0.7993), 1 of 1 repetitions valid</title></circle>
+<circle cx="660.0" cy="103.7" r="4.5" class="f-baseline mk"><title>baseline (oha), 200k req/s: p99 0.9764 ms (min 0.9764, max 0.9764), 1 of 1 repetitions valid</title></circle>
+<line class="ln c-baseline" x1="680" x2="708" y1="104" y2="104"/>
+<circle cx="694.0" cy="104.0" r="4.5" class="f-baseline mk"></circle>
+<text x="716.0" y="108.0" class="t" font-size="12" text-anchor="start" font-weight="normal">baseline</text>
+<text x="680.0" y="134.0" class="m" font-size="11" text-anchor="start" font-weight="normal">Median of the valid</text>
+<text x="680.0" y="149.0" class="m" font-size="11" text-anchor="start" font-weight="normal">repetitions; bars from min to</text>
+<text x="680.0" y="164.0" class="m" font-size="11" text-anchor="start" font-weight="normal">max.</text>
+<text x="680.0" y="185.0" class="m" font-size="11" text-anchor="start" font-weight="normal">Hollow marker: spread over 10%</text>
+<text x="680.0" y="200.0" class="m" font-size="11" text-anchor="start" font-weight="normal">(PLAN.md §6).</text>
+<text x="680.0" y="221.0" class="m" font-size="11" text-anchor="start" font-weight="normal">Invalid steps are left out.</text>
+<text x="680.0" y="242.0" class="m" font-size="11" text-anchor="start" font-weight="normal">Not plotted (no valid step, or</text>
+<text x="680.0" y="257.0" class="m" font-size="11" text-anchor="start" font-weight="normal">p99 withheld): baseline at</text>
+<text x="680.0" y="272.0" class="m" font-size="11" text-anchor="start" font-weight="normal">250k, baseline at 300k.</text>
+</svg>
