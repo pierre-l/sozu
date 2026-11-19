@@ -11,13 +11,15 @@ against a direct-to-backend baseline. It is meant to answer the comparison asked
   patched oha, [`CLIENT.md`](CLIENT.md#sweep-results-2026-11-17)), 5 (Sōzu
   and HAProxy over HTTP: their configs in [`configs/`](configs/), HAProxy's
   image in [`images.lock`](images.lock), the correctness check and the smoke
-  test, [below](#proxies-and-the-smoke-test)) and 6 (nginx and Traefik over
-  HTTP, the same way) are done.
+  test, [below](#proxies-and-the-smoke-test)), 6 (nginx and Traefik over
+  HTTP, the same way) and 7 (`analyze.py`, [below](#analysing-a-run)) are
+  done.
   Stock oha stays the client. On the isolated reference host prepared by
   `setup-host.sh` (PLAN.md §3), the baseline is clean up to 200,000 req/s
   (p99 under 1 ms, nothing over 10 ms): the stalls seen on the desktop machine
   were host noise.
-  Next: milestone 7 (`analyze.py`). No published results yet.
+  Next: milestone 8, the S1 sweep of all four proxies and the baseline, on
+  the reference host. No published results yet.
 
 ## Benchmark host
 
@@ -54,8 +56,9 @@ only for disk I/O issued from that CPU. A baseline step at 50,000 req/s (1 KiB,
 `run.py` uses only the Python standard library. As it stands it runs steps
 against the backend directly (the baseline) or through Sōzu, HAProxy, nginx
 or Traefik, and applies the client-headroom and correctness checks of
-PLAN.md §6; the scenarios, the backend-headroom check and `analyze.py` come
-with later milestones.
+PLAN.md §6; [`analyze.py`](#analysing-a-run) turns its result directories
+into CSV and charts. The scenarios and the backend-headroom check come with
+later milestones.
 
 ```bash
 cd bench/latency
@@ -70,7 +73,7 @@ python3 -I run.py --rate 50000 100000 --client oha oha-prealloc --repetitions 3
                                               # at each rate one step per client; the order rotates per repetition
 python3 -I run.py --rate 20000 --dry-run      # only check the machine and print the CPU split
 python3 -I run.py --help                      # --connections, --path, --duration, --warmup, --backend-bin, ...
-python3 -I -m unittest                        # unit tests of run.py
+python3 -I -m unittest                        # unit tests of run.py and analyze.py
 ```
 
 The clients (`--client`, default `oha`) are:
@@ -242,6 +245,106 @@ Each run writes `results/<UTC time>-<git sha>[-dirty]/` (gitignored):
 | `steps/<NNN>-<proxy>-<path>-c<conns>-q<rate>-<client>/step.json` | `mode` and `usable_for_measurement`, target rate, connections, URL, proxy (`baseline`, `sozu`, `haproxy`, `nginx` or `traefik`) and `proxy_identity` (its start, address, CPUs, sampled pid, binary or image, and `configs`: each rendered config and its template, with their SHA-256), the client (`client_name`, `client_tool`), the exact `image` it ran, its `client_args` and the whole `command`, the repetition, duration and warm-up, start and end times, load average, exit code; then `requests` (scheduled, rows before, in and after the window, shortfall, achieved rate, status codes and body sizes in the window and in the whole csv), `cpu` (client total, user and system, backend and proxy CPU over the window, in percent of one CPU, the proxy's largest RSS in KiB, and every CPU's busy share), `client` (the container's pid, cgroup and file-descriptor limit), `checks` with each check's value, limit and verdict, `valid`, `invalid_reasons`, and the raw once-a-second `cpu_samples` |
 | `steps/.../oha.csv.gz` | oha's csv (both oha clients), gzipped, one row per successful request (about 20 MB for 70 s at 20,000 req/s, 200 MB at 200,000); left as `oha.csv` if oha failed or its csv is not oha's |
 | `steps/.../oha.stderr` | the client's stderr |
+
+## Analysing a run
+
+```bash
+python3 -I analyze.py results/<run-id>                  # writes into the run directory
+python3 -I analyze.py results/<run-id> results/<other>  # each run on its own
+python3 -I analyze.py --out /tmp/a results/<run-id>     # elsewhere (/tmp/a/<run-id>/ for several runs)
+```
+
+`analyze.py` uses only the Python standard library and needs nothing but
+the result directory. A directory without `run.json` that holds run
+directories is expanded to them. For each step it streams `oha.csv.gz`
+(one step at a time: about 70 bytes per measured row, 860 MB at its peak and
+about 2 µs per row for the 12 million rows of 200,000 req/s), keeps the rows
+whose `request-start` is in `[warmup_s, duration_s)`, as `run.py` counts
+them (the warm-up's rows and the requests sent after the deadline are
+dropped), and checks that it finds as many as `step.json`'s `rows_window`.
+
+- **Percentiles** are nearest rank, exact, over every measured row: the
+  p-th percentile of n values is the ⌈p/100 × n⌉-th smallest, an observed
+  value (HdrHistogram's "value at percentile"), computed with exact
+  arithmetic. No histogram, no interpolation.
+- **Tails need samples** (PLAN.md §6): a percentile above p99 is reported
+  only when at least 100 measured requests lie above it, n × (1 − p/100) ≥
+  100. p99.9 needs 100,000 requests, p99.99 1,000,000; otherwise the value
+  is left empty and `withheld` says why.
+- Per step: count, p50, p90, p99, p99.9, p99.99, max and mean of
+  `request-duration`; p50 and p99 of `Response-delay` (`ttfb`); p50 and p99
+  of `request-duration − Response-delay` (`client_wait`: oha's wait before
+  the send plus the body's transfer, PLAN.md §2). oha stamps
+  `Response-delay` at the first byte of the body, so a response without one
+  (`/0b`) has none (0 in the csv): those rows are left out of `ttfb` and
+  `client_wait`, and `withheld` says how many. Status codes, body sizes,
+  shortfall, rates, CPU and validity come from `step.json`.
+- **Aggregates**, one per proxy, path, keep-alive, connections, target rate
+  and client: the median, min and max of each metric over the valid
+  repetitions, and the spread, (max − min) / median. A spread over 10% of
+  p99 sets `spread_warning` (PLAN.md §6); `spread_over_limit` lists every
+  percentile over 10%. The spread is compared with 10% exactly, before it
+  is rounded to 0.1 point for the csv, so 10.04% warns though it shows 10.0. A metric is aggregated only when every valid
+  repetition has it. With one valid repetition there is no spread.
+- **Invalid steps are excluded** from the aggregates and the charts, with
+  their reasons in the aggregate's `excluded` (`r2 <step>: invalid:
+  client_cpu`), as are failed or interrupted steps and the ones that cannot
+  be read.
+- **The baseline subtracted**: a proxy's aggregate carries its median
+  percentiles minus the baseline's at the same path, keep-alive,
+  connections, rate and client (`p99_ms_minus_baseline`, ...), when both
+  have them.
+- **Runs not usable for measurement** (smoke tests, a governor other than
+  `performance`) are analysed like the others, but every row says
+  `usable_for_measurement` false, `analysis.json` gives the reasons, and
+  every chart is titled `[NOT A MEASUREMENT]` with them.
+
+| Output | Content |
+|---|---|
+| `steps.csv` | One row per step: its settings, `valid` and `excluded` (empty when it counts), `source` (`csv` or `compare.json`), requests and correctness from `step.json`, CPU, then `count`, `p50_ms` ... `p99.99_ms`, `max_ms`, `mean_ms`, `ttfb_p50_ms`, `ttfb_p99_ms`, `client_wait_p50_ms`, `client_wait_p99_ms`, `withheld`, the proxy's version (binary or image) and config templates (`path@sha256`) |
+| `summary.csv` | One row per aggregate: its key, `steps`, `valid_steps`, `excluded`, the medians of count, achieved rate, shortfall and CPU, then for each metric above `<metric>_median`, `_min`, `_max` and `_spread_pct`, `spread_warning`, `spread_over_limit`, `withheld`, `p<p>_ms_minus_baseline`, and the proxy's identity (with a note when it differs between repetitions) |
+| `spectrum.csv` | The percentile spectrum of each aggregate, one row per percentile (p50 to p99.999, under the same sample rule): median, min and max |
+| `analysis.json` | Whether the run is usable for measurement and why not, notes (an older run format, a failed run), its host, its proxies, every excluded step and why, the chart files, and the definitions above |
+| `charts/rate-p<p>-<path>-c<conns>.svg` | p50, p99 and p99.9 against the target rate, one line per proxy (dashed for a second client), the median of the valid repetitions with min–max bars, a hollow marker when the spread is over 10%; the rates without a valid step are named under the legend |
+| `charts/spectrum-<path>-c<conns>-q<rate>.svg` | Latency against percentile, on a log 1/(1 − p) axis, one line per proxy, at each rate |
+
+Columns keep their order; latencies are in ms rounded to 0.1 µs, spreads in
+percent, empty cells mean "not available" (the reason is in `withheld`,
+`excluded` or `note`). The charts are standalone SVG written by
+`analyze.py` itself (no plotting library), with a log latency axis, each
+proxy in a fixed colour and marker shape, a hover tooltip on every point,
+and a dark variant that follows the viewer's colour scheme. A second
+analysis replaces the outputs and the charts of the first.
+
+Older result directories are read too: runs before milestone 5 have no
+`usable_for_measurement`, which is then inferred from the governor (and
+noted); steps before milestone 3's checks are analysed but left out of the
+aggregates (`unchecked`); milestone 4's wrk2 steps are listed and skipped;
+and milestone 4's runs and the isolated-host baseline have no csv any more
+(`compare.py` deleted it once summarised), so their percentiles come from
+`compare.json`, which `compare.py` computed over the same window by nearest
+rank, though up to one rank higher at p99.9 and above (its float
+`ceil(p/100 × n)`: rank 5,994,001 instead of 5,994,000 for p99.9 of 6M
+rows, a negligible difference at such counts), with no mean and no client
+wait (`source` says which).
+Both identity formats are read: milestone 5's `config` and
+`config_template`, and the lists `configs` and `config_templates` since
+milestone 6.
+
+Checked against the numbers recorded by hand: the isolated-host baseline
+(`results/20261117T235057Z-fc9136ed-server/`, from `compare.json`) gives
+the p50 / p99 / p99.9 / max, client and backend CPU and verdicts of
+[`CLIENT.md`](CLIENT.md#baseline-on-the-isolated-reference-host-2026-11-18)
+at every rate, and milestone 3's sweep
+(`results/20261117T011402Z-96696b68-dirty`, from its csv) the latency,
+TTFB and wait percentiles of [`CLIENT.md`](CLIENT.md#ceiling-baseline-sweep-with-runpy),
+to their last printed digit.
+
+[`results/example/`](results/example/) keeps `analyze.py`'s `summary.csv`
+and p99 chart of the isolated-host baseline (`.gitignore` lets that one
+directory through), made by
+`python3 -I analyze.py --out <dir> results/20261117T235057Z-fc9136ed-server/20261117T235057Z-fc9136ed`;
+its other outputs are not kept.
 
 ## Background: issue #34 transcript
 

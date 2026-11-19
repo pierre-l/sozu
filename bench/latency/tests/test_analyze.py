@@ -1,0 +1,778 @@
+"""Unit tests of analyze.py. Run from bench/latency: ``python3 -I -m unittest``.
+
+The end-to-end tests build small synthetic result directories in the
+layout run.py writes (README.md, "Each run writes ..."), in both identity
+formats: milestone 5's singular ``config``/``config_template`` and
+milestone 6's plural ``configs``/``config_templates``.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import csv
+import gzip
+import io
+import json
+import math
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+from fractions import Fraction
+from pathlib import Path
+
+import analyze
+import run
+
+HEADER = run.OHA_CSV_HEADER
+
+
+def csv_lines(rows: list[tuple[float, float, float]], size: int = 1024, status: int = 200) -> list[bytes]:
+    """oha csv lines from (request-start, Response-delay, request-duration) in seconds."""
+    lines = [HEADER.encode() + b"\n"]
+    lines += [f"{start},0,0,{delay},{total},{size},{status}\n".encode() for start, delay, total in rows]
+    return lines
+
+
+def window_of(latencies_s: list[float], ttfb_s: float = 0.0001) -> analyze.Window:
+    window = analyze.Window()
+    window.latency.extend(latencies_s)
+    window.ttfb.extend([ttfb_s] * len(latencies_s))
+    window.wait.extend([v - ttfb_s for v in latencies_s])
+    return window
+
+
+class PercentileTest(unittest.TestCase):
+    def test_nearest_rank_definition(self):
+        values = list(range(1, 11))
+        self.assertEqual(analyze.nearest_rank(values, "50"), 5)  # ceil(5) = 5th
+        self.assertEqual(analyze.nearest_rank(values, "51"), 6)  # ceil(5.1) = 6th: no interpolation
+        self.assertEqual(analyze.nearest_rank(values, "90"), 9)
+        self.assertEqual(analyze.nearest_rank(values, "99"), 10)
+        self.assertEqual(analyze.nearest_rank(values, "1"), 1)
+        self.assertEqual(analyze.nearest_rank(values, "100"), 10)
+        self.assertEqual(analyze.nearest_rank(values, "0"), 1)
+        self.assertEqual(analyze.nearest_rank([7.5], "99.99"), 7.5)
+        with self.assertRaises(ValueError):
+            analyze.nearest_rank([], "50")
+
+    def test_exact_rank_where_floats_round_up(self):
+        # 99.9 / 100 * 1000 is 999.0000000000001 in floats: ceil would take
+        # the 1000th value. The rank is computed exactly.
+        self.assertGreater(99.9 / 100 * 1000, 999)
+        values = list(range(1, 1001))
+        self.assertEqual(analyze.nearest_rank(values, "99.9"), 999)
+        values = list(range(1, 100_001))
+        self.assertEqual(analyze.nearest_rank(values, "99.9"), 99_900)
+        self.assertEqual(analyze.nearest_rank(values, "99.99"), 99_990)
+
+    def test_sample_thresholds(self):
+        for p in ("50", "90", "99"):
+            self.assertEqual(analyze.min_samples(p), 0, p)
+        self.assertEqual(analyze.min_samples("99.9"), 100_000)  # PLAN.md §6
+        self.assertEqual(analyze.min_samples("99.99"), 1_000_000)
+        self.assertEqual(analyze.min_samples("99.5"), 20_000)
+        self.assertEqual(analyze.min_samples("99.999"), 10_000_000)
+
+    def test_distribution_withholds_tails_below_the_threshold(self):
+        values = [i / 1e6 for i in range(1, 100_000)]  # 99,999 rows, 1 µs to 99.999 ms
+        metrics = analyze.distribution(window_of(values))
+        self.assertEqual(metrics["count"], 99_999)
+        self.assertNotIn("p99.9_ms", metrics)
+        self.assertNotIn("p99.99_ms", metrics)
+        self.assertEqual(metrics["withheld"], [
+            "p99.9 needs 100000 measured requests, has 99999",
+            "p99.99 needs 1000000 measured requests, has 99999",
+        ])  # fmt: skip
+        self.assertNotIn("99.9", metrics["spectrum"])
+        self.assertIn("99", metrics["spectrum"])
+        values.append(0.1)  # the 100,000th row
+        metrics = analyze.distribution(window_of(values))
+        self.assertEqual(metrics["p99.9_ms"], 99.9)  # the 99,900th value, 99,900 µs
+        self.assertNotIn("p99.99_ms", metrics)
+
+    def test_distribution_metrics(self):
+        values = [0.004, 0.001, 0.003, 0.002]  # seconds, unsorted as in a csv
+        metrics = analyze.distribution(window_of(values, ttfb_s=0.0005))
+        self.assertEqual(metrics["count"], 4)
+        self.assertEqual(metrics["p50_ms"], 2.0)
+        self.assertEqual(metrics["p90_ms"], 4.0)
+        self.assertEqual(metrics["p99_ms"], 4.0)
+        self.assertEqual(metrics["max_ms"], 4.0)
+        self.assertEqual(metrics["mean_ms"], 2.5)
+        self.assertEqual(metrics["ttfb_p50_ms"], 0.5)
+        self.assertEqual(metrics["ttfb_p99_ms"], 0.5)
+        self.assertEqual(metrics["client_wait_p50_ms"], 1.5)
+        self.assertEqual(metrics["client_wait_p99_ms"], 3.5)
+        self.assertEqual(metrics["spectrum"]["50"], 2.0)
+
+    def test_distribution_of_an_empty_window(self):
+        metrics = analyze.distribution(analyze.Window())
+        self.assertEqual(metrics, {"count": 0, "withheld": ["no row in the measured window"]})
+
+    def test_rounding_keeps_a_tenth_of_a_microsecond(self):
+        self.assertEqual(analyze.to_ms(0.000244123), 0.2441)
+        self.assertEqual(analyze.to_ms(1.5), 1500.0)
+
+
+class ReadWindowTest(unittest.TestCase):
+    def test_drops_warmup_and_after_deadline_rows(self):
+        lines = csv_lines([
+            (0.5, 0.001, 0.002),     # warm-up
+            (9.999, 0.001, 0.002),   # warm-up
+            (10.0, 0.001, 0.003),    # first measured: the window is [10, 70)
+            (40.0, 0.002, 0.005),
+            (69.9999, 0.001, 0.004),
+            (70.0, 0.001, 0.009),    # sent after the deadline
+        ])  # fmt: skip
+        window = analyze.read_window(lines, 10, 70)
+        self.assertEqual(list(window.latency), [0.003, 0.005, 0.004])
+        self.assertEqual(list(window.ttfb), [0.001, 0.002, 0.001])
+        self.assertEqual([round(v, 9) for v in window.wait], [0.002, 0.003, 0.003])
+        self.assertEqual((window.rows, window.rows_warmup, window.rows_after), (6, 2, 1))
+
+    def test_same_window_as_run_py(self):
+        rows = [(start / 10, 0.001, 0.002) for start in range(0, 800)]
+        lines = csv_lines(rows)
+        window = analyze.read_window(lines, 10, 70)
+        summary = run.summarize_csv(lines, 10, 70)
+        self.assertEqual(len(window.latency), summary.rows_window)
+        self.assertEqual(window.rows_warmup, summary.rows_warmup)
+        self.assertEqual(window.rows_after, summary.rows_after)
+
+    def test_rows_without_response_delay(self):
+        # oha stamps Response-delay at the first body byte: none without a body.
+        lines = csv_lines([(1.0, 0, 0.002), (2.0, 0, 0.003), (3.0, 0.001, 0.002)], size=0)
+        window = analyze.read_window(lines, 0, 5)
+        self.assertEqual(len(window.latency), 3)
+        self.assertEqual(list(window.ttfb), [0.001])
+        self.assertEqual(window.no_first_byte, 2)
+        metrics = analyze.distribution(window)
+        self.assertEqual(metrics["ttfb_p50_ms"], 1.0)
+        self.assertIn("ttfb and client_wait over the 1 rows with a Response-delay: 2 have none"
+                      " (oha stamps it at the first body byte)", metrics["withheld"])
+        window = analyze.read_window(csv_lines([(1.0, 0, 0.002)], size=0), 0, 5)
+        metrics = analyze.distribution(window)
+        self.assertNotIn("ttfb_p50_ms", metrics)
+        self.assertNotIn("client_wait_p99_ms", metrics)
+
+    def test_crlf_header_and_blank_lines(self):
+        lines = [HEADER.encode() + b"\r\n", b"1.0,0,0,0.001,0.002,1024,200\n", b"\n"]
+        self.assertEqual(len(analyze.read_window(lines, 0, 5).latency), 1)
+
+    def test_errors(self):
+        with self.assertRaisesRegex(analyze.AnalysisError, "empty"):
+            analyze.read_window([], 0, 5)
+        with self.assertRaisesRegex(analyze.AnalysisError, "header"):
+            analyze.read_window([b"a,b,c\n"], 0, 5)
+        with self.assertRaisesRegex(analyze.AnalysisError, "row 1 has 3 fields"):
+            analyze.read_window([HEADER.encode(), b"1,2,3\n"], 0, 5)
+        with self.assertRaisesRegex(analyze.AnalysisError, "row 2: not numeric"):
+            analyze.read_window(csv_lines([(1.0, 0.001, 0.002)]) + [b"x,0,0,0.1,0.2,1024,200\n"], 0, 5)
+
+    def test_from_compare_json(self):
+        data = {"rows_window": 99_000, "latency_ms": {"p50": 0.2, "p90": 0.3, "p99": 0.4, "p99.9": 0.6, "p99.99": 0.9,
+                                                       "max": 1.8}, "ttfb_ms": {"p50": 0.1, "p99": 0.2}}  # fmt: skip
+        metrics = analyze.from_compare_json(data)
+        self.assertEqual(metrics["p99_ms"], 0.4)
+        self.assertNotIn("p99.9_ms", metrics)
+        self.assertEqual(len(metrics["withheld"]), 2)
+        self.assertEqual(metrics["max_ms"], 1.8)
+        self.assertEqual(metrics["ttfb_p99_ms"], 0.2)
+        self.assertNotIn("mean_ms", metrics)
+        self.assertEqual(metrics["spectrum"], {"50": 0.2, "90": 0.3, "99": 0.4})
+        data["rows_window"] = 6_000_000
+        self.assertEqual(analyze.from_compare_json(data)["p99.99_ms"], 0.9)
+        del data["latency_ms"]["p99.99"]  # an older compare.json
+        metrics = analyze.from_compare_json(data)
+        self.assertNotIn("p99.99_ms", metrics)
+        self.assertEqual(metrics["withheld"], [])
+
+
+class IdentityTest(unittest.TestCase):
+    TEMPLATE = {"path": "configs/sozu.toml", "sha256": "7d69ecae9d5d37005cda"}
+    RENDERED = {"path": "proxies/r1-sozu/sozu.toml", "sha256": "ef52", "template": "configs/sozu.toml",
+                "template_sha256": "7d69ecae9d5d37005cda"}  # fmt: skip
+
+    def test_listed_reads_both_formats(self):
+        self.assertEqual(analyze.listed({"configs": [self.RENDERED]}, "configs", "config"), [self.RENDERED])
+        self.assertEqual(analyze.listed({"config": self.RENDERED}, "configs", "config"), [self.RENDERED])
+        self.assertEqual(analyze.listed({}, "configs", "config"), [])
+
+    def test_step_configs(self):
+        singular = {"name": "sozu", "config": self.RENDERED}
+        plural = {"name": "sozu", "configs": [self.RENDERED, {**self.RENDERED, "template": "configs/b.toml"}]}
+        self.assertEqual(analyze.step_configs(singular), "configs/sozu.toml@7d69ecae9d5d")
+        self.assertEqual(analyze.step_configs(plural), "configs/sozu.toml@7d69ecae9d5d configs/b.toml@7d69ecae9d5d")
+        self.assertEqual(analyze.step_configs({"name": "baseline", "kind": "none"}), "")
+        self.assertEqual(analyze.step_configs(None), "")
+
+    def test_run_proxies(self):
+        meta = {"proxies": {
+            "baseline": {"kind": "none"},
+            "sozu": {"kind": "native", "config_template": self.TEMPLATE,
+                     "binary": {"version": "sozu 2.3.5", "sha256": "d3c796d3474f5418"}},
+            "haproxy": {"kind": "container", "config_templates": [self.TEMPLATE],
+                        "image": {"reference": "haproxy:3.4.8@sha256:ae3c", "id": "sha256:f4e6"}},
+        }}  # fmt: skip
+        proxies = analyze.run_proxies(meta)
+        self.assertEqual(proxies["sozu"]["config_templates"], [self.TEMPLATE])
+        self.assertEqual(proxies["haproxy"]["config_templates"], [self.TEMPLATE])
+        self.assertEqual(proxies["baseline"]["config_templates"], [])
+        self.assertEqual(proxies["sozu"]["version"], "sozu 2.3.5 (sha256 d3c796d3474f)")
+        self.assertEqual(proxies["haproxy"]["version"], "haproxy:3.4.8@sha256:ae3c")
+        self.assertEqual(analyze.run_proxies({}), {})
+
+
+def summary_step(rep: int, p99: float | None, *, proxy="sozu", rate=1000, excluded="", **metrics) -> dict:
+    row = {
+        "run_id": "r", "step": f"{rep:03d}-{proxy}", "proxy": proxy, "path": "/1kib", "keepalive": True,
+        "connections": 64, "target_rate": rate, "client": "oha", "repetition": rep, "excluded": excluded,
+        "usable_for_measurement": True, "source": "csv", "count": 60_000, "achieved_rate": rate,
+        "p50_ms": 0.1, "p99_ms": p99, "proxy_version": "v", "proxy_configs": "c", "withheld": "",
+        "spectrum": {"50": 0.1, "99": p99} if p99 is not None else {"50": 0.1},
+    }  # fmt: skip
+    row.update(metrics)
+    return row
+
+
+class AggregateTest(unittest.TestCase):
+    def test_median_min_max_and_spread(self):
+        summary, spectrum = analyze.aggregate([summary_step(1, 1.0), summary_step(2, 1.2), summary_step(3, 1.05)])
+        (row,) = summary
+        self.assertEqual((row["p99_ms_median"], row["p99_ms_min"], row["p99_ms_max"]), (1.05, 1.0, 1.2))
+        self.assertEqual(row["p99_ms_spread_pct"], 19.0)  # 0.2 / 1.05
+        self.assertIs(row["spread_warning"], True)
+        self.assertEqual(row["spread_over_limit"], "p99 19.0%")
+        self.assertEqual(row["p50_ms_spread_pct"], 0.0)
+        self.assertEqual((row["steps"], row["valid_steps"], row["excluded"]), (3, 3, ""))
+        points = {r["percentile"]: (r["latency_ms_median"], r["latency_ms_min"], r["latency_ms_max"]) for r in spectrum}
+        self.assertEqual(points, {"50": (0.1, 0.1, 0.1), "99": (1.05, 1.0, 1.2)})
+
+    def test_spread_at_the_limit_is_no_warning(self):
+        (row,), _ = analyze.aggregate([summary_step(1, 0.95), summary_step(2, 1.0), summary_step(3, 1.05)])
+        self.assertEqual(row["p99_ms_spread_pct"], 10.0)
+        self.assertIs(row["spread_warning"], False)
+        self.assertEqual(row["spread_over_limit"], "")
+
+    def test_spread_just_over_the_limit_warns(self):
+        # 0.1004 / 1.0 = 10.04%: shown as 10.0, but over the limit, so it warns.
+        (row,), _ = analyze.aggregate([summary_step(1, 1.0), summary_step(2, 1.0), summary_step(3, 1.1004)])
+        self.assertEqual(row["p99_ms_spread_pct"], 10.0)
+        self.assertIs(row["spread_warning"], True)
+        self.assertEqual(row["spread_over_limit"], "p99 10.0%")
+        self.assertEqual(row["spread_over"], {"p99_ms"})  # what the charts draw hollow
+
+    def test_spread_pct(self):
+        self.assertIsNone(analyze.spread_pct([1.0]))
+        self.assertIsNone(analyze.spread_pct([0.0, 0.0]))
+        self.assertEqual(analyze.spread_pct([1.0, 3.0]), 100.0)  # median of two is their mean
+        self.assertEqual(analyze.spread_pct([2.0, 2.0, 2.0]), 0.0)
+        self.assertEqual(analyze.spread_pct([1.0, 1.0, 1.1004]), Fraction("10.04"))  # unrounded
+        self.assertEqual(analyze.spread_pct([0.95, 1.0, 1.05]), 10)  # exact: no float residue
+
+    def test_invalid_steps_are_excluded_with_their_reasons(self):
+        steps = [
+            summary_step(1, 1.0),
+            summary_step(2, 9.0, excluded="invalid: client_cpu,achieved_rate"),
+            summary_step(3, 1.1),
+        ]
+        (row,), _ = analyze.aggregate(steps)
+        self.assertEqual((row["steps"], row["valid_steps"]), (3, 2))
+        self.assertEqual(row["p99_ms_max"], 1.1)
+        self.assertEqual(row["p99_ms_median"], 1.05)
+        self.assertEqual(row["excluded"], "r2 002-sozu: invalid: client_cpu,achieved_rate")
+
+    def test_no_valid_step_leaves_the_metrics_empty(self):
+        (row,), spectrum = analyze.aggregate([summary_step(1, 5.0, excluded="invalid: client_cpu")])
+        self.assertEqual(row["valid_steps"], 0)
+        self.assertNotIn("p99_ms_median", row)
+        self.assertIsNone(row["spread_warning"])
+        self.assertEqual(spectrum, [])
+
+    def test_one_valid_step_has_no_spread(self):
+        (row,), _ = analyze.aggregate([summary_step(1, 1.0)])
+        self.assertIsNone(row["p99_ms_spread_pct"])
+        self.assertIsNone(row["spread_warning"])
+        self.assertIn("one valid repetition", row["note"])
+
+    def test_a_metric_some_repetitions_lack_is_not_aggregated(self):
+        steps = [summary_step(1, 1.0, **{"p99.9_ms": 2.0}), summary_step(2, 1.0)]
+        (row,), _ = analyze.aggregate(steps)
+        self.assertNotIn("p99.9_ms_median", row)
+
+    def test_groups_are_keyed_and_ordered(self):
+        steps = [
+            summary_step(1, 1.0, proxy="traefik"), summary_step(1, 1.0, proxy="sozu", rate=2000),
+            summary_step(1, 1.0, proxy="sozu"), summary_step(1, 0.5, proxy="baseline"),
+            summary_step(1, 1.0, proxy="sozu", client="oha-prealloc"),
+        ]  # fmt: skip
+        summary, _ = analyze.aggregate(steps)
+        self.assertEqual([(r["proxy"], r["target_rate"], r["client"]) for r in summary], [
+            ("baseline", 1000, "oha"), ("sozu", 1000, "oha"), ("sozu", 1000, "oha-prealloc"),
+            ("sozu", 2000, "oha"), ("traefik", 1000, "oha"),
+        ])  # fmt: skip
+
+    def test_mixed_identities_are_noted(self):
+        (row,), _ = analyze.aggregate([summary_step(1, 1.0), summary_step(2, 1.0, proxy_version="w")])
+        self.assertEqual(row["proxy_version"], "v | w")
+        self.assertIn("differ between repetitions", row["note"])
+
+    def test_skipped_steps_are_left_out(self):
+        summary, _ = analyze.aggregate([summary_step(1, 1.0), {**summary_step(2, 1.0, client="wrk2"), "skipped": True}])
+        self.assertEqual([r["client"] for r in summary], ["oha"])
+
+    def test_baseline_subtraction(self):
+        steps = [
+            summary_step(1, 0.4, proxy="baseline"), summary_step(1, 1.0), summary_step(1, 3.0, proxy="haproxy"),
+            summary_step(1, 2.0, rate=2000),  # no baseline at 2000
+            summary_step(1, 0.6, proxy="baseline", rate=3000, excluded="invalid: client_cpu"),
+            summary_step(1, 2.5, rate=3000),  # the baseline at 3000 has no valid step
+        ]  # fmt: skip
+        summary, _ = analyze.aggregate(steps)
+        by = {(r["proxy"], r["target_rate"]): r for r in summary}
+        self.assertEqual(by["sozu", 1000]["p99_ms_minus_baseline"], 0.6)
+        self.assertEqual(by["sozu", 1000]["p50_ms_minus_baseline"], 0.0)
+        self.assertEqual(by["haproxy", 1000]["p99_ms_minus_baseline"], 2.6)
+        self.assertNotIn("p99_ms_minus_baseline", by["baseline", 1000])
+        self.assertNotIn("p99_ms_minus_baseline", by["sozu", 2000])
+        self.assertNotIn("p99_ms_minus_baseline", by["sozu", 3000])
+
+    def test_baseline_subtraction_needs_the_same_settings(self):
+        steps = [summary_step(1, 0.4, proxy="baseline", client="oha-prealloc"), summary_step(1, 1.0)]
+        summary, _ = analyze.aggregate(steps)
+        self.assertNotIn("p99_ms_minus_baseline", summary[1])
+
+
+class ChartGeometryTest(unittest.TestCase):
+    def test_linear_scale(self):
+        scale = analyze.LinearScale((0, 200), (76, 660))
+        self.assertEqual(scale(0), 76)
+        self.assertEqual(scale(200), 660)
+        self.assertEqual(scale(100), 368)
+        inverted = analyze.LinearScale((0, 10), (456, 100))  # SVG y grows downwards
+        self.assertEqual(inverted(10), 100)
+        with self.assertRaises(ValueError):
+            analyze.LinearScale((1, 1), (0, 1))
+
+    def test_log_scale(self):
+        scale = analyze.LogScale((0.1, 10), (400, 100))
+        self.assertAlmostEqual(scale(0.1), 400)
+        self.assertAlmostEqual(scale(1), 250)  # a decade per half
+        self.assertAlmostEqual(scale(10), 100)
+        with self.assertRaises(ValueError):
+            analyze.LogScale((0, 10), (0, 1))
+
+    def test_nice_step(self):
+        self.assertEqual(analyze.nice_step(200_000), 50_000)
+        self.assertEqual(analyze.nice_step(100), 20)
+        self.assertEqual(analyze.nice_step(12), 2)
+        self.assertEqual(analyze.nice_step(15), 2.5)
+        self.assertEqual(analyze.nice_step(6), 1)
+
+    def test_linear_ticks(self):
+        self.assertEqual(analyze.linear_ticks(0, 200_000), ((0, 200_000), [0, 50_000, 100_000, 150_000, 200_000]))
+        domain, ticks = analyze.linear_ticks(0, 300_000)
+        self.assertEqual(domain, (0, 300_000))
+        self.assertEqual(ticks[1], 50_000)
+        self.assertEqual(analyze.linear_ticks(0, 100), ((0, 100), [0, 20, 40, 60, 80, 100]))
+        domain, ticks = analyze.linear_ticks(0, 130_000)  # widened to a whole step
+        self.assertEqual(domain, (0, 150_000))
+        self.assertEqual(ticks, [0, 25_000, 50_000, 75_000, 100_000, 125_000, 150_000])
+        self.assertEqual(analyze.linear_ticks(5, 5)[0], (5, 10))  # a single value still spans
+        self.assertEqual(analyze.linear_ticks(0, 0.3)[1], [0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3])
+
+    def test_log_ticks(self):
+        self.assertEqual(analyze.log_ticks(0.07, 0.98), ((0.05, 1.0), [0.05, 0.1, 0.2, 0.5, 1.0]))
+        self.assertEqual(analyze.log_ticks(0.1, 1.0), ((0.1, 1.0), [0.1, 0.2, 0.5, 1.0]))
+        # Past three decades only powers of ten.
+        self.assertEqual(analyze.log_ticks(0.07, 580), ((0.05, 1000.0), [0.1, 1.0, 10.0, 100.0, 1000.0]))
+        # One value: widened to the next 1-2-5 step, so there are two ticks.
+        domain, ticks = analyze.log_ticks(0.2, 0.2)
+        self.assertEqual(domain, (0.2, 0.5))
+        self.assertEqual(ticks, [0.2, 0.5])
+        with self.assertRaises(ValueError):
+            analyze.log_ticks(0, 1)
+
+    def test_log_ticks_cover_the_values(self):
+        for lo, hi in ((0.0001, 0.0003), (0.31, 0.33), (3, 7000), (1.5, 1.5), (99, 101)):
+            (d0, d1), ticks = analyze.log_ticks(lo, hi)
+            self.assertLessEqual(d0, lo)
+            self.assertGreaterEqual(d1, hi)
+            self.assertGreaterEqual(len(ticks), 2, (lo, hi))
+            self.assertEqual(ticks, sorted(ticks))
+
+    def test_percentile_axis(self):
+        self.assertAlmostEqual(analyze.percentile_position("50"), math.log10(2))
+        self.assertAlmostEqual(analyze.percentile_position("90"), 1)
+        self.assertAlmostEqual(analyze.percentile_position("99"), 2)
+        self.assertAlmostEqual(analyze.percentile_position("99.9"), 3)
+        self.assertAlmostEqual(analyze.percentile_position("99.99"), 4)
+
+    def test_formats(self):
+        self.assertEqual(analyze.format_rate(100), "100")
+        self.assertEqual(analyze.format_rate(25_000), "25k")
+        self.assertEqual(analyze.format_rate(1_500), "1.5k")
+        self.assertEqual(analyze.format_rate(1_000_000), "1M")
+        self.assertEqual(analyze.format_number(0.05), "0.05")
+        self.assertEqual(analyze.format_number(1000.0), "1000")
+        self.assertEqual(analyze.format_number(2.5e-05), "0.000025")
+        self.assertEqual(analyze.format_number(0.0), "0")
+        self.assertEqual(analyze.cell(None), "")
+        self.assertEqual(analyze.cell(True), "true")
+        self.assertEqual(analyze.cell(0.1 + 0.2), "0.3")
+
+    def test_render_chart_places_points_inside_the_plot(self):
+        series = [
+            analyze.Series("sozu", "sozu", 0, [analyze.Point(50_000, 0.3, 0.25, 0.4, tip="a < b"),
+                                               analyze.Point(100_000, 0.5, hollow=True)]),
+            analyze.Series("mystery", "mystery", 1, [analyze.Point(100_000, 0.2)]),
+        ]  # fmt: skip
+        (y0, y1), yt = analyze.log_ticks(0.2, 0.5)
+        svg = analyze.render_chart(
+            title="t & u", subtitle="s", flag="NOT A MEASUREMENT: smoke", x_label="x", y_label="y",
+            x_scale=analyze.LinearScale((0, 100_000), analyze.X_RANGE),
+            x_ticks=[(0, "0"), (100_000, "100k")],
+            y_scale=analyze.LogScale((y0, y1), analyze.Y_RANGE),
+            y_ticks=[(t, analyze.format_number(t)) for t in yt], series=series, notes=["n"],
+        )  # fmt: skip
+        root = ET.fromstring(svg)  # well-formed, text escaped
+        ns = "{http://www.w3.org/2000/svg}"
+        self.assertEqual(root.find(f"{ns}title").text, "t & u")
+        texts = [t.text for t in root.iter(f"{ns}text")]
+        self.assertIn("NOT A MEASUREMENT: smoke", texts)
+        self.assertIn("100k", texts)
+        squares = [r for r in root.iter(f"{ns}rect") if {"f-sozu", "c-sozu"} & set(r.get("class", "").split())]
+        self.assertEqual(len(squares), 3)  # two points and the legend
+        hollow = [r for r in squares if "hollow" in r.get("class")]
+        self.assertEqual(len(hollow), 1)
+        left, right = analyze.MARGIN["left"], analyze.WIDTH - analyze.MARGIN["right"]
+        top, bottom = analyze.MARGIN["top"], analyze.HEIGHT - analyze.MARGIN["bottom"]
+        for rect in squares[:2]:
+            x = float(rect.get("x")) + float(rect.get("width")) / 2
+            y = float(rect.get("y")) + float(rect.get("height")) / 2
+            self.assertTrue(left <= x <= right and top <= y <= bottom, (x, y))
+        self.assertEqual(squares[0].find(f"{ns}title").text, "a < b")
+        self.assertIn('class="ln c-sozu"', svg)
+        self.assertIn("c-other", svg)  # an unknown proxy gets the spare colour
+        self.assertIn('stroke-dasharray="6 4"', svg)  # the second client is dashed
+        self.assertEqual(svg.count('class="eb c-sozu"'), 1)  # one min-max bar
+        self.assertIn("@media (prefers-color-scheme: dark)", svg)
+
+    def test_marker_shapes(self):
+        for shape, tag in (("circle", "circle"), ("square", "rect"), ("triangle", "polygon"), ("down", "polygon"),
+                           ("diamond", "polygon")):  # fmt: skip
+            element = ET.fromstring(analyze.marker(shape, 100, 50, "f-sozu mk", "tip"))
+            self.assertEqual(element.tag, tag, shape)
+            self.assertEqual(element.find("title").text, "tip")
+            if tag == "polygon":
+                points = [tuple(map(float, xy.split(","))) for xy in element.get("points").split()]
+                xs, ys = [x for x, _ in points], [y for _, y in points]
+                # Centred on the point, within 1.25 radius.
+                self.assertAlmostEqual((min(xs) + max(xs)) / 2, 100, delta=0.1)
+                self.assertLessEqual(max(abs(x - 100) for x in xs), 1.25 * 4.5 + 0.05)
+                self.assertLessEqual(max(abs(y - 50) for y in ys), 1.25 * 4.5 + 0.05)
+        self.assertEqual(ET.fromstring(analyze.marker("diamond", 1, 1, "c", "")).find("title"), None)
+        self.assertEqual({analyze.SHAPES[p] for p in ("sozu", "haproxy", "nginx", "traefik", "baseline")},
+                         {"square", "triangle", "diamond", "down", "circle"})  # fmt: skip
+
+
+# --------------------------------------------------------------------------
+# Synthetic result directories
+
+
+def write_json(path: Path, data: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data))
+
+
+def make_run(root: Path, name: str, *, smoke: bool = False, plural: bool = True, legacy: bool = False) -> Path:
+    """A run directory with run.json, as run.py writes it (``legacy``: before milestone 5)."""
+    run_dir = root / name
+    template = {"path": "configs/sozu.toml", "sha256": "7d69ecae9d5d37005cda"}
+    meta: dict[str, object] = {
+        "run_id": name, "status": "completed",
+        "environment": {"cpu_model": "Test CPU", "kernel": "7.0", "governor": {"performance": "0-15"},
+                        "boost": "off"},
+    }  # fmt: skip
+    if not legacy:
+        meta.update(
+            mode="smoke" if smoke else "measurement",
+            usable_for_measurement=not smoke,
+            not_usable_reasons=["smoke test: a functional check at a low rate, not a measurement"] if smoke else [],
+            proxies={"baseline": {"kind": "none"},
+                     "sozu": {"kind": "native", "binary": {"version": "sozu 9", "sha256": "abcdef0123456789"},
+                              **({"config_templates": [template]} if plural else {"config_template": template})}},
+        )  # fmt: skip
+    write_json(run_dir / "run.json", meta)
+    return run_dir
+
+
+def add_step(run_dir: Path, index: int, *, proxy: str = "baseline", rate: int = 100, rep: int = 1,
+             latencies_ms: list[float] | None = None, valid: bool = True, reasons: list[str] | None = None,
+             plural: bool = True, client: str = "oha", status: str = "completed", csv_rows: bool = True,
+             compare: dict | None = None, warmup: int = 1, duration: int = 3,
+             legacy: bool = False, rows_window: int | None = None) -> Path:  # fmt: skip
+    name = f"{index:03d}-{proxy}-1kib-c64-q{rate}-{client}"
+    step_dir = run_dir / "steps" / name
+    latencies_ms = latencies_ms or [0.1, 0.2, 0.3, 0.4]
+    # Two warm-up rows of 50 ms and one after the deadline, which must not count.
+    rows = [(0.1, 0.01, 0.05), (0.5, 0.01, 0.05)]
+    spacing = (duration - warmup) / len(latencies_ms)
+    rows += [(warmup + i * spacing, v / 2000, v / 1000) for i, v in enumerate(latencies_ms)]
+    rows.append((duration + 0.001, 0.01, 0.05))
+    in_window = sum(warmup <= start < duration for start, _, _ in rows) if rows_window is None else rows_window
+    identity = {"name": proxy, "kind": "none"}
+    if proxy == "sozu":
+        rendered = {"path": "proxies/r1-sozu/sozu.toml", "sha256": "ef52", "template": "configs/sozu.toml",
+                    "template_sha256": "7d69ecae9d5d37005cda"}  # fmt: skip
+        identity = {"name": "sozu", "kind": "native", "binary": {"version": "sozu 9", "sha256": "abcdef0123456789"},
+                    **({"configs": [rendered]} if plural else {"config": rendered})}  # fmt: skip
+    meta: dict[str, object] = {
+        "index": index, "proxy": proxy, "repetition": rep, "target_rate": rate, "connections": 64,
+        "path": "/1kib", "keepalive": True, "duration_s": duration, "warmup_s": warmup,
+        "csv": "oha.csv.gz", "status": status,
+    }  # fmt: skip
+    if not legacy:
+        meta.update(client_name=client, client_tool="wrk2" if client == "wrk2" else "oha", proxy_identity=identity)
+    if status == "completed" and not legacy:
+        meta.update(
+            valid=valid, invalid_reasons=reasons or ([] if valid else ["client_cpu"]),
+            requests={"scheduled": rate * (duration - warmup), "rows_window": in_window, "shortfall": 0,
+                      "achieved_rate": in_window / (duration - warmup), "status_all": {"200": len(rows)}},
+            cpu={"client_percent": 1.0, "backend_percent": 0.5, "proxy_percent": 1.5 if proxy != "baseline" else None},
+            checks={"correctness": {"value": {"rows": len(rows), "wrong_status": 0, "wrong_size": 0}}},
+        )  # fmt: skip
+    if status != "completed":
+        meta["error"] = "boom"
+    write_json(step_dir / "step.json", meta)
+    if csv_rows and client != "wrk2":
+        with gzip.open(step_dir / "oha.csv.gz", "wb") as f:
+            f.writelines(csv_lines(rows))
+    if compare is not None:
+        write_json(step_dir / "compare.json", compare)
+    return step_dir
+
+
+def read_csv(path: Path) -> list[dict[str, str]]:
+    with path.open(newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def hollow_markers(svg: str) -> int:
+    """The markers drawn hollow (spread over the limit) in a chart."""
+    return sum("hollow" in el.get("class", "").split() for el in ET.fromstring(svg).iter())
+
+
+def run_main(*args: str) -> tuple[int, str, str]:
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        status = analyze.main(list(args))
+    return status, out.getvalue(), err.getvalue()
+
+
+class EndToEndTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_measurement_run(self):
+        run_dir = make_run(self.root, "20260101T000000Z-abc")
+        add_step(run_dir, 1, rate=100, latencies_ms=[0.1, 0.2, 0.3, 0.4])
+        add_step(run_dir, 2, proxy="sozu", rate=100, latencies_ms=[0.5, 0.6, 0.7, 0.8])
+        add_step(run_dir, 3, proxy="sozu", rate=100, rep=2, latencies_ms=[0.4, 0.6, 0.9, 1.0])
+        add_step(run_dir, 4, proxy="sozu", rate=100, rep=3, latencies_ms=[5.0, 6.0], valid=False,
+                 reasons=["client_cpu", "achieved_rate"])  # fmt: skip
+        add_step(run_dir, 5, proxy="sozu", rate=200, latencies_ms=[0.9, 1.0])
+        add_step(run_dir, 6, rate=200, client="wrk2")
+        add_step(run_dir, 7, rate=200, status="failed")
+        add_step(run_dir, 8, rate=300, csv_rows=False, rows_window=6_000_000, compare={
+            "rows_window": 6_000_000, "latency_ms": {"p50": 0.2, "p90": 0.3, "p99": 0.4, "p99.9": 0.6, "p99.99": 0.9,
+                                                     "max": 1.8}, "ttfb_ms": {"p50": 0.1, "p99": 0.2}})  # fmt: skip
+        add_step(run_dir, 9, rate=400, csv_rows=False)
+        status, out, err = run_main(str(run_dir))
+        self.assertEqual(status, 0, err)
+        self.assertIn("9 steps, 4 excluded", out)
+        self.assertIn("001-baseline", err)  # progress on stderr
+
+        steps = {r["step"]: r for r in read_csv(run_dir / "steps.csv")}
+        self.assertEqual(list(read_csv(run_dir / "steps.csv")[0]), list(analyze.STEP_COLUMNS))
+        first = steps["001-baseline-1kib-c64-q100-oha"]
+        self.assertEqual([first[k] for k in ("count", "p50_ms", "p99_ms", "max_ms")], ["4", "0.2", "0.4", "0.4"])
+        self.assertEqual(first["mean_ms"], "0.25")
+        self.assertEqual(first["ttfb_p50_ms"], "0.1")
+        self.assertEqual(first["source"], "csv")
+        self.assertEqual(first["withheld"], "p99.9 needs 100000 measured requests, has 4; "
+                                            "p99.99 needs 1000000 measured requests, has 4")  # fmt: skip
+        self.assertEqual(first["status_counts"], "200:7")
+        self.assertEqual(steps["002-sozu-1kib-c64-q100-oha"]["proxy_configs"], "configs/sozu.toml@7d69ecae9d5d")
+        self.assertEqual(steps["002-sozu-1kib-c64-q100-oha"]["proxy_version"], "sozu 9 (sha256 abcdef012345)")
+        self.assertEqual(steps["004-sozu-1kib-c64-q100-oha"]["excluded"], "invalid: client_cpu,achieved_rate")
+        self.assertIn("not analysed: wrk2 step", steps["006-baseline-1kib-c64-q200-wrk2"]["excluded"])
+        self.assertEqual(steps["007-baseline-1kib-c64-q200-oha"]["excluded"], "step failed: boom")
+        compared = steps["008-baseline-1kib-c64-q300-oha"]
+        self.assertEqual((compared["source"], compared["p99.9_ms"], compared["mean_ms"]), ("compare.json", "0.6", ""))
+        self.assertIn("compare.py", compared["note"])
+        self.assertIn("no oha.csv.gz and no compare.json", steps["009-baseline-1kib-c64-q400-oha"]["excluded"])
+
+        summary = read_csv(run_dir / "summary.csv")
+        self.assertEqual(list(summary[0]), list(analyze.SUMMARY_COLUMNS))
+        by = {(r["proxy"], r["target_rate"]): r for r in summary}
+        self.assertNotIn(("baseline", "200"), {k for k, r in by.items() if r["client"] == "wrk2"})
+        sozu = by["sozu", "100"]
+        self.assertEqual((sozu["steps"], sozu["valid_steps"]), ("3", "2"))
+        self.assertEqual(sozu["excluded"], "r3 004-sozu-1kib-c64-q100-oha: invalid: client_cpu,achieved_rate")
+        self.assertEqual((sozu["p99_ms_median"], sozu["p99_ms_min"], sozu["p99_ms_max"]), ("0.9", "0.8", "1"))
+        self.assertEqual(sozu["p99_ms_spread_pct"], "22.2")
+        self.assertEqual(sozu["spread_warning"], "true")
+        self.assertEqual(sozu["p50_ms_minus_baseline"], "0.4")  # 0.6 − 0.2
+        self.assertEqual(sozu["p99_ms_minus_baseline"], "0.5")
+        self.assertEqual(by["sozu", "200"]["p99_ms_minus_baseline"], "")  # the baseline at 200 failed
+        self.assertEqual(by["baseline", "200"]["valid_steps"], "0")
+        self.assertEqual(by["baseline", "300"]["p99.9_ms_median"], "0.6")
+        self.assertEqual(by["baseline", "300"]["source"], "compare.json")
+
+        report = json.loads((run_dir / "analysis.json").read_text())
+        self.assertIs(report["usable_for_measurement"], True)
+        self.assertEqual(report["proxies"]["sozu"]["config_templates"][0]["path"], "configs/sozu.toml")
+        self.assertIn("006-baseline-1kib-c64-q200-wrk2", report["steps_excluded"])
+        charts = sorted(p.name for p in (run_dir / "charts").iterdir())
+        self.assertEqual(charts, report["charts"])
+        self.assertIn("rate-p99-1kib-c64.svg", charts)
+        self.assertIn("rate-p99.9-1kib-c64.svg", charts)  # the compare.json step has a p99.9
+        self.assertIn("spectrum-1kib-c64-q100.svg", charts)
+        self.assertNotIn("spectrum-1kib-c64-q400.svg", charts)  # nothing valid to draw
+        p99 = (run_dir / "charts" / "rate-p99-1kib-c64.svg").read_text()
+        words = " ".join(t.text for t in ET.fromstring(p99).iter("{http://www.w3.org/2000/svg}text"))
+        self.assertNotIn("NOT A MEASUREMENT", p99)
+        self.assertIn("Not plotted (no valid step, or p99 withheld): baseline at 200, baseline at 400.", words)
+        # The invalid repetition (5 to 6 ms) is neither a point nor in the bars.
+        self.assertIn("sozu (oha), 100 req/s: p99 0.9 ms (min 0.8, max 1.0), 2 of 3 repetitions valid", p99)
+        self.assertNotIn("max 6", p99)
+        # The §6 warning on the chart: sozu at 100 req/s (p99 spread 22.2%) is the one hollow marker;
+        # its p50 has no spread, so the p50 chart has none.
+        self.assertEqual(hollow_markers(p99), 1)
+        self.assertEqual(hollow_markers((run_dir / "charts" / "rate-p50-1kib-c64.svg").read_text()), 0)
+
+        # A second analysis replaces the charts it wrote.
+        (run_dir / "charts" / "rate-p99-stale.svg").write_text("<svg/>")
+        self.assertEqual(run_main(str(run_dir))[0], 0)
+        self.assertFalse((run_dir / "charts" / "rate-p99-stale.svg").exists())
+
+    def test_smoke_run_with_singular_identity_keys(self):
+        run_dir = make_run(self.root, "20260101T000000Z-abc-dirty", smoke=True, plural=False)
+        add_step(run_dir, 1, warmup=0)
+        add_step(run_dir, 2, proxy="sozu", plural=False, warmup=0)
+        out_dir = self.root / "out"
+        status, out, _ = run_main("--out", str(out_dir), str(run_dir))
+        self.assertEqual(status, 0)
+        self.assertIn("NOT USABLE FOR MEASUREMENT: smoke test", out)
+        self.assertFalse((run_dir / "summary.csv").exists())
+        summary = read_csv(out_dir / "summary.csv")
+        self.assertEqual({r["usable_for_measurement"] for r in summary}, {"false"})
+        self.assertEqual(summary[1]["proxy_configs"], "configs/sozu.toml@7d69ecae9d5d")
+        steps = read_csv(out_dir / "steps.csv")
+        self.assertEqual(steps[0]["count"], "6")  # warm-up 0: only the row after the deadline is dropped
+        report = json.loads((out_dir / "analysis.json").read_text())
+        self.assertIs(report["usable_for_measurement"], False)
+        self.assertEqual(report["proxies"]["sozu"]["config_templates"][0]["sha256"], "7d69ecae9d5d37005cda")
+        for chart in (out_dir / "charts").iterdir():
+            svg = chart.read_text()
+            self.assertIn("[NOT A MEASUREMENT]", svg)
+            self.assertIn("NOT A MEASUREMENT: smoke test", svg)
+
+    def test_legacy_run_is_inferred_and_flagged(self):
+        run_dir = make_run(self.root, "20251231T000000Z-old", legacy=True)
+        meta = json.loads((run_dir / "run.json").read_text())
+        meta["environment"]["governor"] = {"powersave": "0-15"}
+        meta["client"] = {"tool": "oha"}
+        write_json(run_dir / "run.json", meta)
+        add_step(run_dir, 1, legacy=True)
+        status, out, _ = run_main(str(run_dir))
+        self.assertEqual(status, 0)
+        self.assertIn("NOT USABLE FOR MEASUREMENT: CPU governor not 'performance' everywhere: powersave on 0-15", out)
+        self.assertIn("note: run.json predates usable_for_measurement", out)
+        (step,) = read_csv(run_dir / "steps.csv")
+        self.assertEqual(step["client"], "oha")
+        self.assertIn("unchecked", step["excluded"])
+        self.assertEqual(step["count"], "4")  # analysed, but not in the curves
+
+    def test_load_run_flags(self):
+        run_dir = make_run(self.root, "r", legacy=True)
+        meta = json.loads((run_dir / "run.json").read_text())
+        del meta["environment"]["governor"]
+        meta.update(status="failed", error="wrk2 latency distribution has no p50")
+        write_json(run_dir / "run.json", meta)
+        info = analyze.load_run(run_dir)
+        self.assertFalse(info.usable)
+        self.assertEqual(info.not_usable_reasons, ["CPU governor not recorded"])
+        self.assertIn("run status 'failed': wrk2 latency distribution has no p50", info.notes)
+        (run_dir / "run.json").write_text("{")
+        with self.assertRaisesRegex(analyze.AnalysisError, "cannot read run.json"):
+            analyze.load_run(run_dir)
+        self.assertEqual(run_main(str(run_dir))[0], 1)
+
+    def test_rows_disagreeing_with_step_json_exclude_the_step(self):
+        run_dir = make_run(self.root, "r")
+        step_dir = add_step(run_dir, 1)
+        meta = json.loads((step_dir / "step.json").read_text())
+        meta["requests"]["rows_window"] = 5
+        write_json(step_dir / "step.json", meta)
+        add_step(run_dir, 2, rate=200)
+        (step_dir.parent / "003-broken").mkdir()
+        (step_dir.parent / "003-broken" / "step.json").write_text("{")
+        self.assertEqual(run_main(str(run_dir))[0], 0)
+        steps = {r["step"]: r for r in read_csv(run_dir / "steps.csv")}
+        self.assertEqual(steps[step_dir.name]["excluded"], "not analysed: 4 rows in the window (csv), step.json says 5")
+        self.assertIn("unreadable step.json", steps["003-broken"]["excluded"])
+
+    def test_damaged_inputs_exclude_the_step_not_the_run(self):
+        run_dir = make_run(self.root, "r")
+        damaged = add_step(run_dir, 1)
+        data = bytearray(gzip.compress(b"".join(csv_lines([(1.0 + i / 1000, 0.0001, 0.0002) for i in range(2000)]))))
+        data[10] = 0b111  # the first deflate block, after the 10-byte gzip header: reserved type 3, zlib.error
+        (damaged / "oha.csv.gz").write_bytes(bytes(data))
+        nulled = add_step(run_dir, 2, csv_rows=False, compare={"rows_window": None, "latency_ms": {"p50": 0.2}})
+        listed = add_step(run_dir, 3, csv_rows=False, compare=[1, 2])
+        add_step(run_dir, 4, rate=200)
+        (run_dir / "steps" / "005-list").mkdir()
+        write_json(run_dir / "steps" / "005-list" / "step.json", [1, 2])
+        later = make_run(self.root, "later")
+        add_step(later, 1)
+        status, out, err = run_main(str(run_dir), str(later))
+        self.assertEqual(status, 0, err)
+        self.assertEqual(out.count(" steps, "), 2)  # the run after it is analysed too
+        steps = {r["step"]: r for r in read_csv(run_dir / "steps.csv")}
+        self.assertIn("not analysed: error(", steps[damaged.name]["excluded"])
+        self.assertIn("not analysed: TypeError(", steps[nulled.name]["excluded"])
+        self.assertIn("not analysed: TypeError(", steps[listed.name]["excluded"])
+        self.assertEqual(steps["004-baseline-1kib-c64-q200-oha"]["excluded"], "")
+        self.assertIn("unreadable step.json", steps["005-list"]["excluded"])
+        self.assertIn("not an object", steps["005-list"]["excluded"])
+
+    def test_directory_of_runs_and_out(self):
+        holder = self.root / "server"
+        for name in ("20260101T000000Z-a", "20260101T000100Z-b"):
+            add_step(make_run(holder, name), 1)
+        (holder / "report.txt").write_text("not a run")
+        out_dir = self.root / "out"
+        status, out, _ = run_main("--out", str(out_dir), str(holder))
+        self.assertEqual(status, 0)
+        self.assertEqual(out.count(" steps, "), 2)
+        for name in ("20260101T000000Z-a", "20260101T000100Z-b"):
+            self.assertTrue((out_dir / name / "summary.csv").exists())
+
+    def test_errors(self):
+        status, _, err = run_main(str(self.root))
+        self.assertEqual(status, 2)
+        self.assertIn("no run.json, and no run directory in it", err)
+        make_run(self.root, "empty")
+        status, _, err = run_main(str(self.root / "empty"))
+        self.assertEqual(status, 1)
+        self.assertIn("no steps", err)
+
+
+if __name__ == "__main__":
+    unittest.main()

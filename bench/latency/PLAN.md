@@ -41,7 +41,10 @@ drop-in. CPU pinning is the point of the test bed (§3), so podman is not used.
   percentile from the full distribution. `request-start` is when the request
   was actually sent, in seconds since oha started; `request-duration` runs
   from its scheduled time with `--latency-correction` (as oha stamps it: see the
-  batches below), `Response-delay` (TTFB) from the send. Failed requests (connect refused, reset, timeout) get no row;
+  batches below), `Response-delay` (TTFB) from the send to the first byte
+  of the body: a response without a body (`/0b`) has none, written as 0
+  (found in milestone 7; `analyze.py` leaves those rows out of TTFB).
+  Failed requests (connect refused, reset, timeout) get no row;
   they are counted as the shortfall between the scheduled requests and the rows
   in the measured window. So are requests still waiting in oha for a connection
   at the deadline: with `-w` oha drops them without a row or an error.
@@ -379,11 +382,13 @@ bench/latency/
   images.lock          pinned image digests for HAProxy, nginx, Traefik and oha; local images by id
   run.py               start the stack, pin CPUs, run the sweeps, stop; writes results/<run-id>/
   analyze.py           aggregate into CSV and charts
-  results/             gitignored, except an example summary
+  results/             gitignored, except an example summary (results/example/)
 ```
 
-`run.py` and `analyze.py` use only the Python standard library (charts may need one
-plotting dependency, kept out of `run.py`) and are run with `python3 -I`.
+`run.py` and `analyze.py` use only the Python standard library and are run with
+`python3 -I`. The plan allowed `analyze.py` one plotting dependency; it needs
+none: it writes its charts as SVG itself (decided in milestone 7, so that it
+runs wherever `run.py` does).
 
 ## 6. Validity checks (built into `run.py`)
 
@@ -402,10 +407,14 @@ A step is marked **invalid** and excluded from the curves when any of these fail
   by the achieved-rate check. The smoke test also requires a shortfall of
   zero.
 - **Sample count:** p99.9 is reported only when the step has at least 100,000
-  measured requests.
+  measured requests. `analyze.py` applies the same rule to every percentile
+  above p99, at least 100 measured requests above it (n × (1 − p) ≥ 100), so
+  p99.99 needs 1,000,000 (milestone 7). Percentiles are nearest rank, exact,
+  over every measured row ([`README.md`](README.md#analysing-a-run)).
 
 A step is shown **with a warning** when the spread of its p99 between the 3
-repetitions, (max − min) / median, is over 10%.
+repetitions, (max − min) / median, is over 10%. `analyze.py` computes the
+spread of every percentile and lists those over 10%; the warning is p99's.
 
 ## 7. Milestones
 
@@ -457,6 +466,12 @@ before any proxy config is written.
    p99.9 sample threshold of §6. It only needs result directories, so it can be
    built from those of milestones 2–3, alongside milestones 5–6.
    *Done when* it turns a result directory into the summary CSV and the charts.
+   Status: done on 2026-11-19 ([`README.md`](README.md#analysing-a-run)), from
+   the result directories of milestones 3 to 6. Milestone 4's runs and the
+   isolated-host baseline had lost their csv (`compare.py` deletes it once
+   summarised), so `analyze.py` also reads `compare.json`, which has the
+   percentiles but no mean or client wait. Charts: p50, p99 and p99.9 against
+   the rate, and the percentile spectrum at every rate.
 8. **S1 for all four proxies plus the baseline.** First real curves. Review the
    method together before going further.
 9. **S2–S4.**
