@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """Runner of the latency benchmark (PLAN.md §3, §4, §6).
 
-Milestones 2 to 5: it checks the test bed, records the environment, starts
+Milestones 2 to 6: it checks the test bed, records the environment, starts
 the backend pinned to its cores, and for each target (``--proxy``: the
-backend directly, the baseline, or Sōzu or HAProxy in front of it, on the
-proxy CPU) runs one client step per target rate and client. It samples the
-client's, the backend's and the proxy's CPU over the measured window,
-applies the client-headroom and correctness checks of PLAN.md §6 and writes
-everything to ``results/<run-id>/``. The client is oha (the benchmark's)
-or the locally built oha-prealloc. ``--smoke`` runs the smoke test of
-milestone 5 instead: one short low-rate step per backend endpoint for the
-baseline and each proxy. nginx, Traefik, the scenarios and the analysis come
-in later milestones.
+backend directly, the baseline, or Sōzu, HAProxy, nginx or Traefik in front
+of it, on the proxy CPU) runs one client step per target rate and client.
+It samples the client's, the backend's and the proxy's CPU over the
+measured window, applies the client-headroom and correctness checks of
+PLAN.md §6 and writes everything to ``results/<run-id>/``. The client is oha
+(the benchmark's) or the locally built oha-prealloc. ``--smoke`` runs the
+smoke test of milestone 5 instead: one short low-rate step per backend
+endpoint for the baseline and each proxy. The scenarios and the analysis
+come in later milestones.
 
 Standard library only; run it with ``python3 -I run.py``. Every function that
 touches the system (sysfs, subprocesses, the clock) is kept small, so the
@@ -106,8 +106,14 @@ PROXY_STOP_TIMEOUT_S = 10.0
 PROXY_POLL_S = 0.05
 # One request of the routing check (wait_routable); 1 MiB on loopback.
 ROUTE_CHECK_TIMEOUT_S = 5.0
-# Where HAProxy's rendered config is mounted, read-only, in its container.
-HAPROXY_CONFIG_PATH = "/usr/local/etc/haproxy/haproxy.cfg"
+# nginx counts its backend connections in worker_connections too (its
+# configs/nginx.conf): one per client connection at most.
+NGINX_WORKER_CONNECTIONS = 2 * PROXY_MAX_CONNECTIONS
+# Where each containerized proxy's rendered configs are mounted, read-only,
+# each under its template's name (``Proxy.container``).
+HAPROXY_CONFIG_DIR = "/usr/local/etc/haproxy"
+NGINX_CONFIG_DIR = "/etc/nginx"
+TRAEFIK_CONFIG_DIR = "/etc/traefik"
 # A unix socket's path is limited to 108 bytes (sun_path), with its NUL.
 UNIX_SOCKET_PATH_MAX = 107
 # How long oha may run past its duration (`-w` waits for in-flight requests)
@@ -917,6 +923,8 @@ def docker_run_command(
     args: Sequence[str],
     nofile: int = NOFILE_REQUIRED,
     mounts: Sequence[tuple[Path, str]] = (),
+    env: Sequence[tuple[str, str]] = (),
+    entrypoint: str | None = None,
 ) -> list[str]:
     """``docker run`` of a pinned image on host networking (PLAN.md §2).
 
@@ -927,7 +935,8 @@ def docker_run_command(
     1024 when its systemd unit sets no LimitNOFILE, too few for S2's 16,384
     connections (the test bed's dockerd happens to allow 2^31). ``mounts``
     bind host files read-only at the given container paths (a proxy's
-    config).
+    configs), ``env`` sets environment variables and ``entrypoint`` replaces
+    the image's (a proxy's binary instead of its image's script).
     """
     command = [
         "docker", "run", "--rm",
@@ -939,6 +948,10 @@ def docker_run_command(
     ]  # fmt: skip
     for source, target in mounts:
         command += ["--mount", f"type=bind,source={source},target={target},readonly"]
+    for key, value in env:
+        command += ["--env", f"{key}={value}"]
+    if entrypoint is not None:
+        command += ["--entrypoint", entrypoint]
     return command + [image, *args]
 
 
@@ -950,16 +963,6 @@ def sozu_command(binary: Path, config: Path, cpus: Sequence[int]) -> list[str]:
     there.
     """
     return ["taskset", "-c", format_cpu_list(cpus), str(binary), "start", "--config", str(config)]
-
-
-def haproxy_args() -> list[str]:
-    """HAProxy in its container, as one process: no master (``-W``), in the foreground.
-
-    The image's entrypoint adds ``-W -db`` when the command is ``haproxy``;
-    a path as the first argument is run as is. Its config is the rendered
-    template, mounted at ``HAPROXY_CONFIG_PATH``.
-    """
-    return ["/usr/local/sbin/haproxy", "-db", "-f", HAPROXY_CONFIG_PATH]
 
 
 def backend_command(binary: Path, cpus: Sequence[int], threads: int) -> list[str]:
@@ -1119,14 +1122,30 @@ class Backend:
 
 
 @dataclasses.dataclass(frozen=True)
+class ContainerSpec:
+    """How a containerized proxy runs in its image (``ContainerTarget``)."""
+
+    config_dir: str  # where its rendered configs are mounted, read-only, each under its template's name
+    args: tuple[str, ...]  # its command line, after the image
+    entrypoint: str | None = None  # the binary run instead of the image's entrypoint script
+    env: tuple[tuple[str, str], ...] = ()
+    # True when the container's process is a master whose one child, the
+    # worker, does all the proxying: the worker is then the process sampled.
+    worker: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
 class Proxy:
     """What a step's client is pointed at, and how it runs."""
 
     name: str
     kind: str  # "none" (the backend itself), "native" (a binary run with taskset) or "container"
-    config: str | None = None  # its config template, in configs/
+    configs: tuple[str, ...] = ()  # its config templates, in configs/; the first is the one it is started with
     image: str | None = None  # its images.lock name, for a container
+    container: ContainerSpec | None = None
 
+
+TRAEFIK_DYNAMIC_CONFIG = "traefik-dynamic.toml"
 
 PROXIES = {
     proxy.name: proxy
@@ -1134,12 +1153,48 @@ PROXIES = {
         # The client talks to the backend directly.
         Proxy("baseline", "none"),
         # A release build of this branch, run natively (PLAN.md §2).
-        Proxy("sozu", "native", config="sozu.toml"),
-        # The official image, pinned in images.lock.
-        Proxy("haproxy", "container", config="haproxy.cfg", image="haproxy"),
+        Proxy("sozu", "native", ("sozu.toml",)),
+        # The official images, pinned in images.lock.
+        # HAProxy as one process: no master (``-W``), in the foreground.
+        # The image's entrypoint adds ``-W -db`` when the command is
+        # ``haproxy``; a path as the first argument is run as is.
+        Proxy("haproxy", "container", ("haproxy.cfg",), "haproxy", ContainerSpec(
+            HAPROXY_CONFIG_DIR, ("/usr/local/sbin/haproxy", "-db", "-f", f"{HAPROXY_CONFIG_DIR}/haproxy.cfg"),
+        )),
+        # nginx's master and its one worker, which is sampled; the master
+        # only handles signals. Its binary is the entrypoint: the image's
+        # script would edit its default config, unused here.
+        Proxy("nginx", "container", ("nginx.conf",), "nginx", ContainerSpec(
+            NGINX_CONFIG_DIR, ("-c", f"{NGINX_CONFIG_DIR}/nginx.conf"), entrypoint="/usr/sbin/nginx", worker=True,
+        )),
+        # Traefik, one Go process; GOMAXPROCS=1 lets one OS thread run Go
+        # code at a time (Go would size it from the container's cpuset, one
+        # CPU, anyway: this says it whatever the cpuset). Its binary is the
+        # entrypoint: the image's script runs it through a shell first.
+        Proxy("traefik", "container", ("traefik.toml", TRAEFIK_DYNAMIC_CONFIG), "traefik", ContainerSpec(
+            TRAEFIK_CONFIG_DIR, (f"--configFile={TRAEFIK_CONFIG_DIR}/traefik.toml",),
+            entrypoint="/usr/local/bin/traefik", env=(("GOMAXPROCS", "1"),),
+        )),
     )
-}
+}  # fmt: skip
 DEFAULT_PROXY = "baseline"
+
+
+def container_command(
+    proxy: Proxy, image: str, cpus: Sequence[int], name: str, configs: Sequence[Path]
+) -> list[str]:
+    """``docker run`` of a containerized proxy, its rendered ``configs`` mounted read-only.
+
+    Each config is mounted under its file name in ``ContainerSpec.config_dir``;
+    the container gets two descriptors per client connection (``PROXY_NOFILE``).
+    """
+    spec = proxy.container
+    if spec is None:
+        raise BenchError(f"{proxy.name} does not run in a container")
+    mounts = [(config.resolve(), f"{spec.config_dir}/{config.name}") for config in configs]
+    return docker_run_command(
+        image, cpus, name, spec.args, nofile=PROXY_NOFILE, mounts=mounts, env=spec.env, entrypoint=spec.entrypoint
+    )
 
 
 def render_config(text: str, values: dict[str, str], name: str) -> str:
@@ -1162,13 +1217,27 @@ def render_config(text: str, values: dict[str, str], name: str) -> str:
     return template.substitute(values)
 
 
-def proxy_config_values(proxy: str, listen: str, backend: str, command_socket: str | None = None) -> dict[str, str]:
-    """The values of a proxy's config template: addresses as ``IP:PORT``."""
-    values = {"listen_address": listen, "backend_address": backend, "max_connections": str(PROXY_MAX_CONNECTIONS)}
-    if proxy == "sozu":
+def proxy_config_values(
+    template: str, listen: str, backend: str, command_socket: str | None = None
+) -> dict[str, str]:
+    """The values of one config template (``configs/<template>``): addresses as ``IP:PORT``.
+
+    Each template takes exactly its own (``render_config``): Traefik's static
+    config has the listen address and where its dynamic config is mounted,
+    the dynamic config the backend.
+    """
+    connections = str(PROXY_MAX_CONNECTIONS)
+    if template == "traefik.toml":
+        return {"listen_address": listen, "dynamic_config": f"{TRAEFIK_CONFIG_DIR}/{TRAEFIK_DYNAMIC_CONFIG}"}
+    if template == TRAEFIK_DYNAMIC_CONFIG:
+        return {"backend_address": backend, "max_connections": connections}
+    values = {"listen_address": listen, "backend_address": backend, "max_connections": connections}
+    if template == "sozu.toml":
         if command_socket is None:
             raise BenchError("Sōzu's config needs a command socket path")
         values.update(command_socket=command_socket, max_buffers=str(SOZU_MAX_BUFFERS))
+    elif template == "nginx.conf":
+        values.update(worker_connections=str(NGINX_WORKER_CONNECTIONS), nofile=str(PROXY_NOFILE))
     return values
 
 
@@ -1358,9 +1427,9 @@ class Target:
         image = self.identity.get("image")
         if isinstance(image, dict):
             record["image"] = {k: image.get(k) for k in ("reference", "id")}
-        config = self.info.get("config")
-        if isinstance(config, dict):
-            record["config"] = dict(config)
+        configs = self.info.get("configs")
+        if isinstance(configs, list):
+            record["configs"] = [dict(config) for config in configs]
         return record
 
 
@@ -1383,28 +1452,36 @@ class ProxyTarget(Target):
         self.cpus = tuple(cpus)
         self.proc: subprocess.Popen | None = None
         self.stopped = False
-        assert proxy.config is not None
+        # The worker a master process forked (Sōzu's, nginx's), when it is
+        # the process sampled.
+        self.worker_pid: int | None = None
+        assert proxy.configs
         self.log_path = self.dir / f"{proxy.name}.log"
         self.info.update(cpus=format_cpu_list(cpus), log=f"{instance}/{self.log_path.name}")
 
-    def write_config(self, command_socket: str | None = None) -> Path:
-        """Renders the proxy's template for this start, in its instance directory."""
-        assert self.proxy.config is not None and self.address is not None
-        values = proxy_config_values(
-            self.proxy.name, format_address(self.address), format_address(self.backend_address), command_socket
-        )
-        text = render_config((CONFIGS_DIR / self.proxy.config).read_text(), values, self.proxy.config)
-        path = self.dir / self.proxy.config
-        path.write_text(text)
-        path.chmod(0o644)  # HAProxy's container runs as its own user
-        template: dict[str, object] = self.identity.get("config_template", {})  # type: ignore[assignment]
-        self.info["config"] = {
-            "path": f"{self.instance}/{path.name}",
-            "sha256": sha256_file(path),
-            "template": template.get("path"),
-            "template_sha256": template.get("sha256"),
-        }
-        return path
+    def write_configs(self, command_socket: str | None = None) -> list[Path]:
+        """Renders the proxy's templates for this start, in its instance directory."""
+        assert self.address is not None
+        templates: list[dict[str, object]] = self.identity.get("config_templates", [])  # type: ignore[assignment]
+        known = {Path(str(template.get("path"))).name: template for template in templates}
+        paths, records = [], []
+        for name in self.proxy.configs:
+            values = proxy_config_values(
+                name, format_address(self.address), format_address(self.backend_address), command_socket
+            )
+            path = self.dir / name
+            path.write_text(render_config((CONFIGS_DIR / name).read_text(), values, name))
+            path.chmod(0o644)  # a container may run its proxy as its own user
+            template = known.get(name, {})
+            records.append({
+                "path": f"{self.instance}/{path.name}",
+                "sha256": sha256_file(path),
+                "template": template.get("path"),
+                "template_sha256": template.get("sha256"),
+            })  # fmt: skip
+            paths.append(path)
+        self.info["configs"] = records
+        return paths
 
     def spawn(self, command: list[str]) -> None:
         self.info["command"] = command
@@ -1416,6 +1493,35 @@ class ProxyTarget(Target):
 
     def died(self, what: str) -> BenchError:
         return BenchError(f"{self.proxy.name} {what}: {log_tail(self.log_path)}")
+
+    def wait_worker(self, parent: int, exited: str) -> int:
+        """The one child of ``parent``, the master process, once it has forked it.
+
+        ``exited`` says what ``self.proc`` exiting meanwhile means (the
+        master, or its container's docker client). More than one child is
+        refused: the config asks for one worker.
+        """
+        assert self.proc is not None
+        deadline = time.monotonic() + PROXY_READY_TIMEOUT_S
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                raise self.died(f"{exited} with status {self.proc.returncode}")
+            children = child_pids(parent)
+            if len(children) > 1:
+                raise BenchError(
+                    f"{self.proxy.name} started {len(children)} workers ({children}),"
+                    f" configs/{self.proxy.configs[0]} asks for one"
+                )
+            if children:
+                return children[0]
+            time.sleep(PROXY_POLL_S)
+        raise self.died(f"started no worker in {PROXY_READY_TIMEOUT_S} s")
+
+    def check_worker(self, parent: int) -> None:
+        """Raises if the sampled worker exited, or is no longer ``parent``'s (a restarted one is not it)."""
+        worker = proc_identity(self.worker_pid) if self.worker_pid is not None else None
+        if not is_running(worker) or worker[1] != parent:  # type: ignore[index]
+            raise self.died(f"worker {self.worker_pid} is gone")
 
 
 class SozuTarget(ProxyTarget):
@@ -1443,7 +1549,6 @@ class SozuTarget(ProxyTarget):
         super().__init__(recorder, proxy, identity, backend_address, run_dir, instance, cpus)
         self.binary = binary
         self.os_cpus = tuple(os_cpus)
-        self.worker_pid: int | None = None
         self.socket_dir: Path | None = None
 
     def start(self) -> None:
@@ -1455,37 +1560,21 @@ class SozuTarget(ProxyTarget):
         self.info["command_socket"] = str(socket_path)
         host = self.backend_address[0]
         self.address = (host, free_port(host))
-        config = self.write_config(str(socket_path))
+        (config,) = self.write_configs(str(socket_path))
         self.spawn(sozu_command(self.binary, config, self.os_cpus))
         assert self.proc is not None
         self.info["main_pid"] = self.proc.pid
-        self.worker_pid = self.wait_worker()
+        self.worker_pid = self.wait_worker(self.proc.pid, "exited")
         self.info["worker_pid"] = self.cpu_pid = self.worker_pid
         self.info["worker_threads"] = pin_threads(self.worker_pid, self.cpus)
         self.info["affinity"] = {"main": affinity(self.proc.pid), "worker": affinity(self.worker_pid)}
         self.info["worker_nofile"] = read_parsed(PROC / str(self.worker_pid) / "limits", parse_nofile_limit)
 
-    def wait_worker(self) -> int:
-        assert self.proc is not None
-        deadline = time.monotonic() + PROXY_READY_TIMEOUT_S
-        while time.monotonic() < deadline:
-            if self.proc.poll() is not None:
-                raise self.died(f"exited with status {self.proc.returncode}")
-            children = child_pids(self.proc.pid)
-            if len(children) > 1:
-                raise BenchError(f"sozu started {len(children)} workers ({children}), configs/sozu.toml asks for one")
-            if children:
-                return children[0]
-            time.sleep(PROXY_POLL_S)
-        raise self.died(f"started no worker in {PROXY_READY_TIMEOUT_S} s")
-
     def check_alive(self) -> None:
         assert self.proc is not None
         if self.proc.poll() is not None:
             raise self.died(f"main process exited during the run (status {self.proc.returncode})")
-        worker = proc_identity(self.worker_pid) if self.worker_pid is not None else None
-        if not is_running(worker) or worker[1] != self.proc.pid:  # type: ignore[index]
-            raise self.died(f"worker {self.worker_pid} is gone")
+        self.check_worker(self.proc.pid)
 
     def stop(self) -> None:
         if self.proc is not None and not self.stopped:
@@ -1527,10 +1616,12 @@ def wait_gone(pid: int, pgid: int, timeout: float) -> bool:
 class ContainerTarget(ProxyTarget):
     """A proxy in its pinned image, ``docker run`` like the client, on the proxy CPU.
 
-    The container's process is the proxy (HAProxy without its master), so
-    its host pid is what is sampled. It is stopped with ``docker stop``
-    (the image's stop signal: a soft stop for HAProxy), then removed like a
-    client's container if it outlives that.
+    How it runs is its ``Proxy.container``. The process sampled is the
+    container's (HAProxy without its master, Traefik), or with
+    ``ContainerSpec.worker`` the one child of that process (nginx's worker,
+    its master being the container's process). It is stopped with ``docker
+    stop`` (the image's stop signal: a soft stop for HAProxy, nginx and
+    Traefik), then removed like a client's container if it outlives that.
     """
 
     def __init__(
@@ -1546,23 +1637,24 @@ class ContainerTarget(ProxyTarget):
         container: str,
     ) -> None:
         super().__init__(recorder, proxy, identity, backend_address, run_dir, instance, cpus)
+        assert proxy.container is not None
+        self.spec = proxy.container
         self.image = image
         self.container = container
+        self.main_pid: int | None = None  # the container's process
         self.info["container"] = container
 
     def start(self) -> None:
         self.dir.mkdir(parents=True)
         host = self.backend_address[0]
         self.address = (host, free_port(host))
-        config = self.write_config()
-        self.spawn(
-            docker_run_command(
-                self.image, self.cpus, self.container, haproxy_args(), nofile=PROXY_NOFILE,
-                mounts=[(config.resolve(), HAPROXY_CONFIG_PATH)],
-            )
-        )  # fmt: skip
-        self.cpu_pid = self.wait_container()
-        self.info["pid"] = self.cpu_pid
+        configs = self.write_configs()
+        self.spawn(container_command(self.proxy, self.image, self.cpus, self.container, configs))
+        self.main_pid = self.cpu_pid = self.wait_container()
+        self.info["pid"] = self.main_pid
+        if self.spec.worker:
+            self.worker_pid = self.cpu_pid = self.wait_worker(self.main_pid, "container exited")
+            self.info["worker_pid"] = self.worker_pid
         self.info["affinity"] = affinity(self.cpu_pid)
         self.info["nofile"] = read_parsed(PROC / str(self.cpu_pid) / "limits", parse_nofile_limit)
 
@@ -1581,10 +1673,12 @@ class ContainerTarget(ProxyTarget):
         assert self.proc is not None
         if self.proc.poll() is not None:
             raise self.died(f"container exited during the run (status {self.proc.returncode})")
-        if self.cpu_pid is not None and container_pid(self.container) != self.cpu_pid:
+        if self.main_pid is not None and container_pid(self.container) != self.main_pid:
             if wait_exit(self.proc, PROXY_STOP_TIMEOUT_S):  # the usual case: its process has just exited
                 raise self.died(f"container exited during the run (status {self.proc.returncode})")
-            raise self.died(f"container {self.container} no longer runs pid {self.cpu_pid}")
+            raise self.died(f"container {self.container} no longer runs pid {self.main_pid}")
+        if self.spec.worker and self.main_pid is not None:
+            self.check_worker(self.main_pid)
 
     def stop(self) -> None:
         if self.proc is None or self.stopped:
@@ -1722,7 +1816,8 @@ def sample_step(
     within about a tenth of a second of oha's own start, and runs to the end
     of the CPU window (``cpu_window``). The client is read from its cgroup's
     ``cpu.stat`` (every thread of the container), the backend and the proxy
-    (Sōzu's worker, HAProxy's process) from ``/proc/<pid>/stat``, the
+    (Sōzu's and nginx's worker, HAProxy's and Traefik's process, every
+    thread of it) from ``/proc/<pid>/stat``, the
     proxy's resident memory from ``/proc/<pid>/status``, and every CPU's
     busy time from ``/proc/stat`` at the two ends of the window, which shows
     how much else ran on the measured CPUs. None of it needs root. Returns
@@ -2115,11 +2210,14 @@ def proxy_identities(
     for name in names:
         proxy = PROXIES[name]
         identity: dict[str, object] = {"kind": proxy.kind}
-        if proxy.config is not None:
-            template = CONFIGS_DIR / proxy.config
-            render_config(template.read_text(), proxy_config_values(name, "127.0.0.1:1", "127.0.0.1:2", "/s"),
-                          proxy.config)  # fmt: skip
-            identity["config_template"] = {"path": str(template.relative_to(HERE)), "sha256": sha256_file(template)}
+        templates = []
+        for config in proxy.configs:
+            template = CONFIGS_DIR / config
+            render_config(template.read_text(), proxy_config_values(config, "127.0.0.1:1", "127.0.0.1:2", "/s"),
+                          config)  # fmt: skip
+            templates.append({"path": str(template.relative_to(HERE)), "sha256": sha256_file(template)})
+        if templates:
+            identity["config_templates"] = templates
         if proxy.image is not None:
             if proxy.image not in images:
                 raise BenchError(f"images.lock has no {proxy.image} image")
@@ -2213,8 +2311,8 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
 
     parser = argparse.ArgumentParser(
         prog="run.py",
-        description="Latency benchmark runner (PLAN.md). Milestones 2-5: steps against the backend (baseline),"
-                    " Sōzu or HAProxy, with the client and correctness checks, and the smoke test.",
+        description="Latency benchmark runner (PLAN.md). Milestones 2-6: steps against the backend (baseline),"
+                    " Sōzu, HAProxy, nginx or Traefik, with the client and correctness checks, and the smoke test.",
     )  # fmt: skip
     parser.add_argument("--proxy", choices=tuple(PROXIES), nargs="+", default=[DEFAULT_PROXY],
                         help=f"what the client targets, default {DEFAULT_PROXY} (the backend directly); several run"

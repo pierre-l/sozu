@@ -1,0 +1,55 @@
+# Traefik's static configuration for the latency benchmark (PLAN.md §3,
+# "Making the proxies comparable"); the route to the backend is in its
+# dynamic configuration, configs/traefik-dynamic.toml.
+#
+# A template: run.py renders it once per proxy start, filling the
+# placeholders (the listen address is a free loopback port; the dynamic
+# configuration's path is where run.py mounts it), mounts the result
+# read-only in the container and records its SHA-256 with the results.
+# Everything else is fixed here. TOML rather than YAML, which Traefik reads
+# alike, so that run.py's tests can parse the rendered files with Python's
+# standard library.
+#
+# run.py runs the binary as the container's entrypoint (`--entrypoint
+# /usr/local/bin/traefik`, then `--configFile=<this file>`), without the
+# image's entrypoint script, and with GOMAXPROCS=1: one OS thread runs Go code
+# at a time, on the proxy CPU of the container's --cpuset-cpus. Go's runtime
+# still has threads of its own (blocked system calls, the scheduler's
+# monitor), on the same CPU (PLAN.md §3, known differences).
+
+# No version check and no anonymous usage statistics: no traffic but the
+# benchmark's.
+[global]
+  checkNewVersion = false
+  sendAnonymousUsage = false
+
+# No access log ([accessLog] is absent), no API or dashboard ([api] is
+# absent), no metrics, tracing or ping endpoint. The log goes to stdout,
+# which run.py writes to traefik.log in the run directory, without colour
+# codes, at WARN: nothing on the happy path, like Sōzu's `log_level =
+# "warn"`. Traefik 3.7 warns twice at startup, about the encoded characters
+# it rejects in paths and about header names that alias another
+# (aliasHeadersStrategy, which forwards them as is by default, as the other
+# proxies do); both settings stay at their defaults.
+[log]
+  level = "WARN"
+  noColor = true
+
+# No connection limit: Traefik has none by default (PLAN.md §3).
+[entryPoints.web]
+  address = "${listen_address}"
+
+# Sōzu's defaults (configs/sozu.toml), as far as Traefik has them:
+# readTimeout is Go's whole-request read deadline, so the request's headers
+# for a GET, like Sōzu's 10 s request timeout; idleTimeout is the 60 s for an
+# idle client connection (Traefik's default is 180 s). Go's write timeout
+# would bound a whole response, not the time between two writes like Sōzu's
+# 60 s front timeout, so it stays off (Traefik's default, 0).
+[entryPoints.web.transport.respondingTimeouts]
+  readTimeout = "10s"
+  writeTimeout = "0s"
+  idleTimeout = "60s"
+
+[providers.file]
+  filename = "${dynamic_config}"
+  watch = false

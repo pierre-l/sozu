@@ -1,0 +1,49 @@
+# Traefik's dynamic configuration for the latency benchmark (PLAN.md §3): one
+# router and one service, read once by the file provider of
+# configs/traefik.toml.
+#
+# A template: run.py renders it once per proxy start, filling the
+# placeholders (the backend's port is dynamic), mounts the result read-only
+# in the container and records its SHA-256 with the results. Everything else
+# is fixed here.
+
+# Every request, like HAProxy's default_backend.
+[http.routers.latency]
+  entryPoints = ["web"]
+  rule = "PathPrefix(`/`)"
+  middlewares = ["x-forwarded-only"]
+  service = "latency-backend"
+
+# Traefik adds X-Forwarded-For, -Proto and -Port, which the other proxies add
+# too (forwarded_headers = "x_forwarded" in configs/sozu.toml), and also
+# X-Forwarded-Host, X-Forwarded-Server and X-Real-Ip, which none of them adds.
+# An empty value removes a header. (Go would also add `Accept-Encoding: gzip`
+# to a request without one; oha sends its own.)
+[http.middlewares.x-forwarded-only.headers.customRequestHeaders]
+  X-Forwarded-Host = ""
+  X-Forwarded-Server = ""
+  X-Real-Ip = ""
+
+# No health check: Sōzu runs none by default either. The client's Host is
+# passed on (Traefik's default), as the other proxies do.
+[http.services.latency-backend.loadBalancer]
+  passHostHeader = true
+  serversTransport = "latency"
+
+  [[http.services.latency-backend.loadBalancer.servers]]
+    url = "http://${backend_address}"
+
+# Backend keep-alive: Go's connection pool, shared by every client
+# connection. It keeps up to 200 idle connections by default; as many as the
+# client connections can be here, so that it never limits the pool. Sōzu has
+# no such pool (#124, PLAN.md §3).
+[http.serversTransports.latency]
+  maxIdleConnsPerHost = ${max_connections}
+
+# Sōzu's defaults: connect 3 s (Traefik's default is 30 s), and server
+# (back) 30 s, here until the response's headers (Go has no timeout between
+# two reads of the body). An idle backend connection is closed after 90 s
+# (Traefik's default, idleConnTimeout).
+[http.serversTransports.latency.forwardingTimeouts]
+  dialTimeout = "3s"
+  responseHeaderTimeout = "30s"

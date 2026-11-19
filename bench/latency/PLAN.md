@@ -168,9 +168,9 @@ measured, and the backend-headroom check in §6 stands in for that requirement.
 | Setting | Sōzu | HAProxy | nginx | Traefik |
 |---|---|---|---|---|
 | One worker | `worker_count = 1` | `nbthread 1` | `worker_processes 1` | `GOMAXPROCS=1` |
-| Connection limits raised | `max_connections` | `maxconn` | `worker_connections` | defaults are high enough |
+| Connection limits raised | `max_connections` | `maxconn` | `worker_connections` (twice: it counts backend connections) | none by default |
 | Access logs | off: `log_level = "warn"` (see below) | off: no `log` line | `access_log off` | off (default) |
-| Backend keep-alive | per client session (see below) | `http-reuse safe` | `upstream keepalive` + `proxy_http_version 1.1` + empty `Connection` header | pooled by default |
+| Backend keep-alive | per client session (see below) | `http-reuse safe` | `upstream keepalive` + `proxy_http_version 1.1` + empty `Connection` header | pooled by default, `maxIdleConnsPerHost` raised from 200 |
 | TLS | ECDSA P-256 certificate, TLS 1.3 only, same certificate for all |
 | TLS session resumption | off: `send_tls13_tickets = 0` | `no-tls-tickets` + `tune.ssl.cachesize 0` | `ssl_session_tickets off` + `ssl_session_cache off` | `disableSessionTickets` TLS option (Traefik ≥ 3.4) |
 
@@ -211,6 +211,62 @@ Decisions made in milestone 5, which this plan had left open
   connect 3 s, client 60 s, server 30 s, request 10 s, and 60 s for an idle
   client connection.
 
+Decisions made in milestone 6, for nginx and Traefik
+([`configs/`](configs/), [`images.lock`](images.lock)):
+
+- **Images.** nginx 1.30.7, the stable line, Debian variant (glibc, as
+  HAProxy's); Traefik 3.7.19, the current v3 release (3.4 or later, see
+  above), whose official image has only an Alpine variant on Linux, which
+  does not matter for one static Go binary. Both run their binary as the
+  container's entrypoint, without the image's script.
+- **nginx's processes.** nginx keeps its production mode, a master and one
+  worker (`worker_processes 1`; `master_process off` is documented as for
+  development only). The worker does all the proxying and is what `run.py`
+  samples, the master's one child; the master, the container's process,
+  shares the proxy CPU but only handles signals. A worker that dies is
+  restarted by the master: `run.py` checks after every step that the worker
+  it sampled is still running.
+- **Traefik's process.** One process, sampled as a whole (every thread),
+  with `GOMAXPROCS=1`. Go would size it from the container's cpuset (one
+  CPU) anyway; the variable says it whatever the cpuset.
+- **Connection limits.** nginx counts the backend connections in
+  `worker_connections`, which is therefore 40,000, twice the others' 20,000
+  client connections; Traefik has no limit. The backend pools are sized so
+  that they never limit: nginx's `keepalive` cache and Traefik's
+  `maxIdleConnsPerHost` (200 by default) both at 20,000.
+- **Keep-alive.** nginx closes a connection after 1,000 requests or 1 h by
+  default, on either side (`keepalive_requests`, `keepalive_time`); both
+  are raised, to 10^9 requests and 7 days, since the others set no limit.
+  The hour matters on the backend side, whose connections live for a whole
+  block of steps.
+- **Buffering.** nginx runs unbuffered (`proxy_buffering off`) with a
+  16 KiB `proxy_buffer_size`: it relays a response through one 16 KiB
+  buffer, reading from the backend only as fast as the client takes it, as
+  Sōzu and HAProxy do with their 16 KiB buffers. Buffered (its default), it
+  would read ahead into 8 more buffers and spill the rest of a 1 MiB response
+  to a temporary file on disk when the client reads slower than the backend
+  writes.
+- **Headers.** nginx passes the client's `Host` (it would send the
+  upstream's name) and the backend's `Server` header (it would put its own);
+  Traefik passes both by default. Both add `X-Forwarded-For`, `-Proto` and
+  `-Port`; Traefik also adds `X-Forwarded-Host`, `X-Forwarded-Server` and
+  `X-Real-Ip`, which a `headers` middleware removes. Checked against a
+  backend that prints what it receives: nginx, HAProxy and Traefik then
+  forward the same request headers, up to their order and case (Sōzu's
+  extra ones are below).
+- **Timeouts.** nginx: connect 3 s, request headers 10 s, client and
+  server 60 s and 30 s between two reads or writes, 60 s for an idle client
+  connection. Traefik as far as Go allows: connect 3 s, the whole request
+  10 s (its headers, for a GET), 30 s until the backend's response headers,
+  60 s for an idle client connection (see the known differences).
+- **Logs.** nginx's error log at `warn`, Traefik's log at `WARN`, both to
+  the run directory; nothing comes on the happy path, except two warnings
+  Traefik 3.7 prints at startup about settings left at their defaults.
+- **Config format.** Traefik's two configs are TOML (`traefik.toml`,
+  `traefik-dynamic.toml`), not the YAML of §5: Traefik reads both alike, and
+  TOML lets `run.py`'s tests parse the rendered files with the standard
+  library.
+
 Known differences, reported rather than hidden:
 
 - **Backend connection reuse.** Sōzu reuses a backend connection only within the
@@ -229,6 +285,37 @@ Known differences, reported rather than hidden:
 - **Sōzu's own headers.** Sōzu adds a `Sozu-Id` header to every request and
   response and an `X-Request-Id` to every request; it can rename `Sozu-Id`
   but not drop either (found in milestone 5). HAProxy adds neither.
+- **Response headers of nginx and Traefik.** Both add a `Date` header,
+  which the backend does not send, and nginx a `Connection: keep-alive`;
+  neither can be told not to (found in milestone 6).
+- **Traefik's runtime.** `GOMAXPROCS=1` lets one OS thread run Go code at a
+  time; it does not make Traefik a single-threaded event loop like Sōzu's
+  worker, HAProxy's thread or nginx's worker. Go's scheduler multiplexes
+  one goroutine per connection on that thread, its garbage collector takes
+  part of it, and the runtime keeps other threads (the scheduler's monitor,
+  threads blocked in system calls), all on the proxy CPU and all counted in
+  its CPU.
+- **Traefik's timeouts.** Go's deadlines bound a whole request or response,
+  not the time between two reads or writes: Traefik's 10 s read timeout
+  covers the whole request, the backend's 30 s only its response headers,
+  and nothing bounds the time between two writes to the client or two
+  reads of the backend's body. An idle backend connection is closed after
+  90 s (Traefik's default `idleConnTimeout`). None of this is reached by a
+  run that goes well.
+- **nginx's master.** It shares the proxy CPU with the worker but is not
+  sampled: idle, it only handles signals. Its memory is not in the
+  proxy's RSS either.
+- **Listen backlog.** Sōzu's is 1024, fixed in its code; nginx's 511, its
+  default; HAProxy's and Traefik's the kernel's `somaxconn` (4096 by
+  default since Linux 5.4). It matters only when connections are opened in bursts,
+  as in S2, which decides whether to align the configurable ones (found in
+  milestone 6).
+- **Accepts per wake-up.** Of the same kind, and for S2 to decide with the
+  backlog: Sōzu accepts until its listen queue is empty, HAProxy up to
+  `tune.maxaccept` connections (4 by default) and Traefik's accept loop until
+  the queue is empty, but nginx one connection per event-loop wake-up
+  (`multi_accept off`, its default; `multi_accept on` in `events` would
+  drain the queue). Left at nginx's default in milestone 6.
 
 Every version, image digest and a hash of every config file are recorded with the
 results.
@@ -288,7 +375,7 @@ bench/latency/
     sozu.toml
     haproxy.cfg
     nginx.conf
-    traefik.yml        plus dynamic config for routes
+    traefik.toml       plus traefik-dynamic.toml for the route (TOML, not YAML: milestone 6, §3)
   images.lock          pinned image digests for HAProxy, nginx, Traefik and oha; local images by id
   run.py               start the stack, pin CPUs, run the sweeps, stop; writes results/<run-id>/
   analyze.py           aggregate into CSV and charts
@@ -362,6 +449,9 @@ before any proxy config is written.
    and RSS.
 6. **nginx and Traefik over HTTP.** Their configs and image pins.
    *Done when* all four pass the smoke test.
+   Status: done on 2026-11-19 (`run.py --smoke --proxy sozu haproxy nginx
+   traefik`, [`README.md`](README.md#proxies-and-the-smoke-test)); the
+   decisions it took are in §3.
 7. **`analyze.py`.** Drop the warm-up rows, compute the percentiles, take the
    median of the 3 repetitions with min and max, apply the spread warning and the
    p99.9 sample threshold of §6. It only needs result directories, so it can be

@@ -11,6 +11,7 @@ import io
 import itertools
 import json
 import os
+import re
 import resource
 import shlex
 import signal
@@ -334,10 +335,18 @@ class ParsersTest(unittest.TestCase):
         # Every client and every containerized proxy has its image pinned.
         self.assertLessEqual({client.image for client in run.CLIENTS.values()}, set(images))
         proxy_images = {proxy.image for proxy in run.PROXIES.values() if proxy.image}
-        self.assertEqual(proxy_images, {"haproxy"})
+        self.assertEqual(proxy_images, {"haproxy", "nginx", "traefik"})
         self.assertLessEqual(proxy_images, set(images))
+        # The official images: HAProxy's 3.4 LTS, nginx's stable line, a
+        # Traefik v3 from 3.4 on (PLAN.md §3: disableSessionTickets).
         self.assertRegex(images["haproxy"].reference, r"^docker\.io/library/haproxy:3\.4\.\d+@sha256:[0-9a-f]{64}$")
-        self.assertIsNone(images["haproxy"].image_id)
+        self.assertRegex(images["nginx"].reference, r"^docker\.io/library/nginx:1\.30\.\d+@sha256:[0-9a-f]{64}$")
+        traefik = re.fullmatch(r"docker\.io/library/traefik:v3\.(\d+)\.\d+@sha256:[0-9a-f]{64}",
+                               images["traefik"].reference)
+        self.assertIsNotNone(traefik, images["traefik"].reference)
+        self.assertGreaterEqual(int(traefik[1]), 4)
+        for name in proxy_images:
+            self.assertIsNone(images[name].image_id)
 
     def test_cpu_model(self):
         cpuinfo = "processor\t: 0\nmodel name\t: AMD Ryzen 7 5800X3D 8-Core Processor\nmodel name\t: other\n"
@@ -855,24 +864,66 @@ class CommandsTest(unittest.TestCase):
         # Two descriptors per client connection, for S2's largest step.
         self.assertGreaterEqual(run.PROXY_NOFILE, 2 * run.PROXY_MAX_CONNECTIONS)
         self.assertGreater(run.PROXY_MAX_CONNECTIONS, 16_384)
+        # Environment variables and an entrypoint, before the image.
+        self.assertEqual(
+            run.docker_run_command("t@sha256:z", [1], "p", ["--c"], env=[("A", "1"), ("B", "x y")], entrypoint="/t"),
+            ["docker", "run", "--rm", "--name", "p", "--log-driver", "none", "--network", "host", "--cpuset-cpus", "1",
+             "--ulimit", "nofile=17408:17408", "--env", "A=1", "--env", "B=x y", "--entrypoint", "/t", "t@sha256:z",
+             "--c"],
+        )
 
     def test_proxy_commands(self):
         # Sōzu's main process on the OS CPUs; its worker is moved afterwards.
         self.assertEqual(run.sozu_command(Path("/s"), Path("/r/sozu.toml"), [0, 7, 8, 15]),
                          "taskset -c 0,7,8,15 /s start --config /r/sozu.toml".split())
+        docker = "docker run --rm --name n --log-driver none --network host --cpuset-cpus 1 --ulimit nofile=65536:65536"
+        mount = "--mount type=bind,source={},target={},readonly"
         # HAProxy without its master process: a path, not `haproxy`, past the entrypoint.
-        self.assertEqual(run.haproxy_args(), ["/usr/local/sbin/haproxy", "-db", "-f", run.HAPROXY_CONFIG_PATH])
+        self.assertEqual(
+            run.container_command(run.PROXIES["haproxy"], "h@sha256:x", [1], "n", [Path("/r/haproxy.cfg")]),
+            f"{docker} {mount.format('/r/haproxy.cfg', '/usr/local/etc/haproxy/haproxy.cfg')} h@sha256:x"
+            " /usr/local/sbin/haproxy -db -f /usr/local/etc/haproxy/haproxy.cfg".split(),
+        )
+        # nginx's binary instead of the image's script, on its rendered config.
+        self.assertEqual(
+            run.container_command(run.PROXIES["nginx"], "n@sha256:x", [1], "n", [Path("/r/nginx.conf")]),
+            f"{docker} {mount.format('/r/nginx.conf', '/etc/nginx/nginx.conf')} --entrypoint /usr/sbin/nginx"
+            " n@sha256:x -c /etc/nginx/nginx.conf".split(),
+        )
+        # Traefik's binary, both configs mounted, and one thread for Go code.
+        self.assertEqual(
+            run.container_command(run.PROXIES["traefik"], "t@sha256:x", [1], "n",
+                                  [Path("/r/traefik.toml"), Path("/r/traefik-dynamic.toml")]),
+            f"{docker} {mount.format('/r/traefik.toml', '/etc/traefik/traefik.toml')}"
+            f" {mount.format('/r/traefik-dynamic.toml', '/etc/traefik/traefik-dynamic.toml')} --env GOMAXPROCS=1"
+            " --entrypoint /usr/local/bin/traefik t@sha256:x --configFile=/etc/traefik/traefik.toml".split(),
+        )
+        # A relative config path is mounted by its absolute path.
+        command = run.container_command(run.PROXIES["nginx"], "n", [1], "n", [Path("nginx.conf")])
+        self.assertIn(mount.format(Path("nginx.conf").resolve(), "/etc/nginx/nginx.conf"), shlex.join(command))
+        with self.assertRaisesRegex(BenchError, "sozu does not run in a container"):
+            run.container_command(run.PROXIES["sozu"], "x", [1], "n", [])
 
     def test_proxies(self):
         self.assertEqual(run.DEFAULT_PROXY, "baseline")
-        self.assertEqual({name: (p.kind, p.config, p.image) for name, p in run.PROXIES.items()}, {
-            "baseline": ("none", None, None),
-            "sozu": ("native", "sozu.toml", None),
-            "haproxy": ("container", "haproxy.cfg", "haproxy"),
+        self.assertEqual({name: (p.kind, p.configs, p.image) for name, p in run.PROXIES.items()}, {
+            "baseline": ("none", (), None),
+            "sozu": ("native", ("sozu.toml",), None),
+            "haproxy": ("container", ("haproxy.cfg",), "haproxy"),
+            "nginx": ("container", ("nginx.conf",), "nginx"),
+            "traefik": ("container", ("traefik.toml", "traefik-dynamic.toml"), "traefik"),
         })
+        # Only nginx's container process is a master: its worker is sampled.
+        self.assertEqual({name for name, p in run.PROXIES.items() if p.container and p.container.worker}, {"nginx"})
         for proxy in run.PROXIES.values():
-            if proxy.config:
-                self.assertTrue((run.CONFIGS_DIR / proxy.config).is_file(), proxy.config)
+            self.assertEqual(proxy.kind == "container", proxy.container is not None, proxy.name)
+            self.assertEqual(proxy.kind == "container", proxy.image is not None, proxy.name)
+            for config in proxy.configs:
+                self.assertTrue((run.CONFIGS_DIR / config).is_file(), config)
+            if proxy.container:
+                # The container's command reads its first config, where it is mounted.
+                main = f"{proxy.container.config_dir}/{proxy.configs[0]}"
+                self.assertTrue(any(arg.endswith(main) for arg in proxy.container.args), proxy.name)
 
     def test_backend(self):
         self.assertEqual(
@@ -907,16 +958,16 @@ class CommandsTest(unittest.TestCase):
         args = run.parse_args(["--rate", "1", "--proxy", "sozu", "haproxy", "--sozu-bin", "/s"])
         self.assertEqual((args.proxy, args.sozu_bin, args.smoke), (["sozu", "haproxy"], Path("/s"), False))
         # The smoke test: every endpoint, a low rate and short steps, measured from the start.
-        args = run.parse_args(["--smoke", "--proxy", "sozu", "haproxy"])
+        args = run.parse_args(["--smoke", "--proxy", "sozu", "haproxy", "nginx", "traefik"])
         self.assertEqual((args.smoke, args.rate, args.duration, args.warmup, args.path, args.proxy),
                          (True, [run.SMOKE_RATE], run.SMOKE_DURATION_S, run.SMOKE_WARMUP_S, None,
-                          ["sozu", "haproxy"]))
+                          ["sozu", "haproxy", "nginx", "traefik"]))
         self.assertEqual((run.SMOKE_RATE, run.SMOKE_DURATION_S, run.SMOKE_WARMUP_S), (100, 5, 0))
         args = run.parse_args(["--smoke", "--rate", "50", "--duration", "3", "--warmup", "1",
                                "--client", "oha-prealloc"])
         self.assertEqual((args.rate, args.duration, args.warmup, args.client), ([50], 3, 1, ["oha-prealloc"]))
         bads = (
-            ["--rate", "0"], [], ["--rate"], ["--rate", "1", "--path", "/x"], ["--rate", "1", "--proxy", "nginx"],
+            ["--rate", "0"], [], ["--rate"], ["--rate", "1", "--path", "/x"], ["--rate", "1", "--proxy", "envoy"],
             ["--smoke", "--path", "/1kib"],  # the smoke test runs every endpoint
             ["--smoke", "--duration", "5", "--warmup", "5"],
             ["--rate", "1", "--proxy"],
@@ -944,21 +995,41 @@ class ConfigTest(unittest.TestCase):
                 run.render_config(text, {name: "v" for name in names}, "t")
 
     def test_proxy_config_values(self):
-        self.assertEqual(run.proxy_config_values("haproxy", "127.0.0.1:1", "127.0.0.1:2"),
+        self.assertEqual(run.proxy_config_values("haproxy.cfg", "127.0.0.1:1", "127.0.0.1:2"),
                          {"listen_address": "127.0.0.1:1", "backend_address": "127.0.0.1:2",
                           "max_connections": "20000"})
-        self.assertEqual(run.proxy_config_values("sozu", "l", "b", "/t/sozu.sock"),
+        self.assertEqual(run.proxy_config_values("sozu.toml", "l", "b", "/t/sozu.sock"),
                          {"listen_address": "l", "backend_address": "b", "max_connections": "20000",
                           "command_socket": "/t/sozu.sock", "max_buffers": "40000"})
         with self.assertRaisesRegex(BenchError, "Sōzu's config needs a command socket"):
-            run.proxy_config_values("sozu", "l", "b")
+            run.proxy_config_values("sozu.toml", "l", "b")
+        # nginx counts its backend connections in worker_connections.
+        self.assertEqual(run.proxy_config_values("nginx.conf", "l", "b"),
+                         {"listen_address": "l", "backend_address": "b", "max_connections": "20000",
+                          "worker_connections": "40000", "nofile": "65536"})
+        # Traefik: the static config listens and names the dynamic one, which has the backend.
+        self.assertEqual(run.proxy_config_values("traefik.toml", "l", "b"),
+                         {"listen_address": "l", "dynamic_config": "/etc/traefik/traefik-dynamic.toml"})
+        self.assertEqual(run.proxy_config_values("traefik-dynamic.toml", "l", "b"),
+                         {"backend_address": "b", "max_connections": "20000"})
+        # Every template of every proxy renders with exactly its values
+        # (render_config refuses a missing or an unused one).
+        for proxy in run.PROXIES.values():
+            for config in proxy.configs:
+                with self.subTest(config=config):
+                    self.assertNotIn("${", self.render(config))
 
-    def render(self, name: str) -> str:
-        values = run.proxy_config_values(name, "127.0.0.1:8080", "127.0.0.1:9090", "/tmp/x/sozu.sock")
-        return run.render_config((run.CONFIGS_DIR / run.PROXIES[name].config).read_text(), values, name)
+    def render(self, template: str) -> str:
+        values = run.proxy_config_values(template, "127.0.0.1:8080", "127.0.0.1:9090", "/tmp/x/sozu.sock")
+        return run.render_config((run.CONFIGS_DIR / template).read_text(), values, template)
+
+    def directives(self, template: str) -> list[str]:
+        """The config's lines without comments and blank lines, stripped."""
+        return [line.strip() for line in self.render(template).splitlines()
+                if line.strip() and not line.strip().startswith("#")]
 
     def test_sozu_config_follows_plan_section_3(self):
-        config = tomllib.loads(self.render("sozu"))
+        config = tomllib.loads(self.render("sozu.toml"))
         self.assertEqual(config["command_socket"], "/tmp/x/sozu.sock")
         self.assertEqual((config["worker_count"], config["worker_automatic_restart"],
                           config["handle_process_affinity"]), (1, False, False))
@@ -978,8 +1049,7 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual([b["address"] for b in cluster["backends"]], ["127.0.0.1:9090"])
 
     def test_haproxy_config_follows_plan_section_3(self):
-        lines = [line.strip() for line in self.render("haproxy").splitlines()
-                 if line.strip() and not line.strip().startswith("#")]
+        lines = self.directives("haproxy.cfg")
         for expected in ("nbthread 1", "mode http", "option http-keep-alive", "http-reuse safe",
                          "bind 127.0.0.1:8080", "server backend 127.0.0.1:9090", "option forwardfor",
                          "timeout connect 3s", "timeout client 60s", "timeout server 30s",
@@ -990,6 +1060,84 @@ class ConfigTest(unittest.TestCase):
         self.assertFalse([line for line in lines if line.split()[0] == "log" or "log global" in line])
         # http-request rules are refused in an unnamed defaults section.
         self.assertLess(lines.index("frontend latency"), lines.index("option forwardfor"))
+
+    def test_nginx_config_follows_plan_section_3(self):
+        lines = self.directives("nginx.conf")
+        for expected in (
+            # One worker, under its master, in the foreground; no access log,
+            # errors from `warn` on, to the container's stderr.
+            "daemon off;", "worker_processes 1;", "user nginx;", "access_log off;", "error_log stderr warn;",
+            # 20,000 client connections and their backend connections.
+            "worker_rlimit_nofile 65536;", "worker_connections 40000;",
+            "listen 127.0.0.1:8080;", "server 127.0.0.1:9090;", "proxy_pass http://latency_backend;",
+            # Backend keep-alive, with a cache that never limits the pool.
+            "keepalive 20000;", "proxy_http_version 1.1;", 'proxy_set_header Connection "";',
+            # The client's Host and the forwarding headers of the other proxies.
+            "proxy_set_header Host $http_host;", "proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
+            "proxy_set_header X-Forwarded-Proto $scheme;", "proxy_set_header X-Forwarded-Port $server_port;",
+            "proxy_pass_header Server;",
+            # Streamed through one 16 KiB buffer, like Sōzu's and HAProxy's.
+            "proxy_buffering off;", "proxy_buffer_size 16k;", "proxy_buffers 8 16k;",
+            # Sōzu's timeouts.
+            "client_header_timeout 10s;", "client_body_timeout 60s;", "send_timeout 60s;",
+            "proxy_connect_timeout 3s;", "proxy_read_timeout 30s;", "proxy_send_timeout 30s;",
+        ):
+            self.assertIn(expected, lines)
+        # 60 s for an idle connection on both sides, and no request or
+        # lifetime limit where nginx's defaults would close a connection after
+        # 1,000 requests or 1 h.
+        self.assertEqual(lines.count("keepalive_timeout 60s;"), 2)
+        self.assertEqual(lines.count("keepalive_requests 1000000000;"), 2)
+        self.assertEqual(lines.count("keepalive_time 7d;"), 2)
+        # One of them in the upstream block: backend connections live for a
+        # whole block of steps, not only for one step.
+        upstream = lines.index("upstream latency_backend {")
+        self.assertIn("keepalive_time 7d;", lines[upstream:lines.index("server {")])
+        # Each connection accepted on its own wake-up, nginx's default
+        # (PLAN.md §3, known differences).
+        self.assertFalse([line for line in lines if line.split()[0] == "multi_accept"])
+        # nginx's production mode (a master), and nothing written to disk.
+        self.assertFalse([line for line in lines if line.split()[0] in ("master_process", "proxy_temp_path",
+                                                                         "proxy_cache_path", "access_log")
+                          and line != "access_log off;"])
+        # Directives are where nginx accepts them.
+        self.assertLess(lines.index("events {"), lines.index("worker_connections 40000;"))
+        self.assertLess(lines.index("upstream latency_backend {"), lines.index("keepalive 20000;"))
+        self.assertLess(lines.index("location / {"), lines.index("proxy_buffering off;"))
+
+    def test_traefik_config_follows_plan_section_3(self):
+        static = tomllib.loads(self.render("traefik.toml"))
+        # No version check, no telemetry, no API, no access log, nothing but
+        # one entry point and the file provider.
+        self.assertEqual(static["global"], {"checkNewVersion": False, "sendAnonymousUsage": False})
+        self.assertEqual(set(static), {"global", "log", "entryPoints", "providers"})
+        self.assertEqual(static["log"], {"level": "WARN", "noColor": True})
+        (name, entry), = static["entryPoints"].items()
+        self.assertEqual(entry["address"], "127.0.0.1:8080")
+        self.assertEqual(entry["transport"]["respondingTimeouts"],
+                         {"readTimeout": "10s", "writeTimeout": "0s", "idleTimeout": "60s"})
+        # The dynamic config, read once from where run.py mounts it.
+        traefik = run.PROXIES["traefik"]
+        self.assertEqual(static["providers"], {"file": {
+            "filename": f"{traefik.container.config_dir}/{traefik.configs[1]}", "watch": False}})
+
+        dynamic = tomllib.loads(self.render("traefik-dynamic.toml"))
+        self.assertEqual(set(dynamic), {"http"})
+        (router,) = dynamic["http"]["routers"].values()
+        self.assertEqual(router["entryPoints"], [name])
+        self.assertEqual(router["rule"], "PathPrefix(`/`)")
+        service = dynamic["http"]["services"][router["service"]]["loadBalancer"]
+        self.assertEqual(service["servers"], [{"url": "http://127.0.0.1:9090"}])
+        self.assertIs(service["passHostHeader"], True)
+        self.assertNotIn("healthCheck", service)
+        # A backend pool that the client connections can never exhaust, and Sōzu's timeouts.
+        transport = dynamic["http"]["serversTransports"][service["serversTransport"]]
+        self.assertEqual(transport, {"maxIdleConnsPerHost": 20000, "forwardingTimeouts": {
+            "dialTimeout": "3s", "responseHeaderTimeout": "30s"}})
+        # The X-Forwarded headers the other proxies add, and no others.
+        (middleware,) = router["middlewares"]
+        self.assertEqual(dynamic["http"]["middlewares"][middleware], {"headers": {"customRequestHeaders": {
+            "X-Forwarded-Host": "", "X-Forwarded-Server": "", "X-Real-Ip": ""}}})
 
 
 class ChecksTest(unittest.TestCase):
@@ -1362,19 +1510,58 @@ if sys.argv[1:3] == ["image", "inspect"]:
 if sys.argv[1] == "pull":
     os.remove(log + ".absent")
     sys.exit(0)
-if "/usr/local/sbin/haproxy" in sys.argv:  # HAProxy: the forwarder, as the container's process
+PROXY = {"/usr/local/sbin/haproxy": "haproxy", "/usr/sbin/nginx": "nginx", "/usr/local/bin/traefik": "traefik"}
+proxy = next((PROXY[arg] for arg in sys.argv if arg in PROXY), None)
+if proxy:  # a proxy's container: the forwarder, as its process (nginx: as its master's worker)
     if os.environ["FAKE_DOCKER_MODE"] == "fail":
         sys.exit(print("docker: Error response from daemon: no such image", file=sys.stderr) or 125)
     name = sys.argv[sys.argv.index("--name") + 1]
-    mount = sys.argv[sys.argv.index("--mount") + 1]
-    source = dict(field.partition("=")[::2] for field in mount.split(","))["source"]
-    with open(source) as f:
-        lines = [line.split() for line in f if line.strip() and not line.lstrip().startswith("#")]
-    bind = next(line[1] for line in lines if line[0] == "bind")
-    server = next(line[2] for line in lines if line[0] == "server")
+    # Each mounted config: its path in the container -> its file here.
+    mounts = {}
+    for i, arg in enumerate(sys.argv):
+        if arg == "--mount":
+            fields = dict(field.partition("=")[::2] for field in sys.argv[i + 1].split(","))
+            mounts[fields["target"]] = fields["source"]
+    def directives(path):
+        with open(path) as f:
+            return [line.split() for line in f if line.strip() and not line.lstrip().startswith("#")]
+    if proxy == "haproxy":
+        lines = directives(mounts[sys.argv[sys.argv.index("-f") + 1]])
+        listen = next(line[1] for line in lines if line[0] == "bind")
+        server = next(line[2] for line in lines if line[0] == "server")
+    elif proxy == "nginx":
+        lines = directives(mounts[sys.argv[sys.argv.index("-c") + 1]])
+        listen = next(line[1].rstrip(";") for line in lines if line[0] == "listen")
+        server = next(line[1].rstrip(";") for line in lines if line[0] == "server" and line[1] != "{")
+    else:  # Traefik: the static config names the dynamic one by its path in the container
+        import tomllib
+        (config,) = [arg.split("=", 1)[1] for arg in sys.argv if arg.startswith("--configFile=")]
+        with open(mounts[config], "rb") as f:
+            static = tomllib.load(f)
+        with open(mounts[static["providers"]["file"]["filename"]], "rb") as f:
+            dynamic = tomllib.load(f)
+        listen = static["entryPoints"]["web"]["address"]
+        (service,) = dynamic["http"]["services"].values()
+        server = service["loadBalancer"]["servers"][0]["url"].removeprefix("http://")
     with open(f"{log}.{name}.pid", "w") as f:
         f.write(str(os.getpid()))
-    os.execv(sys.executable, [sys.executable, "-I", os.environ["FAKE_FORWARDER"], bind, server])
+    forwarder = [sys.executable, "-I", os.environ["FAKE_FORWARDER"], listen, server]
+    if proxy != "nginx":
+        os.execv(sys.executable, forwarder)
+    # nginx's master forks its worker, and starts another (once) if it dies.
+    workers = [subprocess.Popen(forwarder)]
+    def stop(*_):
+        for worker in workers:
+            worker.terminate()
+            worker.wait()
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        os.kill(os.getpid(), signal.SIGTERM)
+    signal.signal(signal.SIGTERM, stop)
+    os.waitpid(workers[0].pid, 0)
+    workers[0].returncode = -1
+    workers.append(subprocess.Popen(forwarder))
+    while True:
+        signal.pause()
 mode = os.environ["FAKE_DOCKER_MODE"]
 if mode == "fail":
     print("connection refused", file=sys.stderr)
@@ -1685,9 +1872,9 @@ class TargetTest(FakeToolsTest):
         return backend
 
     def identity(self, name: str) -> dict:
-        template = run.CONFIGS_DIR / run.PROXIES[name].config
-        identity = {"kind": run.PROXIES[name].kind,
-                    "config_template": {"path": f"configs/{template.name}", "sha256": run.sha256_file(template)}}
+        identity = {"kind": run.PROXIES[name].kind, "config_templates": [
+            {"path": f"configs/{config}", "sha256": run.sha256_file(run.CONFIGS_DIR / config)}
+            for config in run.PROXIES[name].configs]}
         if name == "sozu":
             identity["binary"] = {"path": str(self.sozu), "sha256": "ab", "version": "sozu 9.9.9", "extra": 1}
         else:
@@ -1699,10 +1886,18 @@ class TargetTest(FakeToolsTest):
                               self.run_dir, "proxies/r1-sozu", self.cpus, binary=self.sozu,
                               os_cpus=self.os_cpus)
 
+    def container_target(self, proxy: str, repetition: int = 1) -> run.ContainerTarget:
+        return run.ContainerTarget(run.Recorder(), run.PROXIES[proxy], self.identity(proxy),
+                                   self.backend.address, self.run_dir, f"proxies/r{repetition}-{proxy}", self.cpus,
+                                   image="h@sha256:x", container=f"latency-{proxy}-test-r{repetition}")
+
     def haproxy_target(self, repetition: int = 1) -> run.ContainerTarget:
-        return run.ContainerTarget(run.Recorder(), run.PROXIES["haproxy"], self.identity("haproxy"),
-                                   self.backend.address, self.run_dir, f"proxies/r{repetition}-haproxy", self.cpus,
-                                   image="h@sha256:x", container=f"latency-haproxy-test-r{repetition}")
+        return self.container_target("haproxy", repetition)
+
+    def config_record(self, instance: str, config: str) -> dict:
+        """What a rendered config's entry in ``info["configs"]`` must be."""
+        return {"path": f"{instance}/{config}", "sha256": run.sha256_file(self.run_dir / instance / config),
+                "template": f"configs/{config}", "template_sha256": run.sha256_file(run.CONFIGS_DIR / config)}
 
     ROUTES = {path: [200, size] for path, size in run.BACKEND_BODY_BYTES.items()}
 
@@ -1755,9 +1950,7 @@ class TargetTest(FakeToolsTest):
                                                                self.os_cpus))
             # The rendered config, in the run directory, with its hash.
             config = self.run_dir / "proxies/r1-sozu/sozu.toml"
-            self.assertEqual(info["config"], {"path": "proxies/r1-sozu/sozu.toml", "sha256": run.sha256_file(config),
-                                              "template": "configs/sozu.toml",
-                                              "template_sha256": run.sha256_file(run.CONFIGS_DIR / "sozu.toml")})
+            self.assertEqual(info["configs"], [self.config_record("proxies/r1-sozu", "sozu.toml")])
             rendered = tomllib.loads(config.read_text())
             self.assertEqual(rendered["listeners"][0]["address"], info["address"])
             self.assertEqual(rendered["clusters"]["backend"]["backends"][0]["address"],
@@ -1769,8 +1962,8 @@ class TargetTest(FakeToolsTest):
             target.check_alive()
             record = target.step_record()
             self.assertEqual(record["binary"], {"path": str(self.sozu), "sha256": "ab", "version": "sozu 9.9.9"})
-            self.assertEqual((record["pid"], record["cpus"], record["config"]),
-                             (worker, run.format_cpu_list(self.cpus), info["config"]))
+            self.assertEqual((record["pid"], record["cpus"], record["configs"]),
+                             (worker, run.format_cpu_list(self.cpus), info["configs"]))
         self.assertEqual((info["exit_status"], info["worker_stopped"]), (0, True))
         self.assertFalse(socket_dir.exists())
         self.assertIsNone(run.proc_identity(worker))
@@ -1866,15 +2059,19 @@ class TargetTest(FakeToolsTest):
             self.assertEqual(target.info["routes"], self.ROUTES)
             command = target.info["command"]
             config = self.run_dir / "proxies/r1-haproxy/haproxy.cfg"
-            self.assertEqual(command, run.docker_run_command(
-                "h@sha256:x", self.cpus, "latency-haproxy-test-r1", run.haproxy_args(), nofile=run.PROXY_NOFILE,
-                mounts=[(config.resolve(), run.HAPROXY_CONFIG_PATH)]))
+            self.assertEqual(command, run.container_command(
+                run.PROXIES["haproxy"], "h@sha256:x", self.cpus, "latency-haproxy-test-r1", [config]))
             # Readable by the container's own user.
             self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o644)
             self.assertIn(f"bind {target.info['address']}", config.read_text())
-            self.assertEqual(target.info["config"]["sha256"], run.sha256_file(config))
+            self.assertEqual(target.info["configs"], [self.config_record("proxies/r1-haproxy", "haproxy.cfg")])
+            # The container's process is HAProxy, and what is sampled.
+            self.assertEqual((target.info["pid"], target.cpu_pid), (pid, pid))
+            self.assertNotIn("worker_pid", target.info)
             target.check_alive()
-            self.assertEqual(target.step_record()["image"], {"reference": "h@sha256:x", "id": "sha256:id"})
+            record = target.step_record()
+            self.assertEqual(record["image"], {"reference": "h@sha256:x", "id": "sha256:id"})
+            self.assertEqual((record["pid"], record["configs"]), (pid, target.info["configs"]))
         # Stopped with `docker stop` (a soft stop for HAProxy), then gone.
         self.assertIn("stop --time 10 latency-haproxy-test-r1", self.log.read_text())
         self.assertEqual(target.info["exit_status"], -signal.SIGTERM)
@@ -1916,6 +2113,106 @@ class TargetTest(FakeToolsTest):
                 mock.patch.object(run, "PROXY_READY_TIMEOUT_S", 0.3), \
                 self.assertRaisesRegex(BenchError, "haproxy container not running after 0.3 s"):
             target.__enter__()
+        self.assertEqual(self.left_containers(), [])
+
+    def test_nginx_container_samples_its_worker(self):
+        target = self.container_target("nginx")
+        with target:
+            master, worker = target.info["pid"], target.info["worker_pid"]
+            # The container's process is the master; its one child, the
+            # worker, is what is sampled.
+            self.assertEqual(run.child_pids(master), [worker])
+            self.assertEqual((target.cpu_pid, target.worker_pid, target.main_pid), (worker, worker, master))
+            self.assertEqual(target.info["affinity"], run.format_cpu_list(sorted(os.sched_getaffinity(worker))))
+            self.assertIsNotNone(target.info["nofile"])
+            self.assertEqual(target.info["routes"], self.ROUTES)
+            config = self.run_dir / "proxies/r1-nginx/nginx.conf"
+            self.assertEqual(target.info["command"], run.container_command(
+                run.PROXIES["nginx"], "h@sha256:x", self.cpus, "latency-nginx-test-r1", [config]))
+            self.assertIn(f"listen {target.info['address']};", config.read_text())
+            self.assertEqual(target.info["configs"], [self.config_record("proxies/r1-nginx", "nginx.conf")])
+            target.check_alive()
+            self.assertEqual(target.step_record()["pid"], worker)
+        self.assertEqual(target.info["exit_status"], -signal.SIGTERM)
+        self.assertEqual(self.left_containers(), [])
+        self.assertIsNone(run.proc_identity(worker))
+
+    def test_nginx_worker_restarted_by_its_master_is_reported(self):
+        with self.container_target("nginx") as target:
+            worker = target.worker_pid
+            os.kill(worker, signal.SIGKILL)
+            # The master starts another worker, which is not the one sampled.
+            deadline = time.monotonic() + 5
+            while run.child_pids(target.main_pid) in ([], [worker]) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertNotIn(worker, run.child_pids(target.main_pid))
+            with self.assertRaisesRegex(BenchError, f"nginx worker {worker} is gone"):
+                target.check_alive()
+        self.assertEqual(self.left_containers(), [])
+
+    def test_nginx_with_two_workers_is_refused(self):
+        target = self.container_target("nginx")
+        real_child_pids = run.child_pids
+
+        def child_pids(parent):
+            deadline = time.monotonic() + 10
+            while not real_child_pids(parent) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            return [7, 8]
+
+        with mock.patch.object(run, "child_pids", side_effect=child_pids), \
+                self.assertRaisesRegex(BenchError, "nginx started 2 workers \\(\\[7, 8\\]\\), configs/nginx.conf asks"
+                                                   " for one"):
+            target.__enter__()
+        self.assertEqual(self.left_containers(), [])
+
+    def test_nginx_without_a_worker_is_stopped(self):
+        target = self.container_target("nginx")
+        with mock.patch.object(run, "child_pids", return_value=[]), \
+                mock.patch.object(run, "PROXY_READY_TIMEOUT_S", 0.3), \
+                self.assertRaisesRegex(BenchError, "nginx started no worker in 0.3 s"):
+            target.__enter__()
+        self.assertEqual(self.left_containers(), [])
+
+    def test_nginx_container_that_exits_before_its_worker(self):
+        target = self.container_target("nginx")
+        real_wait_container = run.ContainerTarget.wait_container
+
+        def wait_container(self):
+            pid = real_wait_container(self)
+            os.kill(pid, signal.SIGKILL)  # the master, before wait_worker sees a worker
+            self.proc.wait(5)
+            return pid
+
+        with mock.patch.object(run.ContainerTarget, "wait_container", wait_container), \
+                self.assertRaisesRegex(BenchError, "nginx container exited with status -9"):
+            target.__enter__()
+        self.assertEqual(self.left_containers(), [])
+        for pid in self.forwarders():  # the fake's worker, which a real container would not outlive
+            os.kill(pid, signal.SIGKILL)
+
+    def test_traefik_container(self):
+        target = self.container_target("traefik")
+        with target:
+            pid = target.cpu_pid
+            # One process, the container's, sampled.
+            self.assertEqual((target.info["pid"], target.main_pid), (pid, pid))
+            self.assertNotIn("worker_pid", target.info)
+            self.assertEqual(target.info["routes"], self.ROUTES)
+            instance = self.run_dir / "proxies/r1-traefik"
+            configs = [instance / "traefik.toml", instance / "traefik-dynamic.toml"]
+            self.assertEqual(target.info["command"], run.container_command(
+                run.PROXIES["traefik"], "h@sha256:x", self.cpus, "latency-traefik-test-r1", configs))
+            self.assertIn("GOMAXPROCS=1", target.info["command"])
+            # Both configs rendered and hashed, in their template order.
+            self.assertEqual(target.info["configs"], [self.config_record("proxies/r1-traefik", config)
+                                                      for config in ("traefik.toml", "traefik-dynamic.toml")])
+            self.assertEqual(tomllib.loads(configs[0].read_text())["entryPoints"]["web"]["address"],
+                             target.info["address"])
+            self.assertIn('url = "http://%s:%d"' % self.backend.address, configs[1].read_text())
+            target.check_alive()
+            self.assertEqual(target.step_record()["configs"], target.info["configs"])
+        self.assertIn("stop --time 10 latency-traefik-test-r1", self.log.read_text())
         self.assertEqual(self.left_containers(), [])
 
     def test_haproxy_that_cannot_start(self):
@@ -2082,15 +2379,19 @@ class EnvironmentTest(FakeToolsTest):
 
     def test_proxy_identities(self):
         images = run.parse_images_lock(run.IMAGES_LOCK.read_text())
-        identities, sozu = run.proxy_identities(run.Recorder(), ["baseline", "sozu", "haproxy"], images, self.sozu,
+        identities, sozu = run.proxy_identities(run.Recorder(), list(run.PROXIES), images, self.sozu,
                                                 {"sha": "abc", "dirty": False})
         self.assertEqual(sozu, self.sozu.resolve())
         self.assertEqual(identities["baseline"], {"kind": "none"})
-        self.assertEqual(identities["sozu"]["config_template"],
-                         {"path": "configs/sozu.toml", "sha256": run.sha256_file(run.CONFIGS_DIR / "sozu.toml")})
+        templates = {name: [{"path": f"configs/{config}", "sha256": run.sha256_file(run.CONFIGS_DIR / config)}
+                            for config in proxy.configs] for name, proxy in run.PROXIES.items() if proxy.configs}
+        self.assertEqual({name: identity["config_templates"] for name, identity in identities.items()
+                          if "config_templates" in identity}, templates)
+        self.assertEqual(len(templates["traefik"]), 2)  # both of Traefik's configs are hashed
         self.assertEqual(identities["sozu"]["binary"]["sha256"], run.sha256_file(self.sozu))
-        self.assertEqual(identities["haproxy"]["image"]["run"], images["haproxy"].reference)
-        self.assertEqual(identities["haproxy"]["config_template"]["path"], "configs/haproxy.cfg")
+        for name in ("haproxy", "nginx", "traefik"):
+            self.assertEqual(identities[name]["image"]["run"], images[name].reference)
+            self.assertEqual(identities[name]["image"]["lock_name"], name)
         # Without Sōzu, nothing is built.
         self.assertEqual(run.proxy_identities(run.Recorder(), ["baseline"], images, None, {})[1], None)
         with self.assertRaisesRegex(BenchError, "images.lock has no haproxy image"):
@@ -2102,6 +2403,12 @@ class EnvironmentTest(FakeToolsTest):
         with mock.patch.object(run, "CONFIGS_DIR", configs), \
                 self.assertRaisesRegex(BenchError, "haproxy.cfg: no placeholder for backend_address"):
             run.proxy_identities(run.Recorder(), ["haproxy"], images, None, {})
+        # Traefik's second template is checked too.
+        (configs / "traefik.toml").write_text((run.CONFIGS_DIR / "traefik.toml").read_text())
+        (configs / "traefik-dynamic.toml").write_text("url = 'http://${backend_address}/${oops}'\n")
+        with mock.patch.object(run, "CONFIGS_DIR", configs), mock.patch.object(run, "HERE", self.dir), \
+                self.assertRaisesRegex(BenchError, "traefik-dynamic.toml: no value for oops"):
+            run.proxy_identities(run.Recorder(), ["traefik"], images, None, {})
 
     def test_git_state(self):
         recorder = run.Recorder()
@@ -2171,20 +2478,25 @@ class MainRunTest(FakeToolsTest):
         # 2 s steps whose client outlives the CPU window's end, so that the
         # window averages exist.
         os.environ["FAKE_DOCKER_RUN_S"] = "1.4"
-        run_dir = self.main(extra=["--duration", "2", "--proxy", "sozu", "baseline", "haproxy",
+        run_dir = self.main(extra=["--duration", "2", "--proxy", "sozu", "baseline", "haproxy", "nginx", "traefik",
                                    "--sozu-bin", str(self.sozu)])
         meta = json.loads((run_dir / "run.json").read_text())
         self.assertEqual(meta["status"], "completed")
         self.assertEqual((meta["mode"], meta["usable_for_measurement"], meta["not_usable_reasons"]),
                          ("measurement", True, []))
         self.assertEqual([Path(step).name for step in meta["steps"]], [
-            "001-sozu-1kib-c64-q20000-oha", "002-baseline-1kib-c64-q20000-oha", "003-haproxy-1kib-c64-q20000-oha"])
-        self.assertEqual(list(meta["proxies"]), ["sozu", "baseline", "haproxy"])
+            "001-sozu-1kib-c64-q20000-oha", "002-baseline-1kib-c64-q20000-oha", "003-haproxy-1kib-c64-q20000-oha",
+            "004-nginx-1kib-c64-q20000-oha", "005-traefik-1kib-c64-q20000-oha"])
+        self.assertEqual(list(meta["proxies"]), ["sozu", "baseline", "haproxy", "nginx", "traefik"])
         self.assertEqual(meta["proxies"]["sozu"]["binary"]["sha256"], run.sha256_file(self.sozu))
-        self.assertEqual(meta["proxies"]["haproxy"]["image"]["lock_name"], "haproxy")
+        for name in ("haproxy", "nginx", "traefik"):
+            self.assertEqual(meta["proxies"][name]["image"]["lock_name"], name)
+        self.assertEqual([t["path"] for t in meta["proxies"]["traefik"]["config_templates"]],
+                         ["configs/traefik.toml", "configs/traefik-dynamic.toml"])
         instances = meta["proxy_instances"]
         self.assertEqual([(i["proxy"], i["instance"]) for i in instances],
-                         [("sozu", "proxies/r1-sozu"), ("baseline", None), ("haproxy", "proxies/r1-haproxy")])
+                         [("sozu", "proxies/r1-sozu"), ("baseline", None), ("haproxy", "proxies/r1-haproxy"),
+                          ("nginx", "proxies/r1-nginx"), ("traefik", "proxies/r1-traefik")])
         # Each proxy ran on the proxy CPU of PLAN.md §3, was stopped cleanly,
         # and left its rendered config and log in the run directory.
         self.assertEqual((instances[0]["cpus"], instances[0]["exit_status"], instances[0]["worker_stopped"]),
@@ -2195,10 +2507,15 @@ class MainRunTest(FakeToolsTest):
         self.assertEqual(self.setaffinity.call_args_list,
                          [mock.call(0, (0, 7, 8, 15))]
                          + [mock.call(tid, (1,)) for tid in instances[0]["worker_threads"]])
-        self.assertIn("--cpuset-cpus 1 ", shlex.join(instances[2]["command"]))
-        self.assertEqual(instances[2]["exit_status"], -signal.SIGTERM)
-        for instance in (instances[0], instances[2]):
-            self.assertEqual(run.sha256_file(run_dir / instance["config"]["path"]), instance["config"]["sha256"])
+        for container in instances[2:]:
+            self.assertIn("--cpuset-cpus 1 ", shlex.join(container["command"]))
+            self.assertEqual(container["exit_status"], -signal.SIGTERM)
+        # nginx's worker, its master's child, is what is sampled.
+        self.assertNotEqual(instances[3]["worker_pid"], instances[3]["pid"])
+        for instance in (instances[0], *instances[2:]):
+            self.assertEqual(len(instance["configs"]), len(run.PROXIES[instance["proxy"]].configs))
+            for config in instance["configs"]:
+                self.assertEqual(run.sha256_file(run_dir / config["path"]), config["sha256"])
             self.assertTrue((run_dir / instance["log"]).is_file())
         self.assertEqual(self.left_containers(), [])
         # Every step targets its proxy and records what ran.
@@ -2215,8 +2532,12 @@ class MainRunTest(FakeToolsTest):
             self.assertEqual({s["proxy_usec"] is not None for s in step_meta["cpu_samples"]}, {sampled})
             self.assertIn("correctness", step_meta["checks"])
             self.assertNotIn("shortfall", step_meta["checks"])
-        self.assertEqual(json.loads((run_dir / meta["steps"][0] / "step.json").read_text())["proxy_identity"]
-                         ["config"]["sha256"], instances[0]["config"]["sha256"])
+        for step, instance in zip(meta["steps"], instances):
+            identity = json.loads((run_dir / step / "step.json").read_text())["proxy_identity"]
+            self.assertEqual(identity.get("configs"), instance.get("configs"))
+            if instance["proxy"] in ("haproxy", "nginx", "traefik"):
+                self.assertEqual(identity["image"], {"reference": meta["proxies"][instance["proxy"]]["image"]["run"],
+                                                     "id": "sha256:id"})
 
     SMOKE = ["--smoke", "--rate", "2", "--duration", "2", "--warmup", "0"]
     # 4 rows of 2 s at 2 req/s, and the client alive past the CPU window's end.
@@ -2311,6 +2632,13 @@ class MainRunTest(FakeToolsTest):
 
     def test_a_haproxy_container_that_dies_during_a_step_fails_the_run(self):
         self.check_proxy_death_fails_the_run("haproxy", "haproxy container exited during the run \\(status -9\\)")
+
+    def test_an_nginx_worker_that_dies_during_a_step_fails_the_run(self):
+        # Its master starts another one, which is not the worker sampled.
+        self.check_proxy_death_fails_the_run("nginx", "nginx worker {pid} is gone")
+
+    def test_a_traefik_container_that_dies_during_a_step_fails_the_run(self):
+        self.check_proxy_death_fails_the_run("traefik", "traefik container exited during the run \\(status -9\\)")
 
     def test_a_proxy_that_cannot_start_fails_the_run(self):
         os.environ["FAKE_SOZU_MODE"] = "crash"
