@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Runner of the latency benchmark (PLAN.md §3, §4, §6).
 
-Milestones 2 to 4: it checks the test bed, records the environment, starts
-the backend pinned to its cores, runs one client step per target rate and
-client against it directly (the baseline), samples the client's and the
-backend's CPU over the measured window, applies the client-headroom checks of
-PLAN.md §6 and writes everything to ``results/<run-id>/``. The client is oha
-(the benchmark's), the locally built oha-prealloc, or wrk2 (the cross-check
-of milestone 4). Proxies, scenarios, the other checks and the analysis come
-in later milestones.
+Milestones 2 to 5: it checks the test bed, records the environment, starts
+the backend pinned to its cores, and for each target (``--proxy``: the
+backend directly, the baseline, or Sōzu or HAProxy in front of it, on the
+proxy CPU) runs one client step per target rate and client. It samples the
+client's, the backend's and the proxy's CPU over the measured window,
+applies the client-headroom and correctness checks of PLAN.md §6 and writes
+everything to ``results/<run-id>/``. The client is oha (the benchmark's),
+the locally built oha-prealloc, or wrk2 (the cross-check of milestone 4).
+``--smoke`` runs the smoke test of milestone 5 instead: one short low-rate
+step per backend endpoint for the baseline and each proxy. nginx, Traefik,
+the scenarios and the analysis come in later milestones.
 
 Standard library only; run it with ``python3 -I run.py``. Every function that
 touches the system (sysfs, subprocesses, the clock) is kept small, so the
@@ -24,6 +27,8 @@ import dataclasses
 import datetime
 import gzip
 import hashlib
+import http.client
+import itertools
 import json
 import os
 import platform
@@ -33,8 +38,10 @@ import shlex
 import shutil
 import signal
 import socket
+import string
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 from pathlib import Path
@@ -45,6 +52,8 @@ REPO_ROOT = HERE.parent.parent
 BACKEND_DIR = HERE / "backend"
 BACKEND_BIN = BACKEND_DIR / "target" / "release" / "latency-backend"
 IMAGES_LOCK = HERE / "images.lock"
+CONFIGS_DIR = HERE / "configs"
+SOZU_BIN = REPO_ROOT / "target" / "release" / "sozu"
 RESULTS_DIR = HERE / "results"
 SYSFS_CPU = Path("/sys/devices/system/cpu")
 
@@ -60,7 +69,11 @@ OS_LEADING_CORES = 1
 
 # One backend worker thread per backend core.
 BACKEND_THREADS = BACKEND_CORES
-BACKEND_PATHS = ("/0b", "/1kib", "/100kib", "/1mib")
+# Each endpoint's body size (backend/README.md), which every response must
+# have (PLAN.md §6, correctness).
+BACKEND_BODY_BYTES = {"/0b": 0, "/1kib": 1024, "/100kib": 102_400, "/1mib": 1_048_576}
+BACKEND_PATHS = tuple(BACKEND_BODY_BYTES)
+DEFAULT_PATH = "/1kib"
 BACKEND_READY_TIMEOUT_S = 10.0
 BACKEND_STOP_TIMEOUT_S = 5.0
 # backend/README.md: the backend holds one descriptor per connection and does
@@ -71,6 +84,32 @@ NOFILE_REQUIRED = 16_384 + 1_024
 # PLAN.md §4: one 70 s run per step, of which the first 10 s are warm-up.
 STEP_DURATION_S = 70
 STEP_WARMUP_S = 10
+# The smoke test (PLAN.md §7, milestone 5): a functional check, not a
+# measurement. One short step per endpoint at a rate low enough for any
+# machine, governor and boost; measured from the start, so that every
+# request oha schedules must come back as a row.
+SMOKE_RATE = 100
+SMOKE_DURATION_S = 5
+SMOKE_WARMUP_S = 0
+
+# Proxies (PLAN.md §3). They accept PLAN.md §4 S2's largest step, 16,384
+# client connections, with a margin; Sōzu's buffer pool may grow to two
+# buffers per connection (configs/sozu.toml). A proxy holds two descriptors
+# per client connection (client and backend sides): a container's limit is
+# set high enough for that, and Sōzu raises its own soft limit.
+PROXY_MAX_CONNECTIONS = 20_000
+SOZU_MAX_BUFFERS = 2 * PROXY_MAX_CONNECTIONS
+PROXY_NOFILE = 65_536
+# How long a proxy may take to start routing, and to stop once asked.
+PROXY_READY_TIMEOUT_S = 30.0
+PROXY_STOP_TIMEOUT_S = 10.0
+PROXY_POLL_S = 0.05
+# One request of the routing check (wait_routable); 1 MiB on loopback.
+ROUTE_CHECK_TIMEOUT_S = 5.0
+# Where HAProxy's rendered config is mounted, read-only, in its container.
+HAPROXY_CONFIG_PATH = "/usr/local/etc/haproxy/haproxy.cfg"
+# A unix socket's path is limited to 108 bytes (sun_path), with its NUL.
+UNIX_SOCKET_PATH_MAX = 107
 # How long oha may run past its duration (`-w` waits for in-flight requests)
 # before the step is aborted.
 STEP_GRACE_S = 120
@@ -474,6 +513,23 @@ def parse_proc_pid_stat(text: str, clock_ticks: int) -> int:
     return (utime + stime) * 1_000_000 // clock_ticks
 
 
+def parse_proc_pid_identity(text: str) -> tuple[str, int, int]:
+    """State, parent pid and process group of a ``/proc/<pid>/stat`` (fields 3 to 5)."""
+    try:
+        after_comm = text[text.rindex(")") + 1 :].split()
+        return after_comm[0], int(after_comm[1]), int(after_comm[2])
+    except (ValueError, IndexError):
+        raise BenchError(f"unexpected /proc/<pid>/stat: {text!r}") from None
+
+
+def parse_vm_rss_kib(status: str) -> int:
+    """Resident memory of a process, in KiB, from its ``/proc/<pid>/status``."""
+    match = re.search(r"^VmRSS:\s+(\d+) kB$", status, re.MULTILINE)
+    if not match:
+        raise BenchError("no VmRSS line in /proc/<pid>/status")
+    return int(match.group(1))
+
+
 def parse_proc_stat_cpus(text: str) -> dict[int, tuple[int, int]]:
     """Per-CPU ``(busy, total)`` clock ticks from ``/proc/stat``.
 
@@ -549,7 +605,9 @@ class CsvSummary:
     """Row counts of one oha csv, split by the measured window.
 
     The window is ``[warmup_s, duration_s)`` of ``request-start``. Status
-    codes and body sizes are counted for the rows in the window only.
+    codes and body sizes are counted for the rows in the window
+    (``status``, ``bytes``) and for every row (``status_all``,
+    ``bytes_all``, which the correctness check of PLAN.md §6 reads).
     """
 
     rows: int = 0
@@ -558,6 +616,8 @@ class CsvSummary:
     rows_after: int = 0
     status: dict[str, int] = dataclasses.field(default_factory=dict)
     bytes: dict[str, int] = dataclasses.field(default_factory=dict)
+    status_all: dict[str, int] = dataclasses.field(default_factory=dict)
+    bytes_all: dict[str, int] = dataclasses.field(default_factory=dict)
     first_start_s: float | None = None
     last_start_s: float | None = None
 
@@ -585,12 +645,14 @@ def summarize_csv(chunks: Iterable[bytes], warmup_s: float, duration_s: float) -
         # oha sorts its rows by start, but nothing here relies on it.
         summary.first_start_s = start if summary.first_start_s is None else min(summary.first_start_s, start)
         summary.last_start_s = start if summary.last_start_s is None else max(summary.last_start_s, start)
+        status = fields[6].strip().decode(errors="replace")
+        size = fields[5].strip().decode(errors="replace")
+        summary.status_all[status] = summary.status_all.get(status, 0) + 1
+        summary.bytes_all[size] = summary.bytes_all.get(size, 0) + 1
         if start < warmup_s:
             summary.rows_warmup += 1
         elif start < duration_s:
             summary.rows_window += 1
-            status = fields[6].strip().decode()
-            size = fields[5].strip().decode()
             summary.status[status] = summary.status.get(status, 0) + 1
             summary.bytes[size] = summary.bytes.get(size, 0) + 1
         else:
@@ -643,6 +705,8 @@ def request_accounting(summary: CsvSummary, target_rate: int, warmup_s: int, dur
         "achieved_rate": summary.rows_window / window_s,
         "status": dict(sorted(summary.status.items())),
         "bytes": dict(sorted(summary.bytes.items())),
+        "status_all": dict(sorted(summary.status_all.items())),
+        "bytes_all": dict(sorted(summary.bytes_all.items())),
         "first_start_s": summary.first_start_s,
         "last_start_s": summary.last_start_s,
     }
@@ -690,9 +754,15 @@ def percentile_key(percent: str) -> str:
     return "p" + format(float(percent), "g")
 
 
+# The percentiles every wrk2 latency distribution must have: step.json's
+# (``latency_summary``) and p100.
+WRK2_PERCENTILES = ("p50", "p90", "p99", "p99.9", "p99.99", "p100")
+
 _WRK2_DISTRIBUTION = re.compile(r"^\s*Latency Distribution \(HdrHistogram - (.+)\)$")
-_WRK2_PERCENTILE = re.compile(r"^\s*(\d+\.\d+)%\s+(\S+)$")
-_WRK2_SPECTRUM_ROW = re.compile(r"^\s*(\d+\.\d+)\s+(\d+\.\d+)\s+(\d+)\s+(\S+)$")
+# wrk2 pads a time in seconds to the width of one in ms or us: " 50.000%    1.19s "
+# ends with a space (seen at 150,000 req/s, milestone 4).
+_WRK2_PERCENTILE = re.compile(r"^\s*(\d+\.\d+)%\s+(\S+)\s*$")
+_WRK2_SPECTRUM_ROW = re.compile(r"^\s*(\d+\.\d+)\s+(\d+\.\d+)\s+(\d+)\s+(\S+)\s*$")
 _WRK2_MEAN = re.compile(r"^#\[Mean\s*=\s*([\d.]+), StdDeviation\s*=\s*([\d.]+)\]$")
 _WRK2_MAX = re.compile(r"^#\[Max\s*=\s*([\d.]+), Total count\s*=\s*(\d+)\]$")
 
@@ -702,7 +772,10 @@ def parse_wrk2_distribution(lines: Sequence[str]) -> dict[str, object]:
 
     The percentile lines are in wrk2's own units, rounded to 2 decimals; the
     spectrum and the footer are in milliseconds with 3 decimals (HdrHistogram
-    with 3 significant digits, so to about 0.1%).
+    with 3 significant digits, so to about 0.1%). A percentile step.json
+    reports that the section lacks is listed in ``missing_percentiles``
+    rather than raised: the step is then invalid (``wrk2_percentiles_check``),
+    and the run goes on.
     """
     percentiles: dict[str, float] = {}
     spectrum: list[list[float]] = []
@@ -716,12 +789,10 @@ def parse_wrk2_distribution(lines: Sequence[str]) -> dict[str, object]:
             footer["mean_ms"], footer["stddev_ms"] = float(match.group(1)), float(match.group(2))
         elif match := _WRK2_MAX.match(line.strip()):
             footer["max_ms"], footer["count"] = float(match.group(1)), int(match.group(2))
-    for key in ("p50", "p90", "p99", "p99.9", "p99.99", "p100"):
-        if key not in percentiles:
-            raise BenchError(f"wrk2 latency distribution has no {key}")
+    missing = [key for key in WRK2_PERCENTILES if key not in percentiles]
     if "count" not in footer or "mean_ms" not in footer:
         raise BenchError("wrk2 latency distribution has no #[Mean ...] / #[Max ...] footer: output cut?")
-    return {"percentiles_ms": percentiles, **footer, "spectrum": spectrum}
+    return {"percentiles_ms": percentiles, "missing_percentiles": missing, **footer, "spectrum": spectrum}
 
 
 def parse_wrk2_output(text: str) -> dict[str, object]:
@@ -782,12 +853,12 @@ def parse_wrk2_output(text: str) -> dict[str, object]:
     return result
 
 
-def latency_summary(distribution: dict[str, object] | None) -> dict[str, float] | None:
-    """The percentiles step.json reports, in ms, from one parsed distribution."""
+def latency_summary(distribution: dict[str, object] | None) -> dict[str, float | None] | None:
+    """The percentiles step.json reports, in ms, from one parsed distribution (None if missing)."""
     if distribution is None:
         return None
     percentiles: dict[str, float] = distribution["percentiles_ms"]  # type: ignore[assignment]
-    summary = {key: percentiles[key] for key in ("p50", "p90", "p99", "p99.9", "p99.99")}
+    summary: dict[str, float | None] = {key: percentiles.get(key) for key in ("p50", "p90", "p99", "p99.9", "p99.99")}
     summary["max"] = distribution["max_ms"]  # type: ignore[assignment]
     return summary
 
@@ -853,6 +924,80 @@ def client_checks(
             "passed": achieved_rate >= rate_min,
         },
     }
+
+
+def correctness_check(requests: dict[str, object], expected_bytes: int) -> dict[str, object]:
+    """PLAN.md §6, correctness: every oha row has status 200 and the endpoint's body size.
+
+    Every row of the csv counts, the warm-up's included: a wrong answer is
+    wrong whenever it comes. Failed requests have no row; the achieved-rate
+    check (and in a smoke step the shortfall check) catches them.
+    """
+    rows: int = requests["rows"]  # type: ignore[assignment]
+    status: dict[str, int] = requests["status_all"]  # type: ignore[assignment]
+    sizes: dict[str, int] = requests["bytes_all"]  # type: ignore[assignment]
+    wrong_status = rows - status.get("200", 0)
+    wrong_size = rows - sizes.get(str(expected_bytes), 0)
+    return {
+        "value": {"rows": rows, "wrong_status": wrong_status, "wrong_size": wrong_size},
+        "limit": {"status": 200, "bytes": expected_bytes},
+        "unit": "rows with another status or body size, none allowed",
+        "passed": wrong_status == 0 and wrong_size == 0,
+    }
+
+
+def wrk2_correctness_check(requests: dict[str, object]) -> dict[str, object]:
+    """The correctness check wrk2 allows: no response with a status above 399.
+
+    wrk2 counts nothing else (PLAN.md §7, milestone 4): neither 1xx and 3xx
+    statuses nor body sizes.
+    """
+    non_2xx_or_3xx: int = requests["non_2xx_or_3xx"]  # type: ignore[assignment]
+    return {
+        "value": {"non_2xx_or_3xx": non_2xx_or_3xx},
+        "limit": {"non_2xx_or_3xx": 0},
+        "unit": "responses with a status above 399, none allowed (wrk2 checks no body size)",
+        "passed": non_2xx_or_3xx == 0,
+    }
+
+
+def wrk2_percentiles_check(parsed: dict[str, object]) -> dict[str, object]:
+    """Fails when a wrk2 latency distribution lacks a percentile step.json reports."""
+    missing = [
+        f"{key} {percentile}"
+        for key in ("latency", "uncorrected_latency")
+        if parsed.get(key) is not None
+        for percentile in parsed[key]["missing_percentiles"]  # type: ignore[index]
+    ]
+    return {"value": missing, "limit": [], "unit": "percentiles missing from wrk2's output", "passed": not missing}
+
+
+def shortfall_check(shortfall: int) -> dict[str, object]:
+    """A smoke step's shortfall must be zero: every request scheduled came back as a row."""
+    return {
+        "value": shortfall,
+        "limit": 0,
+        "unit": "requests scheduled without a row, exactly",
+        "passed": shortfall == 0,
+    }
+
+
+def measurement_blockers(governor_problems: Sequence[str], governor: dict[str, str], smoke: bool) -> list[str]:
+    """Why a run's numbers are not measurements, or BenchError if a measurement run cannot start.
+
+    A measurement needs the ``performance`` governor on every CPU (PLAN.md
+    §3). The smoke test is a functional check that may run on any governor,
+    so that it can be run without root; its results are never measurements.
+    """
+    if governor_problems and not smoke:
+        raise BenchError("CPU governor must be 'performance' on every CPU:\n  " + "\n  ".join(governor_problems))
+    reasons = []
+    if smoke:
+        reasons.append("smoke test: a functional check at a low rate, not a measurement")
+    if governor_problems:
+        on = "; ".join(f"{value} on {cpus}" for value, cpus in governor.items())
+        reasons.append(f"CPU governor not {GOVERNOR_REQUIRED!r} everywhere: {on}")
+    return reasons
 
 
 def validity(checks: dict[str, dict[str, object]]) -> tuple[bool, list[str]]:
@@ -1005,7 +1150,14 @@ def client_args(client: Client, url: str, spec: StepSpec, threads: int) -> list[
     return args[:-1] + list(client.extra_args) + args[-1:]
 
 
-def docker_run_command(image: str, cpus: Sequence[int], name: str, args: Sequence[str]) -> list[str]:
+def docker_run_command(
+    image: str,
+    cpus: Sequence[int],
+    name: str,
+    args: Sequence[str],
+    nofile: int = NOFILE_REQUIRED,
+    mounts: Sequence[tuple[Path, str]] = (),
+) -> list[str]:
     """``docker run`` of a pinned image on host networking (PLAN.md §2).
 
     The csv comes out on the attached stdout; ``--log-driver none`` keeps
@@ -1013,18 +1165,41 @@ def docker_run_command(image: str, cpus: Sequence[int], name: str, args: Sequenc
     (about 70 MB per 70 s at 20,000 req/s). The file-descriptor limit is set
     explicitly: a container otherwise inherits dockerd's, which is a soft
     1024 when its systemd unit sets no LimitNOFILE, too few for S2's 16,384
-    connections (the test bed's dockerd happens to allow 2^31).
+    connections (the test bed's dockerd happens to allow 2^31). ``mounts``
+    bind host files read-only at the given container paths (a proxy's
+    config).
     """
-    return [
+    command = [
         "docker", "run", "--rm",
         "--name", name,
         "--log-driver", "none",
         "--network", "host",
         "--cpuset-cpus", format_cpu_list(cpus),
-        "--ulimit", f"nofile={NOFILE_REQUIRED}:{NOFILE_REQUIRED}",
-        image,
-        *args,
+        "--ulimit", f"nofile={nofile}:{nofile}",
     ]  # fmt: skip
+    for source, target in mounts:
+        command += ["--mount", f"type=bind,source={source},target={target},readonly"]
+    return command + [image, *args]
+
+
+def sozu_command(binary: Path, config: Path, cpus: Sequence[int]) -> list[str]:
+    """Sōzu's main process, pinned with ``taskset`` (it forks the worker).
+
+    ``cpus`` are the OS CPUs: the worker inherits them, and is then moved
+    alone to the proxy CPU (``SozuTarget``), so the main process never runs
+    there.
+    """
+    return ["taskset", "-c", format_cpu_list(cpus), str(binary), "start", "--config", str(config)]
+
+
+def haproxy_args() -> list[str]:
+    """HAProxy in its container, as one process: no master (``-W``), in the foreground.
+
+    The image's entrypoint adds ``-W -db`` when the command is ``haproxy``;
+    a path as the first argument is run as is. Its config is the rendered
+    template, mounted at ``HAPROXY_CONFIG_PATH``.
+    """
+    return ["/usr/local/sbin/haproxy", "-db", "-f", HAPROXY_CONFIG_PATH]
 
 
 def backend_command(binary: Path, cpus: Sequence[int], threads: int) -> list[str]:
@@ -1053,12 +1228,17 @@ class Recorder:
         )
 
     def output(
-        self, argv: Sequence[str], purpose: str, cwd: Path | None = None, env: dict[str, str] | None = None
+        self,
+        argv: Sequence[str],
+        purpose: str,
+        cwd: Path | None = None,
+        env: dict[str, str] | None = None,
+        timeout: float = 600,
     ) -> str:
-        """Stdout of a short command; BenchError if it fails."""
+        """Stdout of a command that runs to its end (``timeout`` s at most); BenchError if it fails."""
         self.note(argv, cwd, purpose)
         try:
-            done = subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True, timeout=600)
+            done = subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
         except (OSError, subprocess.TimeoutExpired) as err:
             raise BenchError(f"{shlex.join(argv)}: {err}") from err
         if done.returncode != 0:
@@ -1175,6 +1355,492 @@ class Backend:
 
 
 # --------------------------------------------------------------------------
+# Proxies (PLAN.md §3)
+
+
+@dataclasses.dataclass(frozen=True)
+class Proxy:
+    """What a step's client is pointed at, and how it runs."""
+
+    name: str
+    kind: str  # "none" (the backend itself), "native" (a binary run with taskset) or "container"
+    config: str | None = None  # its config template, in configs/
+    image: str | None = None  # its images.lock name, for a container
+
+
+PROXIES = {
+    proxy.name: proxy
+    for proxy in (
+        # The client talks to the backend directly.
+        Proxy("baseline", "none"),
+        # A release build of this branch, run natively (PLAN.md §2).
+        Proxy("sozu", "native", config="sozu.toml"),
+        # The official image, pinned in images.lock.
+        Proxy("haproxy", "container", config="haproxy.cfg", image="haproxy"),
+    )
+}
+DEFAULT_PROXY = "baseline"
+
+
+def render_config(text: str, values: dict[str, str], name: str) -> str:
+    """A config template with its ``${name}`` placeholders filled (``string.Template``).
+
+    Every placeholder must get a value and every value a placeholder, so a
+    template and run.py cannot drift apart unnoticed; a literal ``$`` is
+    written ``$$``.
+    """
+    template = string.Template(text)
+    if not template.is_valid():
+        raise BenchError(f"{name}: a '$' that is not a ${{placeholder}} (write $$ for a literal one)")
+    placeholders = set(template.get_identifiers())
+    missing = sorted(placeholders - values.keys())
+    unused = sorted(values.keys() - placeholders)
+    if missing:
+        raise BenchError(f"{name}: no value for {', '.join(missing)}")
+    if unused:
+        raise BenchError(f"{name}: no placeholder for {', '.join(unused)}")
+    return template.substitute(values)
+
+
+def proxy_config_values(proxy: str, listen: str, backend: str, command_socket: str | None = None) -> dict[str, str]:
+    """The values of a proxy's config template: addresses as ``IP:PORT``."""
+    values = {"listen_address": listen, "backend_address": backend, "max_connections": str(PROXY_MAX_CONNECTIONS)}
+    if proxy == "sozu":
+        if command_socket is None:
+            raise BenchError("Sōzu's config needs a command socket path")
+        values.update(command_socket=command_socket, max_buffers=str(SOZU_MAX_BUFFERS))
+    return values
+
+
+def format_address(address: tuple[str, int]) -> str:
+    return "%s:%d" % address
+
+
+def free_port(host: str) -> int:
+    """A port nothing listens on now; the proxy that gets it fails to start if that changes."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind((host, 0))
+        return probe.getsockname()[1]
+
+
+def http_get(address: tuple[str, int], path: str, timeout: float) -> tuple[int, int]:
+    """Status and body size of one ``GET``, on a connection of its own."""
+    connection = http.client.HTTPConnection(address[0], address[1], timeout=timeout)
+    try:
+        connection.request("GET", path)
+        response = connection.getresponse()
+        return response.status, len(response.read())
+    finally:
+        connection.close()
+
+
+def route_problems(address: tuple[str, int]) -> tuple[dict[str, list[int]], list[str]]:
+    """GETs every backend endpoint at ``address``: what came back, and what was wrong."""
+    routes: dict[str, list[int]] = {}
+    problems = []
+    for path, size in BACKEND_BODY_BYTES.items():
+        try:
+            status, length = http_get(address, path, ROUTE_CHECK_TIMEOUT_S)
+        except (OSError, http.client.HTTPException) as err:
+            problems.append(f"GET {path}: {err or type(err).__name__}")
+            continue
+        routes[path] = [status, length]
+        if (status, length) != (200, size):
+            problems.append(f"GET {path}: status {status} and {length} B, expected 200 and {size} B")
+    return routes, problems
+
+
+def wait_routable(
+    address: tuple[str, int], check_alive: Callable[[], None], timeout: float | None = None
+) -> dict[str, list[int]]:
+    """Waits until every endpoint answers 200 with its size at ``address``.
+
+    The proxy accepting connections is not enough: it must have its route to
+    the backend too, before any timed step. ``check_alive`` raises if what is
+    being waited for has died. ``timeout`` defaults to ``PROXY_READY_TIMEOUT_S``.
+    """
+    timeout = PROXY_READY_TIMEOUT_S if timeout is None else timeout
+    deadline = time.monotonic() + timeout
+    while True:
+        check_alive()
+        routes, problems = route_problems(address)
+        if not problems:
+            return routes
+        if time.monotonic() >= deadline:
+            raise BenchError(f"nothing routes at {format_address(address)} after {timeout} s: {'; '.join(problems)}")
+        time.sleep(PROXY_POLL_S)
+
+
+def proc_identity(pid: int) -> tuple[str, int, int] | None:
+    """State, parent and process group of a process, or None if it is gone."""
+    return read_parsed(PROC / str(pid) / "stat", parse_proc_pid_identity)  # type: ignore[return-value]
+
+
+def is_running(identity: tuple[str, int, int] | None) -> bool:
+    return identity is not None and identity[0] not in ("Z", "X")
+
+
+def child_pids(parent: int) -> list[int]:
+    """The live processes whose parent is ``parent``, from ``/proc``."""
+    children = []
+    with contextlib.suppress(OSError):
+        for entry in PROC.iterdir():
+            if entry.name.isdigit():
+                identity = proc_identity(int(entry.name))
+                if is_running(identity) and identity[1] == parent:  # type: ignore[index]
+                    children.append(int(entry.name))
+    return sorted(children)
+
+
+def thread_ids(pid: int) -> list[int]:
+    with contextlib.suppress(OSError):
+        return sorted(int(task.name) for task in (PROC / str(pid) / "task").iterdir())
+    return []
+
+
+def pin_threads(pid: int, cpus: Sequence[int]) -> list[int]:
+    """Moves every thread of ``pid`` to ``cpus``; returns the threads moved.
+
+    A thread started meanwhile inherits its creator's affinity, possibly the
+    old one, so the threads are listed again until no new one appears.
+    """
+    pinned: set[int] = set()
+    for _ in range(10):
+        tids = set(thread_ids(pid))
+        if not tids:
+            raise BenchError(f"process {pid} is gone; cannot pin it to {format_cpu_list(cpus)}")
+        if tids <= pinned:
+            return sorted(tids)
+        for tid in sorted(tids - pinned):
+            with contextlib.suppress(ProcessLookupError):  # a thread that has just exited
+                os.sched_setaffinity(tid, cpus)
+            pinned.add(tid)
+    raise BenchError(f"process {pid} keeps starting threads; cannot pin them to {format_cpu_list(cpus)}")
+
+
+def affinity(pid: int | None) -> str | None:
+    """A process's CPU affinity as a list, for the record."""
+    if pid is None:
+        return None
+    try:
+        return format_cpu_list(sorted(os.sched_getaffinity(pid)))
+    except OSError:
+        return None
+
+
+def log_tail(path: Path, limit: int = 2000) -> str:
+    return path.read_text(errors="replace").strip()[-limit:] if path.exists() else ""
+
+
+class Target:
+    """What the client is pointed at for a block of steps: here, the backend (the baseline).
+
+    The proxies below derive from it. A context manager like ``Backend``: on
+    entry a proxy is started, and every target is waited for until a GET of
+    each endpoint comes back through it with status 200 and the endpoint's
+    size, so before any timed step; on exit, and on an error or an
+    interrupt, what was started is stopped.
+    """
+
+    def __init__(
+        self, proxy: Proxy, identity: dict[str, object], backend_address: tuple[str, int], instance: str | None
+    ) -> None:
+        self.proxy = proxy
+        self.identity = identity
+        self.backend_address = backend_address
+        self.instance = instance  # a proxy's directory, relative to the run's; None for the baseline
+        self.address: tuple[str, int] | None = None
+        self.cpu_pid: int | None = None  # the process whose CPU is the proxy's
+        self.info: dict[str, object] = {"proxy": proxy.name, "instance": instance}
+
+    @property
+    def base_url(self) -> str:
+        assert self.address is not None
+        return f"http://{format_address(self.address)}"
+
+    def __enter__(self) -> Target:
+        try:
+            self.start()
+            assert self.address is not None
+            self.info["address"] = format_address(self.address)
+            self.info["routes"] = wait_routable(self.address, self.check_alive)
+            self.info["ready"] = isotime(utc_now())
+        except BaseException:
+            self.stop()
+            raise
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.stop()
+
+    def start(self) -> None:
+        self.address = self.backend_address
+
+    def check_alive(self) -> None:
+        """Raises BenchError if the proxy died; the backend has its own check."""
+
+    def stop(self) -> None:
+        pass
+
+    def step_record(self) -> dict[str, object]:
+        """The proxy's identity in step.json: what ran, with which config, where."""
+        record: dict[str, object] = {
+            "name": self.proxy.name,
+            "kind": self.proxy.kind,
+            "instance": self.instance,
+            "address": self.info.get("address"),
+            "cpus": self.info.get("cpus"),
+            "pid": self.cpu_pid,
+        }
+        binary = self.identity.get("binary")
+        if isinstance(binary, dict):
+            record["binary"] = {k: binary.get(k) for k in ("path", "sha256", "version")}
+        image = self.identity.get("image")
+        if isinstance(image, dict):
+            record["image"] = {k: image.get(k) for k in ("reference", "id")}
+        config = self.info.get("config")
+        if isinstance(config, dict):
+            record["config"] = dict(config)
+        return record
+
+
+class ProxyTarget(Target):
+    """A proxy between the client and the backend, on its own free loopback port."""
+
+    def __init__(
+        self,
+        recorder: Recorder,
+        proxy: Proxy,
+        identity: dict[str, object],
+        backend_address: tuple[str, int],
+        run_dir: Path,
+        instance: str,
+        cpus: Sequence[int],
+    ) -> None:
+        super().__init__(proxy, identity, backend_address, instance)
+        self.recorder = recorder
+        self.dir = run_dir / instance
+        self.cpus = tuple(cpus)
+        self.proc: subprocess.Popen | None = None
+        self.stopped = False
+        assert proxy.config is not None
+        self.log_path = self.dir / f"{proxy.name}.log"
+        self.info.update(cpus=format_cpu_list(cpus), log=f"{instance}/{self.log_path.name}")
+
+    def write_config(self, command_socket: str | None = None) -> Path:
+        """Renders the proxy's template for this start, in its instance directory."""
+        assert self.proxy.config is not None and self.address is not None
+        values = proxy_config_values(
+            self.proxy.name, format_address(self.address), format_address(self.backend_address), command_socket
+        )
+        text = render_config((CONFIGS_DIR / self.proxy.config).read_text(), values, self.proxy.config)
+        path = self.dir / self.proxy.config
+        path.write_text(text)
+        path.chmod(0o644)  # HAProxy's container runs as its own user
+        template: dict[str, object] = self.identity.get("config_template", {})  # type: ignore[assignment]
+        self.info["config"] = {
+            "path": f"{self.instance}/{path.name}",
+            "sha256": sha256_file(path),
+            "template": template.get("path"),
+            "template_sha256": template.get("sha256"),
+        }
+        return path
+
+    def spawn(self, command: list[str]) -> None:
+        self.info["command"] = command
+        with self.log_path.open("wb") as log, signals_deferred():
+            self.proc = self.recorder.popen(
+                command, f"{self.proxy.name} {self.instance}", stdin=subprocess.DEVNULL, stdout=log,
+                stderr=subprocess.STDOUT,
+            )  # fmt: skip
+
+    def died(self, what: str) -> BenchError:
+        return BenchError(f"{self.proxy.name} {what}: {log_tail(self.log_path)}")
+
+
+class SozuTarget(ProxyTarget):
+    """Sōzu: its main process on the OS CPUs, its one worker alone on the proxy CPU.
+
+    The main process is started with ``taskset`` on ``os_cpus`` and forks
+    the worker, which inherits them; the worker, every thread of it, is
+    then moved to the proxy CPU before the first request. The main process
+    only answers the command socket, so it stays off the measured CPU, where
+    it would compete with the worker.
+    """
+
+    def __init__(
+        self,
+        recorder: Recorder,
+        proxy: Proxy,
+        identity: dict[str, object],
+        backend_address: tuple[str, int],
+        run_dir: Path,
+        instance: str,
+        cpus: Sequence[int],
+        binary: Path,
+        os_cpus: Sequence[int],
+    ) -> None:
+        super().__init__(recorder, proxy, identity, backend_address, run_dir, instance, cpus)
+        self.binary = binary
+        self.os_cpus = tuple(os_cpus)
+        self.worker_pid: int | None = None
+        self.socket_dir: Path | None = None
+
+    def start(self) -> None:
+        self.dir.mkdir(parents=True)
+        self.socket_dir = Path(tempfile.mkdtemp(prefix="latency-sozu-"))
+        socket_path = self.socket_dir / "sozu.sock"
+        if len(os.fsencode(socket_path)) > UNIX_SOCKET_PATH_MAX:
+            raise BenchError(f"{socket_path} is too long for a unix socket: set TMPDIR to a shorter directory")
+        self.info["command_socket"] = str(socket_path)
+        host = self.backend_address[0]
+        self.address = (host, free_port(host))
+        config = self.write_config(str(socket_path))
+        self.spawn(sozu_command(self.binary, config, self.os_cpus))
+        assert self.proc is not None
+        self.info["main_pid"] = self.proc.pid
+        self.worker_pid = self.wait_worker()
+        self.info["worker_pid"] = self.cpu_pid = self.worker_pid
+        self.info["worker_threads"] = pin_threads(self.worker_pid, self.cpus)
+        self.info["affinity"] = {"main": affinity(self.proc.pid), "worker": affinity(self.worker_pid)}
+        self.info["worker_nofile"] = read_parsed(PROC / str(self.worker_pid) / "limits", parse_nofile_limit)
+
+    def wait_worker(self) -> int:
+        assert self.proc is not None
+        deadline = time.monotonic() + PROXY_READY_TIMEOUT_S
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                raise self.died(f"exited with status {self.proc.returncode}")
+            children = child_pids(self.proc.pid)
+            if len(children) > 1:
+                raise BenchError(f"sozu started {len(children)} workers ({children}), configs/sozu.toml asks for one")
+            if children:
+                return children[0]
+            time.sleep(PROXY_POLL_S)
+        raise self.died(f"started no worker in {PROXY_READY_TIMEOUT_S} s")
+
+    def check_alive(self) -> None:
+        assert self.proc is not None
+        if self.proc.poll() is not None:
+            raise self.died(f"main process exited during the run (status {self.proc.returncode})")
+        worker = proc_identity(self.worker_pid) if self.worker_pid is not None else None
+        if not is_running(worker) or worker[1] != self.proc.pid:  # type: ignore[index]
+            raise self.died(f"worker {self.worker_pid} is gone")
+
+    def stop(self) -> None:
+        if self.proc is not None and not self.stopped:
+            self.stopped = True
+            # The workers, the one not yet seen by wait_worker included (the
+            # main process may have forked it just before a failure).
+            workers = set(child_pids(self.proc.pid)) if self.proc.poll() is None else set()
+            # SIGTERM: a soft stop, which ends once the worker's connections have.
+            self.info["exit_status"] = stop_process(self.proc, PROXY_STOP_TIMEOUT_S)
+            if self.worker_pid is not None:
+                self.info["worker_stopped"] = wait_gone(self.worker_pid, self.proc.pid, PROXY_STOP_TIMEOUT_S)
+            for pid in sorted(workers - {self.worker_pid}):
+                wait_gone(pid, self.proc.pid, PROXY_STOP_TIMEOUT_S)
+        if self.socket_dir is not None:
+            shutil.rmtree(self.socket_dir, ignore_errors=True)
+            self.socket_dir = None
+
+
+def wait_gone(pid: int, pgid: int, timeout: float) -> bool:
+    """Waits for a process of group ``pgid`` to exit; SIGKILLs it after ``timeout``.
+
+    True when it exited by itself. The group is checked so that a reused pid
+    is never signalled.
+    """
+    with signals_deferred():
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            identity = proc_identity(pid)
+            if not is_running(identity) or identity[2] != pgid:  # type: ignore[index]
+                return True
+            time.sleep(PROXY_POLL_S)
+        identity = proc_identity(pid)
+        if is_running(identity) and identity[2] == pgid:  # type: ignore[index]
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        return False
+
+
+class ContainerTarget(ProxyTarget):
+    """A proxy in its pinned image, ``docker run`` like the client, on the proxy CPU.
+
+    The container's process is the proxy (HAProxy without its master), so
+    its host pid is what is sampled. It is stopped with ``docker stop``
+    (the image's stop signal: a soft stop for HAProxy), then removed like a
+    client's container if it outlives that.
+    """
+
+    def __init__(
+        self,
+        recorder: Recorder,
+        proxy: Proxy,
+        identity: dict[str, object],
+        backend_address: tuple[str, int],
+        run_dir: Path,
+        instance: str,
+        cpus: Sequence[int],
+        image: str,
+        container: str,
+    ) -> None:
+        super().__init__(recorder, proxy, identity, backend_address, run_dir, instance, cpus)
+        self.image = image
+        self.container = container
+        self.info["container"] = container
+
+    def start(self) -> None:
+        self.dir.mkdir(parents=True)
+        host = self.backend_address[0]
+        self.address = (host, free_port(host))
+        config = self.write_config()
+        self.spawn(
+            docker_run_command(
+                self.image, self.cpus, self.container, haproxy_args(), nofile=PROXY_NOFILE,
+                mounts=[(config.resolve(), HAPROXY_CONFIG_PATH)],
+            )
+        )  # fmt: skip
+        self.cpu_pid = self.wait_container()
+        self.info["pid"] = self.cpu_pid
+        self.info["affinity"] = affinity(self.cpu_pid)
+        self.info["nofile"] = read_parsed(PROC / str(self.cpu_pid) / "limits", parse_nofile_limit)
+
+    def wait_container(self) -> int:
+        assert self.proc is not None
+        deadline = time.monotonic() + PROXY_READY_TIMEOUT_S
+        while time.monotonic() < deadline:
+            pid = container_pid(self.container)
+            if pid is not None:
+                return pid
+            if wait_exit(self.proc, PROXY_POLL_S):
+                raise self.died(f"container exited with status {self.proc.returncode}")
+        raise self.died(f"container not running after {PROXY_READY_TIMEOUT_S} s")
+
+    def check_alive(self) -> None:
+        assert self.proc is not None
+        if self.proc.poll() is not None:
+            raise self.died(f"container exited during the run (status {self.proc.returncode})")
+        if self.cpu_pid is not None and container_pid(self.container) != self.cpu_pid:
+            if wait_exit(self.proc, PROXY_STOP_TIMEOUT_S):  # the usual case: its process has just exited
+                raise self.died(f"container exited during the run (status {self.proc.returncode})")
+            raise self.died(f"container {self.container} no longer runs pid {self.cpu_pid}")
+
+    def stop(self) -> None:
+        if self.proc is None or self.stopped:
+            return
+        self.stopped = True
+        with signals_deferred():
+            if self.proc.poll() is None:
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    subprocess.run(
+                        ["docker", "stop", "--time", str(int(PROXY_STOP_TIMEOUT_S)), self.container],
+                        capture_output=True, timeout=PROXY_STOP_TIMEOUT_S + 30, check=False,
+                    )  # fmt: skip
+            self.info["exit_status"] = stop_container(self.container, self.proc)
+
+
+# --------------------------------------------------------------------------
 # Steps
 
 
@@ -1189,6 +1855,9 @@ class StepSpec:
     warmup_s: int = STEP_WARMUP_S
     client: str = DEFAULT_CLIENT
     repetition: int = 1
+    # A smoke step (``--smoke``): a functional check whose shortfall must be
+    # zero, never a measurement.
+    smoke: bool = False
 
 
 def rotated(items: Sequence[str], by: int) -> list[str]:
@@ -1203,27 +1872,40 @@ def plan_steps(
     rates: Sequence[int],
     clients: Sequence[str],
     repetitions: int,
-    proxy: str,
-    path: str,
+    proxies: Sequence[str],
+    paths: Sequence[str],
     connections: int,
     duration_s: int,
     warmup_s: int,
+    smoke: bool = False,
 ) -> list[StepSpec]:
     """Every step of a run, in the order it runs.
 
-    One pass over the rates per repetition, and at each rate one step per
-    client. The client order is rotated by one place per repetition, so that
-    no client always runs first at a rate (heat, background noise), and a
-    whole sweep runs before the next repetition starts.
+    One pass per repetition; in it, one block of steps per proxy (each
+    block runs on a fresh start of its proxy), and in a block, every path,
+    then every rate, then one step per client. The proxy and client orders
+    are rotated by one place per repetition, so that none always runs first
+    (heat, background noise; PLAN.md §4 shuffles the proxies), and a whole
+    sweep runs before the next repetition starts.
     """
-    if len(set(clients)) != len(clients):
-        raise BenchError(f"a client is listed twice: {' '.join(clients)}")
+    for kind, names in (("client", clients), ("proxy", proxies)):
+        if len(set(names)) != len(names):
+            raise BenchError(f"a {kind} is listed twice: {' '.join(names)}")
     return [
-        StepSpec(proxy, path, connections, rate, duration_s, warmup_s=warmup_s, client=client, repetition=rep)
+        StepSpec(
+            proxy, path, connections, rate, duration_s, warmup_s=warmup_s, client=client, repetition=rep, smoke=smoke
+        )
         for rep in range(1, repetitions + 1)
+        for proxy in rotated(proxies, rep - 1)
+        for path in paths
         for rate in rates
         for client in rotated(clients, rep - 1)
     ]
+
+
+def smoke_proxies(proxies: Sequence[str]) -> list[str]:
+    """The smoke test's targets: the baseline first, then each proxy asked for, once."""
+    return list(dict.fromkeys(["baseline", *proxies]))
 
 
 def wait_exit(proc: subprocess.Popen, timeout: float) -> bool:
@@ -1272,16 +1954,19 @@ def sample_step(
     warmup_s: int,
     duration_s: int,
     deadline: float,
+    proxy_pid: int | None = None,
 ) -> dict[str, object]:
-    """Samples the client container's and the backend's CPU once a second.
+    """Samples the client container's, the backend's and the proxy's CPU once a second.
 
     The grid starts when the container's process is first seen, which is
     within about a tenth of a second of oha's own start, and runs to the end
     of the CPU window (``cpu_window``). The client is read from its cgroup's
-    ``cpu.stat`` (every thread of the container), the backend from
-    ``/proc/<pid>/stat``, and every CPU's busy time from ``/proc/stat`` at the
-    two ends of the window, which shows how much else ran on the measured
-    CPUs. None of it needs root. Returns early if the process exits.
+    ``cpu.stat`` (every thread of the container), the backend and the proxy
+    (Sōzu's worker, HAProxy's process) from ``/proc/<pid>/stat``, the
+    proxy's resident memory from ``/proc/<pid>/status``, and every CPU's
+    busy time from ``/proc/stat`` at the two ends of the window, which shows
+    how much else ran on the measured CPUs. None of it needs root. Returns
+    early if the process exits.
     """
     record: dict[str, object] = {"client_pid": None, "client_cgroup": None, "client_nofile": None}
     samples: list[dict[str, float | None]] = []
@@ -1311,10 +1996,14 @@ def sample_step(
         stat = read_parsed(cgroup_dir / "cpu.stat", parse_cgroup_cpu_stat) if cgroup_dir else None
         for key in ("usage_usec", "user_usec", "system_usec"):
             sample[f"client_{key}"] = stat[key] if isinstance(stat, dict) else None
-        sample["backend_usec"] = (
-            read_parsed(PROC / str(backend_pid) / "stat", lambda text: parse_proc_pid_stat(text, clock_ticks))
-            if backend_pid is not None
-            else None
+        for name, sampled_pid in (("backend", backend_pid), ("proxy", proxy_pid)):
+            sample[f"{name}_usec"] = (
+                read_parsed(PROC / str(sampled_pid) / "stat", lambda text: parse_proc_pid_stat(text, clock_ticks))
+                if sampled_pid is not None
+                else None
+            )  # type: ignore[assignment]
+        sample["proxy_rss_kib"] = (
+            read_parsed(PROC / str(proxy_pid) / "status", parse_vm_rss_kib) if proxy_pid is not None else None
         )  # type: ignore[assignment]
         if k in window:
             host.append(read_parsed(PROC / "stat", parse_proc_stat_cpus))
@@ -1336,8 +2025,16 @@ def cpu_summary(record: dict[str, object], warmup_s: int, duration_s: int) -> di
         "client_user_percent": window_cpu_percent(samples, "client_user_usec", start, end),
         "client_system_percent": window_cpu_percent(samples, "client_system_usec", start, end),
         "backend_percent": window_cpu_percent(samples, "backend_usec", start, end),
+        "proxy_percent": window_cpu_percent(samples, "proxy_usec", start, end),
+        "proxy_rss_max_kib": window_max(samples, "proxy_rss_kib", start, end),
         "host_cpu_busy_percent": record.get("host_cpu_busy_percent"),
     }
+
+
+def window_max(samples: Sequence[dict[str, float]], key: str, start_s: float, end_s: float) -> float | None:
+    """The largest value of ``key`` among the samples in ``[start_s, end_s]``; None if there is none."""
+    values = [s[key] for s in samples if start_s <= s["k"] <= end_s and s.get(key) is not None]
+    return max(values) if values else None
 
 
 def gzip_and_summarize(raw: Path, warmup_s: int, duration_s: int) -> tuple[Path, CsvSummary]:
@@ -1379,15 +2076,20 @@ def run_step(
     image: str,
     client_cpus: Sequence[int],
     backend_pid: int | None = None,
+    proxy_pid: int | None = None,
+    proxy: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Runs one client step; its output, stderr and step.json go to ``steps/<name>``.
 
     ``image`` is what ``docker run`` is given for ``spec.client``: a digest
-    reference or a local image id (``LockedImage.run_reference``). While the
-    client runs, its CPU and the backend's are sampled (``sample_step``);
-    once it is done, its output is read: oha's csv is gzipped and counted,
-    wrk2's percentiles are parsed into step.json. Then the client-headroom
-    checks of PLAN.md §6 decide whether the step is valid. A failed check
+    reference or a local image id (``LockedImage.run_reference``).
+    ``base_url`` is the target's (the backend, or the proxy in front of it),
+    ``proxy`` the proxy's identity for step.json (``Target.step_record``).
+    While the client runs, its CPU, the backend's and the proxy's are sampled
+    (``sample_step``); once it is done, its output is read: oha's csv is
+    gzipped and counted, wrk2's percentiles are parsed into step.json. Then
+    the client-headroom and correctness checks of PLAN.md §6 (and in a smoke
+    step, a zero shortfall) decide whether the step is valid. A failed check
     marks the step invalid in step.json and returns normally: it never
     aborts the run.
     """
@@ -1407,7 +2109,10 @@ def run_step(
     stderr_path = step_dir / f"{tool}.stderr"
     meta: dict[str, object] = {
         "index": index,
+        "mode": "smoke" if spec.smoke else "measurement",
+        "usable_for_measurement": not spec.smoke,
         "proxy": spec.proxy,
+        "proxy_identity": proxy,
         "client_name": client.name,
         "client_tool": tool,
         "image": image,
@@ -1443,7 +2148,9 @@ def run_step(
                 command, f"{client.name} step {name}", stdin=subprocess.DEVNULL, stdout=out, stderr=err
             )
         deadline = time.monotonic() + spec.duration_s + STEP_GRACE_S
-        sampled = sample_step(proc, container, backend_pid, spec.warmup_s, spec.duration_s, deadline)
+        sampled = sample_step(
+            proc, container, backend_pid, spec.warmup_s, spec.duration_s, deadline, proxy_pid=proxy_pid
+        )
         meta["loadavg_end"] = loadavg()
         if not wait_exit(proc, deadline - time.monotonic()):
             raise BenchError(f"{client.name} still running {STEP_GRACE_S} s after its {spec.duration_s} s")
@@ -1456,6 +2163,7 @@ def run_step(
             packed, summary = gzip_and_summarize(raw_output, spec.warmup_s, spec.duration_s)
             meta["csv"] = packed.name
             requests = request_accounting(summary, spec.rate, spec.warmup_s, spec.duration_s)
+            correctness = correctness_check(requests, BACKEND_BODY_BYTES[spec.path])
         else:
             parsed = parse_wrk2_output(raw_output.read_text(errors="replace"))
             requests = wrk2_accounting(parsed, spec.rate, spec.connections, threads, spec.duration_s)
@@ -1465,6 +2173,7 @@ def run_step(
                 "connections_opened": wrk2_connections(spec.connections, threads),
                 **parsed,
             }
+            correctness = wrk2_correctness_check(requests)
         cpu = cpu_summary(sampled, spec.warmup_s, spec.duration_s)
         checks = client_checks(
             spec.rate,
@@ -1472,6 +2181,11 @@ def run_step(
             cpu["client_percent"],  # type: ignore[arg-type]
             len(client_cpus),
         )
+        checks["correctness"] = correctness
+        if tool == "wrk2":
+            checks["wrk2_percentiles"] = wrk2_percentiles_check(parsed)
+        if spec.smoke:
+            checks["shortfall"] = shortfall_check(requests["shortfall"])  # type: ignore[arg-type]
         valid, failed = validity(checks)
         meta.update(
             client={k: v for k, v in sampled.items() if k not in ("samples", "host_cpu_busy_percent")},
@@ -1490,7 +2204,8 @@ def run_step(
             )
         print(
             f"step {name}: achieved {requests['achieved_rate']:.1f} req/s of {spec.rate},"
-            f" client CPU {cpu['client_percent']}%, backend CPU {cpu['backend_percent']}%: {verdict}",
+            f" client CPU {cpu['client_percent']}%, backend CPU {cpu['backend_percent']}%,"
+            f" proxy CPU {cpu['proxy_percent']}%: {verdict}",
             flush=True,
         )
     except BaseException as err:
@@ -1601,6 +2316,76 @@ def backend_binary(recorder: Recorder, given: Path | None) -> tuple[Path, dict[s
     return binary, info
 
 
+# A release build of Sōzu from scratch takes about 6 minutes on the test bed.
+BUILD_TIMEOUT_S = 3600
+
+
+def sozu_binary(recorder: Recorder, given: Path | None, git: dict[str, object]) -> tuple[Path, dict[str, object]]:
+    """Sōzu's release binary: the given one, or a build of this branch (PLAN.md §2).
+
+    The build is ``cargo build -p sozu --release --locked`` at the
+    repository root, with the default features and the toolchain of
+    ``rust-toolchain``, so it is the working tree at ``git``'s SHA (plus its
+    uncommitted changes, if dirty). The binary's ``--version`` names the
+    commit it was built from either way.
+    """
+    info: dict[str, object] = {}
+    if given is None:
+        build = ["cargo", "build", "-p", "sozu", "--release", "--locked"]
+        print(f"building Sōzu: {shlex.join(build)}", flush=True)
+        recorder.output(build, "build sozu", REPO_ROOT, timeout=BUILD_TIMEOUT_S)
+        info.update(
+            build=build,
+            rustc=recorder.output(["rustc", "--version"], "rustc version", REPO_ROOT).strip(),
+            git_sha=git["sha"],
+            git_dirty=git["dirty"],
+        )
+        binary = SOZU_BIN
+    else:
+        binary = given.resolve()
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise BenchError(f"Sōzu binary {binary} is missing or not executable")
+    version = recorder.output([str(binary), "--version"], "sozu version").strip().splitlines()
+    info.update(
+        path=str(binary),
+        sha256=sha256_file(binary),
+        version=version[0] if version else None,
+        features=version[1] if len(version) > 1 else None,
+        built_here=given is None,
+    )
+    return binary, info
+
+
+def proxy_identities(
+    recorder: Recorder, names: Sequence[str], images: dict[str, LockedImage], sozu_bin: Path | None,
+    git: dict[str, object],
+) -> tuple[dict[str, dict[str, object]], Path | None]:
+    """run.json's record of each proxy, and Sōzu's binary if it runs.
+
+    Before any timed step: the image is pulled or checked, Sōzu is built,
+    and each config template is rendered once with placeholder values, so
+    that a broken template stops the run before the baseline's steps.
+    """
+    identities: dict[str, dict[str, object]] = {}
+    sozu_path = None
+    for name in names:
+        proxy = PROXIES[name]
+        identity: dict[str, object] = {"kind": proxy.kind}
+        if proxy.config is not None:
+            template = CONFIGS_DIR / proxy.config
+            render_config(template.read_text(), proxy_config_values(name, "127.0.0.1:1", "127.0.0.1:2", "/s"),
+                          proxy.config)  # fmt: skip
+            identity["config_template"] = {"path": str(template.relative_to(HERE)), "sha256": sha256_file(template)}
+        if proxy.image is not None:
+            if proxy.image not in images:
+                raise BenchError(f"images.lock has no {proxy.image} image")
+            identity["image"] = resolve_image(recorder, images[proxy.image])
+        if name == "sozu":
+            sozu_path, identity["binary"] = sozu_binary(recorder, sozu_bin, git)
+        identities[name] = identity
+    return identities, sozu_path
+
+
 def inspect_image(recorder: Recorder, ref: str) -> dict[str, object]:
     """``docker image inspect`` of one image; BenchError if it is not present."""
     out = recorder.output(["docker", "image", "inspect", "--format", "{{json .}}", ref], "inspect image")
@@ -1684,30 +2469,59 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
 
     parser = argparse.ArgumentParser(
         prog="run.py",
-        description="Latency benchmark runner (PLAN.md). Milestones 2-4: baseline steps with the client checks.",
-    )
-    parser.add_argument("--proxy", choices=("baseline",), default="baseline",
-                        help="target of the step; only the direct-to-backend baseline exists yet")
+        description="Latency benchmark runner (PLAN.md). Milestones 2-5: steps against the backend (baseline),"
+                    " Sōzu or HAProxy, with the client and correctness checks, and the smoke test.",
+    )  # fmt: skip
+    parser.add_argument("--proxy", choices=tuple(PROXIES), nargs="+", default=[DEFAULT_PROXY],
+                        help=f"what the client targets, default {DEFAULT_PROXY} (the backend directly); several run"
+                             " one block of steps each, on a fresh start of the proxy, in the order given, rotated"
+                             " by one per repetition")
+    parser.add_argument("--smoke", action="store_true",
+                        help=f"the smoke test: for the baseline and each --proxy, one {SMOKE_DURATION_S} s step per"
+                             f" endpoint at {SMOKE_RATE} req/s, every response checked for status 200 and its size"
+                             " and the shortfall for zero. A functional check, allowed on any CPU governor, never a"
+                             " measurement; exits with 1 if a step fails")
     parser.add_argument("--client", choices=tuple(CLIENTS), nargs="+", default=[DEFAULT_CLIENT],
                         help=f"load generator(s), default {DEFAULT_CLIENT}; several run one step each at every"
                              " rate, in the order given, rotated by one per repetition")
     parser.add_argument("--repetitions", type=positive, default=1,
-                        help="passes over all the rates, default 1")
-    parser.add_argument("--rate", type=positive, nargs="+", required=True,
+                        help="passes over all the proxies and rates, default 1")
+    parser.add_argument("--rate", type=positive, nargs="+",
                         help="target requests per second (oha -q, wrk2 -R); several values run one step"
-                             " each, in order")
+                             f" each, in order. Required, except with --smoke ({SMOKE_RATE} there)")
     parser.add_argument("--connections", type=positive, default=64, help="connections (oha -c), default 64")
-    parser.add_argument("--path", choices=BACKEND_PATHS, default="/1kib",
-                        help="backend endpoint, default /1kib")
-    parser.add_argument("--duration", type=positive, default=STEP_DURATION_S,
-                        help=f"step length in seconds, default {STEP_DURATION_S} (PLAN.md §4)")
-    parser.add_argument("--warmup", type=int, default=STEP_WARMUP_S,
-                        help=f"seconds at the start of a step that are not measured, default {STEP_WARMUP_S}")
+    parser.add_argument("--path", choices=BACKEND_PATHS,
+                        help=f"backend endpoint, default {DEFAULT_PATH}; --smoke runs every one")
+    parser.add_argument("--duration", type=positive,
+                        help=f"step length in seconds, default {STEP_DURATION_S} (PLAN.md §4), {SMOKE_DURATION_S}"
+                             " with --smoke")
+    parser.add_argument("--warmup", type=int,
+                        help=f"seconds at the start of a step that are not measured, default {STEP_WARMUP_S},"
+                             f" {SMOKE_WARMUP_S} with --smoke")
     parser.add_argument("--backend-bin", type=Path, help="use this backend binary instead of building it")
+    parser.add_argument("--sozu-bin", type=Path,
+                        help="use this Sōzu binary instead of building this branch"
+                             " (cargo build -p sozu --release --locked)")
     parser.add_argument("--results-dir", type=Path, default=RESULTS_DIR, help="default: results/ here")
     parser.add_argument("--dry-run", action="store_true",
                         help="check the test bed and print the CPU allocation, then exit")
     args = parser.parse_args(argv)
+    if args.rate is None:
+        if not args.smoke:
+            parser.error("--rate is required, except with --smoke")
+        args.rate = [SMOKE_RATE]
+    if args.duration is None:
+        args.duration = SMOKE_DURATION_S if args.smoke else STEP_DURATION_S
+    if args.warmup is None:
+        args.warmup = SMOKE_WARMUP_S if args.smoke else STEP_WARMUP_S
+    if args.smoke:
+        if args.path is not None:
+            parser.error("--smoke runs every endpoint: --path does not apply")
+        if any(CLIENTS[name].tool != "oha" for name in args.client):
+            parser.error("--smoke checks the status and size of every response, which only oha's csv has:"
+                         " use oha or oha-prealloc")
+    elif args.path is None:
+        args.path = DEFAULT_PATH
     if not 0 <= args.warmup < args.duration:
         parser.error(f"--warmup must be at least 0 and below --duration ({args.duration} s)")
     if any(CLIENTS[name].tool == "wrk2" for name in args.client):
@@ -1731,11 +2545,44 @@ def on_signal(signum: int, _frame: object) -> None:
     raise Interrupted(signal.Signals(signum).name)
 
 
+def make_target(
+    recorder: Recorder,
+    proxy_name: str,
+    identity: dict[str, object],
+    backend_address: tuple[str, int],
+    run_dir: Path,
+    repetition: int,
+    allocation: Allocation,
+    sozu_path: Path | None,
+) -> Target:
+    """The target of one block of steps; a proxy gets a fresh start in ``proxies/r<rep>-<name>/``."""
+    proxy = PROXIES[proxy_name]
+    if proxy.kind == "none":
+        return Target(proxy, identity, backend_address, None)
+    instance = f"proxies/r{repetition}-{proxy_name}"
+    args = (recorder, proxy, identity, backend_address, run_dir, instance, allocation.proxy)
+    if proxy.kind == "native":
+        assert proxy.name == "sozu" and sozu_path is not None
+        return SozuTarget(*args, binary=sozu_path, os_cpus=allocation.os)
+    image: dict[str, object] = identity["image"]  # type: ignore[assignment]
+    container = f"latency-{proxy_name}-{run_dir.name}-r{repetition}"
+    return ContainerTarget(*args, image=str(image["run"]), container=container)
+
+
+def smoke_verdict(steps: Sequence[tuple[str, dict[str, object]]]) -> dict[str, object]:
+    """The smoke test passes when it ran steps and every one of them is valid."""
+    failed = {name: meta["invalid_reasons"] for name, meta in steps if not meta.get("valid")}
+    return {"passed": bool(steps) and not failed, "steps": len(steps), "failed": failed}
+
+
 def main(argv: Sequence[str]) -> int:
     args = parse_args(argv)
+    proxies = smoke_proxies(args.proxy) if args.smoke else list(args.proxy)
+    paths = BACKEND_PATHS if args.smoke else (args.path,)
     specs = plan_steps(
-        args.rate, args.client, args.repetitions, args.proxy, args.path, args.connections, args.duration, args.warmup
-    )
+        args.rate, args.client, args.repetitions, proxies, paths, args.connections, args.duration, args.warmup,
+        smoke=args.smoke,
+    )  # fmt: skip
     for signum in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, on_signal)
     recorder = Recorder()
@@ -1754,8 +2601,9 @@ def main(argv: Sequence[str]) -> int:
     print("cpus:", ", ".join(f"{k} {v}" for k, v in allocation.as_dict().items()))
     governor: dict[str, str] = frequency["governor"]  # type: ignore[assignment]
     print(f"governor: {'; '.join(f'{g} on {cpus}' for g, cpus in governor.items())}; boost: {boost.state}")
+    not_usable = measurement_blockers(problems, governor, args.smoke)
     if problems:
-        raise BenchError("CPU governor must be 'performance' on every CPU:\n  " + "\n  ".join(problems))
+        print(f"warning: {not_usable[-1]}; allowed for the smoke test only")
     if boost.state != "off":
         print(f"warning: boost is {boost.state}; PLAN.md §3 wants it the same for every run, ideally off")
     if args.dry_run:
@@ -1770,8 +2618,8 @@ def main(argv: Sequence[str]) -> int:
     docker_server = recorder.output(
         ["docker", "version", "--format", "{{.Server.Version}}"], "docker version"
     )
-    # Every client's image is pulled or checked against its pin before the
-    # first timed step.
+    # Every image is pulled or checked against its pin, and Sōzu built,
+    # before the first timed step.
     clients: dict[str, dict[str, object]] = {}
     for name in args.client:
         client = CLIENTS[name]
@@ -1782,6 +2630,7 @@ def main(argv: Sequence[str]) -> int:
             "extra_args": list(client.extra_args),
             "image": resolve_image(recorder, images[client.image]),
         }
+    proxy_records, sozu_path = proxy_identities(recorder, proxies, images, args.sozu_bin, git)
     binary, backend_info = backend_binary(recorder, args.backend_bin)
 
     started = utc_now()
@@ -1790,6 +2639,9 @@ def main(argv: Sequence[str]) -> int:
     run: dict[str, object] = {
         "run_id": run_dir.name,
         "status": "running",
+        "mode": "smoke" if args.smoke else "measurement",
+        "usable_for_measurement": not not_usable,
+        "not_usable_reasons": not_usable,
         "started": isotime(started),
         "runner_argv": sys.orig_argv,
         "python_executable": sys.executable,
@@ -1806,6 +2658,8 @@ def main(argv: Sequence[str]) -> int:
         "cpus": allocation.as_dict(),
         "backend": backend_info,
         "clients": clients,
+        "proxies": proxy_records,
+        "proxy_instances": [],
         "repetitions": args.repetitions,
         "steps": [],
         "commands": recorder.commands,
@@ -1814,25 +2668,40 @@ def main(argv: Sequence[str]) -> int:
     print(f"results: {run_dir}", flush=True)
 
     steps: list[str] = run["steps"]  # type: ignore[assignment]
+    instances: list[dict[str, object]] = run["proxy_instances"]  # type: ignore[assignment]
+    done: list[tuple[str, dict[str, object]]] = []
     backend = Backend(recorder, binary, allocation.backend, run_dir / "backend.log")
     try:
         with backend:
             assert backend.address is not None and backend.proc is not None
-            backend_info["address"] = "%s:%d" % backend.address
-            # Later milestones put a proxy between the client and the
-            # backend here; the baseline targets the backend directly.
-            base_url = "http://%s:%d" % backend.address
-            for index, spec in enumerate(specs, 1):
-                name = step_dir_name(index, spec.proxy, spec.path, spec.connections, spec.rate, spec.client)
-                steps.append(f"steps/{name}")
-                image: dict[str, object] = clients[spec.client]["image"]  # type: ignore[assignment]
-                run_step(
-                    recorder, run_dir, name, index, spec, base_url, str(image["run"]), allocation.client,
-                    backend_pid=backend.proc.pid,
-                )
-                backend.check_alive()
-                write_json(run_dir / "run.json", run)
+            backend_info["address"] = format_address(backend.address)
+            index = 0
+            for (repetition, proxy_name), block in itertools.groupby(specs, key=lambda s: (s.repetition, s.proxy)):
+                target = make_target(
+                    recorder, proxy_name, proxy_records[proxy_name], backend.address, run_dir, repetition,
+                    allocation, sozu_path,
+                )  # fmt: skip
+                instances.append(target.info)
+                with target:
+                    print(f"{proxy_name}: routing at {target.base_url}", flush=True)
+                    write_json(run_dir / "run.json", run)
+                    for spec in block:
+                        index += 1
+                        name = step_dir_name(index, spec.proxy, spec.path, spec.connections, spec.rate, spec.client)
+                        steps.append(f"steps/{name}")
+                        image: dict[str, object] = clients[spec.client]["image"]  # type: ignore[assignment]
+                        meta = run_step(
+                            recorder, run_dir, name, index, spec, target.base_url, str(image["run"]),
+                            allocation.client, backend_pid=backend.proc.pid, proxy_pid=target.cpu_pid,
+                            proxy=target.step_record(),
+                        )  # fmt: skip
+                        done.append((name, meta))
+                        backend.check_alive()
+                        target.check_alive()
+                        write_json(run_dir / "run.json", run)
         run["status"] = "completed"
+        if args.smoke:
+            run["smoke"] = smoke_verdict(done)
     except BaseException as err:
         run["status"] = "interrupted" if isinstance(err, (KeyboardInterrupt, Interrupted)) else "failed"
         run["error"] = str(err) or type(err).__name__
@@ -1842,6 +2711,14 @@ def main(argv: Sequence[str]) -> int:
         run["finished"] = isotime(utc_now())
         write_json(run_dir / "run.json", run)
         print(f"run {run['status']}: {run_dir}", flush=True)
+    if args.smoke:
+        verdict: dict[str, object] = run["smoke"]  # type: ignore[assignment]
+        failed: dict[str, list[str]] = verdict["failed"]  # type: ignore[assignment]
+        print(f"smoke test {'PASSED' if verdict['passed'] else 'FAILED'}: {verdict['steps']} steps,"
+              f" {len(failed)} failed (not a measurement)")  # fmt: skip
+        for name, reasons in failed.items():
+            print(f"  {name}: {', '.join(reasons)}")
+        return 0 if verdict["passed"] else 1
     return 0
 
 

@@ -8,9 +8,11 @@ import datetime
 import gzip
 import hashlib
 import io
+import itertools
 import json
 import os
 import resource
+import shlex
 import signal
 import stat
 import subprocess
@@ -18,6 +20,7 @@ import sys
 import tempfile
 import textwrap
 import time
+import tomllib
 import unittest
 from pathlib import Path
 from typing import Sequence
@@ -334,8 +337,13 @@ class ParsersTest(unittest.TestCase):
         dockerfile = (run.HERE / images["wrk2"].build["dockerfile"]).read_text()
         self.assertIn(images["wrk2"].build["source"].rsplit("@", 1)[1], dockerfile)
         self.assertIn(images["wrk2"].build["base"].split("@", 1)[1], dockerfile)
-        # Every client has its image pinned.
+        # Every client and every containerized proxy has its image pinned.
         self.assertLessEqual({client.image for client in run.CLIENTS.values()}, set(images))
+        proxy_images = {proxy.image for proxy in run.PROXIES.values() if proxy.image}
+        self.assertEqual(proxy_images, {"haproxy"})
+        self.assertLessEqual(proxy_images, set(images))
+        self.assertRegex(images["haproxy"].reference, r"^docker\.io/library/haproxy:3\.4\.\d+@sha256:[0-9a-f]{64}$")
+        self.assertIsNone(images["haproxy"].image_id)
 
     def test_cpu_model(self):
         cpuinfo = "processor\t: 0\nmodel name\t: AMD Ryzen 7 5800X3D 8-Core Processor\nmodel name\t: other\n"
@@ -467,8 +475,22 @@ class CpuAccountingTest(unittest.TestCase):
         ], "host_cpu_busy_percent": {"4": 99.0}}
         self.assertEqual(run.cpu_summary(record, 10, 70), {
             "window_s": [10, 69], "client_percent": 200.0, "client_user_percent": 100.0,
-            "client_system_percent": 100.0, "backend_percent": None, "host_cpu_busy_percent": {"4": 99.0},
+            "client_system_percent": 100.0, "backend_percent": None, "proxy_percent": None,
+            "proxy_rss_max_kib": None, "host_cpu_busy_percent": {"4": 99.0},
         })
+        # The proxy's CPU like the backend's; its largest RSS within the window only.
+        record["samples"][0].update(proxy_usec=0, proxy_rss_kib=900)
+        record["samples"][1].update(proxy_usec=29_500_000, proxy_rss_kib=1200)
+        record["samples"].append({"k": 70, "t": 70.0, "proxy_rss_kib": 5000})
+        summary = run.cpu_summary(record, 10, 70)
+        self.assertEqual((summary["proxy_percent"], summary["proxy_rss_max_kib"]), (50.0, 1200))
+
+    def test_window_max(self):
+        samples = [{"k": 0, "x": 9}, {"k": 1, "x": None}, {"k": 2, "x": 3}, {"k": 3}, {"k": 4, "x": 7}]
+        self.assertEqual(run.window_max(samples, "x", 1, 3), 3)
+        self.assertEqual(run.window_max(samples, "x", 1, 4), 7)
+        self.assertIsNone(run.window_max(samples, "x", 1, 1))
+        self.assertIsNone(run.window_max([], "x", 0, 10))
 
 
 def csv_text(starts: list[float], status: str = "200", size: str = "1024") -> bytes:
@@ -688,7 +710,6 @@ class Wrk2OutputTest(unittest.TestCase):
             wrk2_output(drop=("requests in",)): "no 'requests in' or 'Requests/sec' line",
             wrk2_output(drop=("Requests/sec",)): "no 'requests in' or 'Requests/sec' line",
             WRK2_OUTPUT[:WRK2_OUTPUT.index("#[Mean    =        0.895")]: "no #\\[Mean",
-            wrk2_output(drop=(" 99.900%    3.83ms",)): "has no p99.9",
             wrk2_output(replace={"Recorded Latency": "Other"}): "unexpected wrk2 latency distribution 'Other'",
             wrk2_output(replace={"Uncorrected Latency": "Recorded Latency"}): "two 'Recorded Latency",
             wrk2_output(replace={"   0.88ms": "   0.88xs"}): "unexpected wrk2 time '0.88xs'",
@@ -789,6 +810,25 @@ class SampleStepTest(unittest.TestCase):
         self.assertIsNone(record["host_cpu_busy_percent"])  # the window was never reached
         self.assertIsNotNone(record["samples"][0]["backend_usec"])
 
+    def test_proxy_is_sampled_apart_from_the_backend(self):
+        client = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(30)"])
+        self.addCleanup(client.wait)
+        self.addCleanup(client.kill)
+        with tempfile.TemporaryDirectory() as cgroups, \
+                mock.patch.object(run, "CGROUP_ROOT", Path(cgroups)), \
+                mock.patch.object(run, "container_pid", return_value=client.pid):
+            # The proxy alone (this process), then the backend alone: each is
+            # read from its own pid, never from the other's.
+            proxy_only = run.sample_step(client, "c", None, 0, 2, time.monotonic() + 0.5, proxy_pid=os.getpid())
+            backend_only = run.sample_step(client, "c", os.getpid(), 0, 2, time.monotonic() + 0.5)
+        (sample,) = proxy_only["samples"]
+        self.assertIsNone(sample["backend_usec"])
+        self.assertIsNotNone(sample["proxy_usec"])
+        self.assertGreater(sample["proxy_rss_kib"], 0)
+        (sample,) = backend_only["samples"]
+        self.assertIsNotNone(sample["backend_usec"])
+        self.assertEqual((sample["proxy_usec"], sample["proxy_rss_kib"]), (None, None))
+
     def test_host_busy_covers_the_window_not_the_warmup(self):
         # warm-up 1 s, duration 3 s: the window is [1, 2] s after the start.
         self.assertEqual(run.cpu_window(1, 3), (1, 2))
@@ -834,7 +874,7 @@ class SampleStepTest(unittest.TestCase):
                 record = run.sample_step(proc, "c", None, 0, 2, time.monotonic() + 0.5)
         self.assertEqual(record["samples"], [{"k": 0, "t": record["samples"][0]["t"], "client_usage_usec": None,
                                              "client_user_usec": None, "client_system_usec": None,
-                                             "backend_usec": None}])
+                                             "backend_usec": None, "proxy_usec": None, "proxy_rss_kib": None}])
         self.assertEqual(record["client_cgroup"], str(stat))
 
     def test_read_parsed(self):
@@ -933,7 +973,7 @@ class CommandsTest(unittest.TestCase):
         self.assertEqual(run.rotated([], 2), [])
 
     def test_plan_steps(self):
-        specs = run.plan_steps([10, 20], ["oha", "oha-prealloc", "wrk2"], 3, "baseline", "/1kib", 64, 70, 10)
+        specs = run.plan_steps([10, 20], ["oha", "oha-prealloc", "wrk2"], 3, ["baseline"], ["/1kib"], 64, 70, 10)
         self.assertEqual(
             [(s.repetition, s.rate, s.client) for s in specs],
             [(1, 10, "oha"), (1, 10, "oha-prealloc"), (1, 10, "wrk2"),
@@ -945,10 +985,37 @@ class CommandsTest(unittest.TestCase):
         )
         self.assertEqual(specs[0], run.StepSpec("baseline", "/1kib", 64, 10, 70, warmup_s=10, client="oha"))
         # The default: one oha step per rate, as before milestone 4.
-        self.assertEqual(run.plan_steps([5, 5], ["oha"], 1, "baseline", "/0b", 16, 20, 0),
+        self.assertEqual(run.plan_steps([5, 5], ["oha"], 1, ["baseline"], ["/0b"], 16, 20, 0),
                          [run.StepSpec("baseline", "/0b", 16, 5, 20, warmup_s=0)] * 2)
         with self.assertRaisesRegex(BenchError, "a client is listed twice: oha wrk2 oha"):
-            run.plan_steps([1], ["oha", "wrk2", "oha"], 1, "baseline", "/0b", 16, 20, 0)
+            run.plan_steps([1], ["oha", "wrk2", "oha"], 1, ["baseline"], ["/0b"], 16, 20, 0)
+        with self.assertRaisesRegex(BenchError, "a proxy is listed twice: sozu baseline sozu"):
+            run.plan_steps([1], ["oha"], 1, ["sozu", "baseline", "sozu"], ["/0b"], 16, 20, 0)
+
+    def test_plan_steps_with_proxies_and_paths(self):
+        # A block of steps per proxy, rotated per repetition like the
+        # clients; in a block, every path, then every rate, then the clients.
+        specs = run.plan_steps([10, 20], ["oha", "wrk2"], 2, ["baseline", "sozu", "haproxy"], ["/0b", "/1mib"],
+                               64, 70, 10)
+        blocks = [key for key, _ in itertools.groupby(specs, key=lambda s: (s.repetition, s.proxy))]
+        self.assertEqual(blocks, [(1, "baseline"), (1, "sozu"), (1, "haproxy"),
+                                  (2, "sozu"), (2, "haproxy"), (2, "baseline")])
+        self.assertEqual([(s.path, s.rate, s.client) for s in specs[:8]], [
+            ("/0b", 10, "oha"), ("/0b", 10, "wrk2"), ("/0b", 20, "oha"), ("/0b", 20, "wrk2"),
+            ("/1mib", 10, "oha"), ("/1mib", 10, "wrk2"), ("/1mib", 20, "oha"), ("/1mib", 20, "wrk2")])
+        self.assertEqual([s.client for s in specs[24:26]], ["wrk2", "oha"])
+        self.assertEqual(len(specs), 2 * 3 * 2 * 2 * 2)
+        self.assertFalse(any(s.smoke for s in specs))
+        smoke = run.plan_steps([100], ["oha"], 1, run.smoke_proxies(["haproxy"]), run.BACKEND_PATHS, 64, 5, 0,
+                               smoke=True)
+        self.assertEqual([(s.proxy, s.path) for s in smoke],
+                         [(proxy, path) for proxy in ("baseline", "haproxy") for path in run.BACKEND_PATHS])
+        self.assertTrue(all(s.smoke and (s.rate, s.duration_s, s.warmup_s) == (100, 5, 0) for s in smoke))
+
+    def test_smoke_proxies(self):
+        self.assertEqual(run.smoke_proxies(["baseline"]), ["baseline"])
+        self.assertEqual(run.smoke_proxies(["haproxy", "sozu"]), ["baseline", "haproxy", "sozu"])
+        self.assertEqual(run.smoke_proxies(["sozu", "baseline", "sozu"]), ["baseline", "sozu"])
 
     def test_docker_run(self):
         self.assertEqual(
@@ -958,6 +1025,34 @@ class CommandsTest(unittest.TestCase):
         )
         # Enough descriptors for S2's largest step (PLAN.md §4).
         self.assertGreater(run.NOFILE_REQUIRED, 16_384)
+        # A proxy: more descriptors, and its config mounted read-only.
+        self.assertEqual(
+            run.docker_run_command("h@sha256:y", [1], "p", ["-db"], nofile=65536,
+                                   mounts=[(Path("/r/h.cfg"), "/etc/h.cfg")]),
+            "docker run --rm --name p --log-driver none --network host --cpuset-cpus 1 --ulimit nofile=65536:65536"
+            " --mount type=bind,source=/r/h.cfg,target=/etc/h.cfg,readonly h@sha256:y -db".split(),
+        )
+        # Two descriptors per client connection, for S2's largest step.
+        self.assertGreaterEqual(run.PROXY_NOFILE, 2 * run.PROXY_MAX_CONNECTIONS)
+        self.assertGreater(run.PROXY_MAX_CONNECTIONS, 16_384)
+
+    def test_proxy_commands(self):
+        # Sōzu's main process on the OS CPUs; its worker is moved afterwards.
+        self.assertEqual(run.sozu_command(Path("/s"), Path("/r/sozu.toml"), [0, 7, 8, 15]),
+                         "taskset -c 0,7,8,15 /s start --config /r/sozu.toml".split())
+        # HAProxy without its master process: a path, not `haproxy`, past the entrypoint.
+        self.assertEqual(run.haproxy_args(), ["/usr/local/sbin/haproxy", "-db", "-f", run.HAPROXY_CONFIG_PATH])
+
+    def test_proxies(self):
+        self.assertEqual(run.DEFAULT_PROXY, "baseline")
+        self.assertEqual({name: (p.kind, p.config, p.image) for name, p in run.PROXIES.items()}, {
+            "baseline": ("none", None, None),
+            "sozu": ("native", "sozu.toml", None),
+            "haproxy": ("container", "haproxy.cfg", "haproxy"),
+        })
+        for proxy in run.PROXIES.values():
+            if proxy.config:
+                self.assertTrue((run.CONFIGS_DIR / proxy.config).is_file(), proxy.config)
 
     def test_backend(self):
         self.assertEqual(
@@ -981,7 +1076,7 @@ class CommandsTest(unittest.TestCase):
     def test_parse_args(self):
         args = run.parse_args(["--rate", "20000"])
         self.assertEqual((args.proxy, args.rate, args.connections, args.path, args.duration, args.warmup),
-                         ("baseline", [20000], 64, "/1kib", 70, 10))
+                         (["baseline"], [20000], 64, "/1kib", 70, 10))
         self.assertEqual((args.client, args.repetitions), (["oha"], 1))
         args = run.parse_args(["--rate", "1000", "2000", "--duration", "20", "--warmup", "0"])
         self.assertEqual((args.rate, args.duration, args.warmup), ([1000, 2000], 20, 0))
@@ -994,8 +1089,23 @@ class CommandsTest(unittest.TestCase):
         self.assertEqual(args.warmup, 11)
         # Without wrk2, any warm-up below the duration goes.
         self.assertEqual(run.parse_args(["--rate", "1", "--client", "oha", "--warmup", "20"]).warmup, 20)
+        args = run.parse_args(["--rate", "1", "--proxy", "sozu", "haproxy", "--sozu-bin", "/s"])
+        self.assertEqual((args.proxy, args.sozu_bin, args.smoke), (["sozu", "haproxy"], Path("/s"), False))
+        # The smoke test: every endpoint, a low rate and short steps, measured from the start.
+        args = run.parse_args(["--smoke", "--proxy", "sozu", "haproxy"])
+        self.assertEqual((args.smoke, args.rate, args.duration, args.warmup, args.path, args.proxy),
+                         (True, [run.SMOKE_RATE], run.SMOKE_DURATION_S, run.SMOKE_WARMUP_S, None,
+                          ["sozu", "haproxy"]))
+        self.assertEqual((run.SMOKE_RATE, run.SMOKE_DURATION_S, run.SMOKE_WARMUP_S), (100, 5, 0))
+        args = run.parse_args(["--smoke", "--rate", "50", "--duration", "3", "--warmup", "1",
+                               "--client", "oha-prealloc"])
+        self.assertEqual((args.rate, args.duration, args.warmup, args.client), ([50], 3, 1, ["oha-prealloc"]))
         bads = (
-            ["--rate", "0"], [], ["--rate"], ["--rate", "1", "--proxy", "sozu"], ["--rate", "1", "--path", "/x"],
+            ["--rate", "0"], [], ["--rate"], ["--rate", "1", "--path", "/x"], ["--rate", "1", "--proxy", "nginx"],
+            ["--smoke", "--path", "/1kib"],  # the smoke test runs every endpoint
+            ["--smoke", "--client", "wrk2"],  # no row per response to check
+            ["--smoke", "--duration", "5", "--warmup", "5"],
+            ["--rate", "1", "--proxy"],
             ["--rate", "1", "--duration", "10"],  # no measured window after the 10 s warm-up
             ["--rate", "1", "--duration", "5", "--warmup", "5"],
             ["--rate", "1", "--warmup", "-1"],
@@ -1011,6 +1121,255 @@ class CommandsTest(unittest.TestCase):
             for bad in bads:
                 with self.subTest(argv=bad), self.assertRaises(SystemExit):
                     run.parse_args(bad)
+
+
+class ConfigTest(unittest.TestCase):
+    def test_render_config(self):
+        self.assertEqual(run.render_config("a ${x} b $${y} ${x}", {"x": "1"}, "t"), "a 1 b ${y} 1")
+        cases = {
+            ("${x} ${y}", ("x",)): "t: no value for y",
+            ("${x}", ("x", "z")): "t: no placeholder for z",
+            ("cost: 5$ ${x}", ("x",)): "t: a '\\$' that is not a \\$\\{placeholder\\}",
+        }
+        for (text, names), message in cases.items():
+            with self.subTest(text=text), self.assertRaisesRegex(BenchError, message):
+                run.render_config(text, {name: "v" for name in names}, "t")
+
+    def test_proxy_config_values(self):
+        self.assertEqual(run.proxy_config_values("haproxy", "127.0.0.1:1", "127.0.0.1:2"),
+                         {"listen_address": "127.0.0.1:1", "backend_address": "127.0.0.1:2",
+                          "max_connections": "20000"})
+        self.assertEqual(run.proxy_config_values("sozu", "l", "b", "/t/sozu.sock"),
+                         {"listen_address": "l", "backend_address": "b", "max_connections": "20000",
+                          "command_socket": "/t/sozu.sock", "max_buffers": "40000"})
+        with self.assertRaisesRegex(BenchError, "Sōzu's config needs a command socket"):
+            run.proxy_config_values("sozu", "l", "b")
+
+    def render(self, name: str) -> str:
+        values = run.proxy_config_values(name, "127.0.0.1:8080", "127.0.0.1:9090", "/tmp/x/sozu.sock")
+        return run.render_config((run.CONFIGS_DIR / run.PROXIES[name].config).read_text(), values, name)
+
+    def test_sozu_config_follows_plan_section_3(self):
+        config = tomllib.loads(self.render("sozu"))
+        self.assertEqual(config["command_socket"], "/tmp/x/sozu.sock")
+        self.assertEqual((config["worker_count"], config["worker_automatic_restart"],
+                          config["handle_process_affinity"]), (1, False, False))
+        # Access logs off: a successful request is logged at info.
+        self.assertEqual(config["log_level"], "warn")
+        self.assertNotIn("access_logs_target", config)
+        self.assertGreater(config["max_connections"], 16_384)
+        self.assertGreaterEqual(config["max_buffers"], 2 * config["max_connections"])
+        self.assertGreaterEqual(config["buffer_size"], 16_393)  # CLAUDE.md: HTTP/2's minimum
+        self.assertEqual((config["front_timeout"], config["back_timeout"], config["connect_timeout"],
+                          config["request_timeout"]), (60, 30, 3, 10))
+        (listener,) = config["listeners"]
+        self.assertEqual(listener, {"protocol": "http", "address": "127.0.0.1:8080",
+                                    "forwarded_headers": "x_forwarded"})
+        (cluster,) = config["clusters"].values()
+        self.assertEqual(cluster["frontends"], [{"address": "127.0.0.1:8080", "hostname": "127.0.0.1"}])
+        self.assertEqual([b["address"] for b in cluster["backends"]], ["127.0.0.1:9090"])
+
+    def test_haproxy_config_follows_plan_section_3(self):
+        lines = [line.strip() for line in self.render("haproxy").splitlines()
+                 if line.strip() and not line.strip().startswith("#")]
+        for expected in ("nbthread 1", "mode http", "option http-keep-alive", "http-reuse safe",
+                         "bind 127.0.0.1:8080", "server backend 127.0.0.1:9090", "option forwardfor",
+                         "timeout connect 3s", "timeout client 60s", "timeout server 30s",
+                         "timeout http-request 10s", "timeout http-keep-alive 60s"):
+            self.assertIn(expected, lines)
+        self.assertEqual(lines.count("maxconn 20000"), 2)  # global and defaults
+        # Logging off: no log line anywhere.
+        self.assertFalse([line for line in lines if line.split()[0] == "log" or "log global" in line])
+        # http-request rules are refused in an unnamed defaults section.
+        self.assertLess(lines.index("frontend latency"), lines.index("option forwardfor"))
+
+
+class ChecksTest(unittest.TestCase):
+    def requests(self, status: dict[str, int], sizes: dict[str, int]) -> dict:
+        return {"rows": sum(status.values()), "status_all": status, "bytes_all": sizes}
+
+    def test_correctness(self):
+        check = run.correctness_check(self.requests({"200": 10}, {"1024": 10}), 1024)
+        self.assertEqual(check["value"], {"rows": 10, "wrong_status": 0, "wrong_size": 0})
+        self.assertEqual(check["limit"], {"status": 200, "bytes": 1024})
+        self.assertTrue(check["passed"])
+        for status, sizes, expected, wrong in (
+            ({"200": 9, "502": 1}, {"1024": 10}, 1024, (1, 0)),
+            ({"200": 10}, {"1024": 9, "0": 1}, 1024, (0, 1)),
+            ({"200": 10}, {"1024": 10}, 0, (0, 10)),
+            ({"503": 2}, {"0": 2}, 0, (2, 0)),
+        ):
+            with self.subTest(status=status, sizes=sizes):
+                check = run.correctness_check(self.requests(status, sizes), expected)
+                self.assertEqual((check["value"]["wrong_status"], check["value"]["wrong_size"]), wrong)
+                self.assertFalse(check["passed"])
+        # No row at all is not a correctness failure: the rate checks catch it.
+        self.assertTrue(run.correctness_check(self.requests({}, {}), 0)["passed"])
+
+    def test_correctness_counts_every_row_of_the_csv(self):
+        # A wrong answer in the warm-up or after the window still fails.
+        data = csv_text([1.0], "200", "1") + csv_text([20.0, 75.0], "200", "1024")[len(run.OHA_CSV_HEADER) + 1:]
+        summary = run.summarize_csv([data], 10, 70)
+        self.assertEqual((summary.status_all, summary.bytes_all), ({"200": 3}, {"1": 1, "1024": 2}))
+        self.assertEqual(summary.bytes, {"1024": 1})
+        requests = run.request_accounting(summary, 1, 10, 70)
+        self.assertEqual((requests["status_all"], requests["bytes_all"]), ({"200": 3}, {"1": 1, "1024": 2}))
+        check = run.correctness_check(requests, 1024)
+        self.assertEqual((check["value"], check["passed"]), ({"rows": 3, "wrong_status": 0, "wrong_size": 1}, False))
+
+    def test_wrk2_correctness(self):
+        self.assertTrue(run.wrk2_correctness_check({"non_2xx_or_3xx": 0})["passed"])
+        check = run.wrk2_correctness_check({"non_2xx_or_3xx": 3})
+        self.assertEqual((check["value"], check["passed"]), ({"non_2xx_or_3xx": 3}, False))
+
+    def test_wrk2_percentiles(self):
+        parsed = run.parse_wrk2_output(WRK2_OUTPUT)
+        self.assertEqual(run.wrk2_percentiles_check(parsed)["passed"], True)
+        parsed = run.parse_wrk2_output(wrk2_output(drop=(" 50.000%    0.88ms", " 99.000%  696.00us")))
+        check = run.wrk2_percentiles_check(parsed)
+        self.assertEqual((check["value"], check["passed"]), (["latency p50", "uncorrected_latency p99"], False))
+        parsed["uncorrected_latency"] = None  # run without -U
+        self.assertEqual(run.wrk2_percentiles_check(parsed)["value"], ["latency p50"])
+
+    def test_shortfall(self):
+        self.assertTrue(run.shortfall_check(0)["passed"])
+        self.assertFalse(run.shortfall_check(1)["passed"])
+        # More rows than scheduled is not "every request came back" either.
+        self.assertFalse(run.shortfall_check(-1)["passed"])
+
+    def test_measurement_blockers(self):
+        governor = {"powersave": "0-15"}
+        problems = ["cpu0: governor 'powersave', expected 'performance'"]
+        self.assertEqual(run.measurement_blockers([], {"performance": "0-15"}, smoke=False), [])
+        with self.assertRaisesRegex(BenchError, "CPU governor must be 'performance' on every CPU:\n  cpu0"):
+            run.measurement_blockers(problems, governor, smoke=False)
+        # The smoke test runs on any governor, and is never a measurement.
+        self.assertEqual(run.measurement_blockers([], {"performance": "0-15"}, smoke=True),
+                         ["smoke test: a functional check at a low rate, not a measurement"])
+        self.assertEqual(run.measurement_blockers(problems, governor, smoke=True),
+                         ["smoke test: a functional check at a low rate, not a measurement",
+                          "CPU governor not 'performance' everywhere: powersave on 0-15"])
+
+    def test_smoke_verdict(self):
+        self.assertEqual(run.smoke_verdict([("a", {"valid": True}), ("b", {"valid": True})]),
+                         {"passed": True, "steps": 2, "failed": {}})
+        self.assertEqual(run.smoke_verdict([("a", {"valid": True}), ("b", {"valid": False,
+                                                                          "invalid_reasons": ["shortfall"]})]),
+                         {"passed": False, "steps": 2, "failed": {"b": ["shortfall"]}})
+        self.assertFalse(run.smoke_verdict([])["passed"])
+
+
+class Wrk2SecondsTest(unittest.TestCase):
+    # wrk2 at 150,000 req/s (milestone 4, run 20261117T215644Z-3a8702e0):
+    # times in seconds are padded with a trailing space.
+    SECONDS = textwrap.dedent("""\
+          Latency Distribution (HdrHistogram - Recorded Latency)
+         50.000%    1.19s 
+         75.000%    3.10s 
+         90.000%    4.42s 
+         99.000%    6.84s 
+         99.900%    7.43s 
+         99.990%    7.61s 
+         99.999%    7.72s 
+        100.000%    7.73s 
+
+          Detailed Percentile spectrum:
+               Value   Percentile   TotalCount 1/(1-Percentile)
+
+               0.020     0.000000            2         1.00
+            1192.959     0.500000      4229263         2.00 
+        #[Mean    =     1694.000, StdDeviation   =     1830.000]
+        #[Max     =     7729.000, Total count    =      8458000]
+        """)
+
+    def test_seconds_with_a_trailing_space(self):
+        distribution = run.parse_wrk2_distribution(self.SECONDS.splitlines()[1:])
+        self.assertEqual(distribution["missing_percentiles"], [])
+        self.assertEqual(run.latency_summary(distribution),
+                         {"p50": 1190.0, "p90": 4420.0, "p99": 6840.0, "p99.9": 7430.0, "p99.99": 7610.0,
+                          "max": 7729.0})
+        self.assertEqual(distribution["spectrum"][-1], [1192.959, 0.5, 4229263])
+
+    def test_missing_percentiles_are_listed_not_raised(self):
+        lines = [line for line in self.SECONDS.splitlines()[1:] if "50.000%" not in line and "100.000%" not in line]
+        distribution = run.parse_wrk2_distribution(lines)
+        self.assertEqual(distribution["missing_percentiles"], ["p50", "p100"])
+        self.assertIsNone(run.latency_summary(distribution)["p50"])
+
+
+class ProcTest(unittest.TestCase):
+    def test_parse_proc_pid_identity(self):
+        rest = " ".join(["0"] * 40)
+        self.assertEqual(run.parse_proc_pid_identity(f"12 (a) b (c)) S 7 12 12 {rest}"), ("S", 7, 12))
+        self.assertEqual(run.parse_proc_pid_identity(Path("/proc/self/stat").read_text())[1], os.getppid())
+        for bad in ("", "1 (x) S", "1 (x) S y 2"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(BenchError, "unexpected /proc/<pid>/stat"):
+                run.parse_proc_pid_identity(bad)
+
+    def test_parse_vm_rss_kib(self):
+        self.assertEqual(run.parse_vm_rss_kib("Name:\tx\nVmRSS:\t   15284 kB\nThreads:\t1\n"), 15284)
+        self.assertGreater(run.parse_vm_rss_kib(Path("/proc/self/status").read_text()), 0)
+        with self.assertRaisesRegex(BenchError, "no VmRSS"):
+            run.parse_vm_rss_kib("Name:\tkthread\n")
+
+    def test_children_and_identity(self):
+        child = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(30)"])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        self.assertIn(child.pid, run.child_pids(os.getpid()))
+        self.assertTrue(run.is_running(run.proc_identity(child.pid)))
+        self.assertEqual(run.thread_ids(child.pid), [child.pid])
+        self.assertEqual(run.affinity(child.pid), run.format_cpu_list(sorted(os.sched_getaffinity(0))))
+        child.kill()
+        time.sleep(0.2)
+        # A zombie (not reaped yet) is no longer a running child.
+        self.assertEqual(run.proc_identity(child.pid)[0], "Z")
+        self.assertFalse(run.is_running(run.proc_identity(child.pid)))
+        self.assertNotIn(child.pid, run.child_pids(os.getpid()))
+        child.wait()
+        self.assertIsNone(run.proc_identity(child.pid))
+        self.assertFalse(run.is_running(None))
+        self.assertEqual(run.thread_ids(child.pid), [])
+        self.assertIsNone(run.affinity(None))
+        self.assertIsNone(run.affinity(child.pid))  # gone
+
+    def test_pin_threads(self):
+        with mock.patch.object(run, "thread_ids", side_effect=[[5, 6], [5, 6, 7], [5, 6, 7]]), \
+                mock.patch.object(run.os, "sched_setaffinity") as setaffinity:
+            # A thread started while the others were moved is moved too.
+            self.assertEqual(run.pin_threads(5, (1,)), [5, 6, 7])
+        self.assertEqual([c.args for c in setaffinity.call_args_list], [(5, (1,)), (6, (1,)), (7, (1,))])
+        with mock.patch.object(run, "thread_ids", return_value=[]), \
+                self.assertRaisesRegex(BenchError, "process 5 is gone"):
+            run.pin_threads(5, (1,))
+        with mock.patch.object(run, "thread_ids", side_effect=[[n] for n in range(100)]), \
+                mock.patch.object(run.os, "sched_setaffinity"), \
+                self.assertRaisesRegex(BenchError, "keeps starting threads"):
+            run.pin_threads(5, (1,))
+        # A thread that exits before it is moved is skipped.
+        with mock.patch.object(run, "thread_ids", side_effect=[[5, 6], [5]]), \
+                mock.patch.object(run.os, "sched_setaffinity", side_effect=[None, ProcessLookupError]):
+            self.assertEqual(run.pin_threads(5, (1,)), [5])
+
+    def test_wait_gone(self):
+        child = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(30)"],
+                                 start_new_session=True)
+        self.addCleanup(child.wait)
+        self.assertEqual(run.proc_identity(child.pid)[2], child.pid)
+        # Of another group: never signalled, and taken for gone (a reused pid).
+        self.assertTrue(run.wait_gone(child.pid, child.pid + 1, 1))
+        self.assertIsNone(child.poll())
+        # Still there after the timeout: killed.
+        self.assertFalse(run.wait_gone(child.pid, child.pid, 0.2))
+        self.assertEqual(child.wait(5), -signal.SIGKILL)
+        self.assertTrue(run.wait_gone(child.pid, child.pid, 1))
+
+    def test_log_tail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "x.log"
+            self.assertEqual(run.log_tail(path), "")
+            path.write_text("a" * 10 + "\nend\n")
+            self.assertEqual(run.log_tail(path, 5), "a\nend")
 
 
 class SignalsTest(unittest.TestCase):
@@ -1059,21 +1418,84 @@ def write_script(path: Path, body: str) -> Path:
     return path
 
 
+# The backend's endpoints, as run.BACKEND_BODY_BYTES, with an HTTP/1.1
+# server; "-wrong" answers /1mib one byte short.
 FAKE_BACKEND = """\
-import socket, sys, time
+import http.server, sys, time
 mode = sys.argv[0].rsplit("-", 1)[-1]
 if mode == "crash":
     print("cannot listen", file=sys.stderr)
     sys.exit(1)
 if mode == "silent":
     time.sleep(60)
-server = socket.create_server(("127.0.0.1", 0))
-print(f"listening on 127.0.0.1:{server.getsockname()[1]}", flush=True)
+SIZES = {"/0b": 0, "/1kib": 1024, "/100kib": 102400, "/1mib": 1048576 - (mode == "wrong")}
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def do_GET(self):
+        size = SIZES.get(self.path)
+        self.send_response(404 if size is None else 200)
+        self.send_header("Content-Length", str(size or 0))
+        self.end_headers()
+        self.wfile.write(b"x" * (size or 0))
+    def log_message(self, *args):
+        pass
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+print(f"listening on 127.0.0.1:{server.server_address[1]}", flush=True)
 if mode == "dies":
     time.sleep(0.2)
     sys.exit(3)
+server.serve_forever()
+"""
+
+# A proxy: `FAKE_FORWARDER <listen IP:PORT> <backend IP:PORT>` forwards GETs.
+FAKE_FORWARDER = """\
+import http.client, http.server, sys
+listen_host, listen_port = sys.argv[1].rsplit(":", 1)
+backend_host, backend_port = sys.argv[2].rsplit(":", 1)
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def do_GET(self):
+        upstream = http.client.HTTPConnection(backend_host, int(backend_port), timeout=5)
+        upstream.request("GET", self.path)
+        response = upstream.getresponse()
+        body = response.read()
+        upstream.close()
+        self.send_response(response.status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+http.server.ThreadingHTTPServer((listen_host, int(listen_port)), Handler).serve_forever()
+"""
+
+# Sōzu's main process: reads the rendered config and forks one "worker", the
+# forwarder. FAKE_SOZU_MODE "crash" exits at once, "no-worker" starts none.
+# SIGTERM stops the worker, then the main process; in "orphan" mode it kills
+# the main process alone.
+FAKE_SOZU = """\
+import os, signal, subprocess, sys, time, tomllib
+if sys.argv[1:] == ["--version"]:
+    sys.exit(print("sozu 9.9.9 (fake bench/http-latency)\\n+jemallocator +crypto-ring"))
+assert sys.argv[1:3] == ["start", "--config"], sys.argv
+with open(sys.argv[3], "rb") as f:
+    config = tomllib.load(f)
+mode = os.environ.get("FAKE_SOZU_MODE", "ok")
+if mode == "crash":
+    sys.exit(print("cannot load the config", flush=True) or 1)
+if mode == "no-worker":
+    time.sleep(60)
+(cluster,) = config["clusters"].values()
+worker = subprocess.Popen([sys.executable, "-I", os.environ["FAKE_FORWARDER"], config["listeners"][0]["address"],
+                           cluster["backends"][0]["address"]])
+def stop(*_):
+    worker.terminate()
+    worker.wait()
+    sys.exit(0)
+if mode != "orphan":
+    signal.signal(signal.SIGTERM, stop)
 while True:
-    server.accept()[0].close()
+    signal.pause()
 """
 
 
@@ -1159,13 +1581,16 @@ if sys.argv[1] == "inspect":  # polled; not logged, to keep the log readable
         sys.exit(f"No such object: {sys.argv[-1]}")
 with open(log, "a") as f:
     f.write(" ".join(sys.argv[1:]) + "\\n")
-if sys.argv[1] == "rm":
+if sys.argv[1] in ("rm", "stop"):  # rm -f kills, stop terminates
     try:
         with open(f"{log}.{sys.argv[-1]}.pid") as f:
             pid = int(f.read())
     except FileNotFoundError:
         sys.exit(f"No such container: {sys.argv[-1]}")
-    os.kill(pid, signal.SIGKILL)
+    try:
+        os.kill(pid, signal.SIGKILL if sys.argv[1] == "rm" else signal.SIGTERM)
+    except ProcessLookupError:
+        pass
     os.remove(f"{log}.{sys.argv[-1]}.pid")
     with open(log, "a") as f:
         f.write(f"removed {sys.argv[-1]}\\n")
@@ -1182,6 +1607,19 @@ if sys.argv[1:3] == ["image", "inspect"]:
 if sys.argv[1] == "pull":
     os.remove(log + ".absent")
     sys.exit(0)
+if "/usr/local/sbin/haproxy" in sys.argv:  # HAProxy: the forwarder, as the container's process
+    if os.environ["FAKE_DOCKER_MODE"] == "fail":
+        sys.exit(print("docker: Error response from daemon: no such image", file=sys.stderr) or 125)
+    name = sys.argv[sys.argv.index("--name") + 1]
+    mount = sys.argv[sys.argv.index("--mount") + 1]
+    source = dict(field.partition("=")[::2] for field in mount.split(","))["source"]
+    with open(source) as f:
+        lines = [line.split() for line in f if line.strip() and not line.lstrip().startswith("#")]
+    bind = next(line[1] for line in lines if line[0] == "bind")
+    server = next(line[2] for line in lines if line[0] == "server")
+    with open(f"{log}.{name}.pid", "w") as f:
+        f.write(str(os.getpid()))
+    os.execv(sys.executable, [sys.executable, "-I", os.environ["FAKE_FORWARDER"], bind, server])
 mode = os.environ["FAKE_DOCKER_MODE"]
 if mode == "fail":
     print("connection refused", file=sys.stderr)
@@ -1214,9 +1652,13 @@ if "-R" in sys.argv:  # wrk2: its report, from FAKE_WRK2_OUTPUT
     with open(os.environ["FAKE_WRK2_OUTPUT"]) as f:
         sys.stdout.write(f.read())
     sys.exit(0)
+# The body size of the URL's endpoint, one byte off for FAKE_DOCKER_WRONG_PATH.
+path = "/" + sys.argv[-1].rsplit("/", 1)[-1]
+size = {"/0b": 0, "/1kib": 1024, "/100kib": 102400, "/1mib": 1048576}[path]
+size += path == os.environ.get("FAKE_DOCKER_WRONG_PATH")
 print("request-start,DNS,DNS+dialup,Response-delay,request-duration,bytes,status")
 for start in os.environ.get("FAKE_DOCKER_STARTS", "0.001").split(","):
-    print(f"{start},0,0.0001,0.0002,0.0003,1024,200")
+    print(f"{start},0,0.0001,0.0002,0.0003,{size},200")
 """
 
 
@@ -1239,6 +1681,8 @@ class FakeToolsTest(unittest.TestCase):
         bindir.mkdir()
         write_script(bindir / "docker", FAKE_DOCKER)
         write_script(bindir / "taskset", FAKE_TASKSET)
+        self.sozu = write_script(self.dir / "sozu", FAKE_SOZU)
+        forwarder = write_script(self.dir / "forwarder", FAKE_FORWARDER)
         self.log = self.dir / "docker.log"
         # The fake client runs in this process's cgroup; its cpu.stat is
         # faked under a private cgroup root.
@@ -1252,6 +1696,7 @@ class FakeToolsTest(unittest.TestCase):
                 "FAKE_DOCKER_LOG": str(self.log),
                 "FAKE_DOCKER_MODE": "ok",
                 "FAKE_CPU_STAT": str(self.cpu_stat),
+                "FAKE_FORWARDER": str(forwarder),
             }),
             mock.patch.object(run, "CGROUP_ROOT", cgroup_root),
         ):
@@ -1414,7 +1859,24 @@ class RunStepTest(FakeToolsTest):
                          ([0.105, 2.0], 97892, 299014))
         self.assertAlmostEqual(requests["achieved_rate"], 97892 / 1.895)
         self.assertAlmostEqual(meta["cpu"]["client_percent"], 100, delta=15)
-        self.assertEqual((meta["valid"], meta["invalid_reasons"]), (True, []))
+        # The fixture's 3 responses over 399 are the only failure.
+        self.assertEqual(meta["checks"]["correctness"]["value"], {"non_2xx_or_3xx": 3})
+        self.assertTrue(meta["checks"]["wrk2_percentiles"]["passed"])
+        self.assertEqual((meta["valid"], meta["invalid_reasons"]), (False, ["correctness"]))
+
+    def test_wrk2_step_without_a_p50_is_invalid_and_the_run_goes_on(self):
+        # Milestone 4 at 150,000 req/s: a distribution without a p50 failed the
+        # whole run. Now it marks the step invalid, with why.
+        spec = dataclasses.replace(self.MEASURED, client="wrk2", rate=50000)
+        text = wrk2_output(drop=(" 50.000%    0.88ms",), replace={"Non-2xx or 3xx responses: 3": ""})
+        with mock.patch.object(run, "WRK2_CALIBRATE_DELAY_MS", 0):
+            meta = self.run_step("ok", spec, FAKE_DOCKER_RUN_S="1.4", FAKE_CPU_RATE="1",
+                                 FAKE_WRK2_OUTPUT=self.wrk2_fixture(text))
+        self.assertEqual(meta["status"], "completed")
+        self.assertIsNone(meta["wrk2"]["latency_ms"]["p50"])
+        self.assertEqual(meta["wrk2"]["latency_ms"]["p99"], 1.96)
+        self.assertEqual(meta["checks"]["wrk2_percentiles"]["value"], ["latency p50"])
+        self.assertEqual((meta["valid"], meta["invalid_reasons"]), (False, ["wrk2_percentiles"]))
 
     def test_wrk2_step_with_a_cut_output_fails_and_keeps_it(self):
         spec = dataclasses.replace(self.MEASURED, client="wrk2")
@@ -1520,6 +1982,269 @@ class RunStepTest(FakeToolsTest):
 
 
 
+class TargetTest(FakeToolsTest):
+    """The baseline and the proxies' lifecycles, with a fake backend, Sōzu and docker."""
+
+    def setUp(self):
+        super().setUp()
+        # The proxy on this process's first CPU, Sōzu's main process on all
+        # of them, so that a worker left on the OS CPUs shows.
+        self.os_cpus = sorted(os.sched_getaffinity(0))
+        self.cpus = self.os_cpus[:1]
+        self.run_dir = self.dir / "run"
+        self.run_dir.mkdir()
+        self.backend = self.start_backend("ok")
+
+    def start_backend(self, mode: str) -> run.Backend:
+        binary = write_script(self.dir / f"backend-{mode}", FAKE_BACKEND)
+        backend = run.Backend(run.Recorder(), binary, self.cpus, self.dir / f"backend-{mode}.log")
+        backend.__enter__()
+        self.addCleanup(backend.stop)
+        return backend
+
+    def identity(self, name: str) -> dict:
+        template = run.CONFIGS_DIR / run.PROXIES[name].config
+        identity = {"kind": run.PROXIES[name].kind,
+                    "config_template": {"path": f"configs/{template.name}", "sha256": run.sha256_file(template)}}
+        if name == "sozu":
+            identity["binary"] = {"path": str(self.sozu), "sha256": "ab", "version": "sozu 9.9.9", "extra": 1}
+        else:
+            identity["image"] = {"reference": "h@sha256:x", "id": "sha256:id", "run": "h@sha256:x"}
+        return identity
+
+    def sozu_target(self) -> run.SozuTarget:
+        return run.SozuTarget(run.Recorder(), run.PROXIES["sozu"], self.identity("sozu"), self.backend.address,
+                              self.run_dir, "proxies/r1-sozu", self.cpus, binary=self.sozu,
+                              os_cpus=self.os_cpus)
+
+    def haproxy_target(self, repetition: int = 1) -> run.ContainerTarget:
+        return run.ContainerTarget(run.Recorder(), run.PROXIES["haproxy"], self.identity("haproxy"),
+                                   self.backend.address, self.run_dir, f"proxies/r{repetition}-haproxy", self.cpus,
+                                   image="h@sha256:x", container=f"latency-haproxy-test-r{repetition}")
+
+    ROUTES = {path: [200, size] for path, size in run.BACKEND_BODY_BYTES.items()}
+
+    def test_baseline_is_the_backend(self):
+        target = run.Target(run.PROXIES["baseline"], {"kind": "none"}, self.backend.address, None)
+        with target:
+            self.assertEqual(target.base_url, "http://%s:%d" % self.backend.address)
+            self.assertEqual(target.info["routes"], self.ROUTES)
+            target.check_alive()
+        self.assertEqual(target.step_record(), {"name": "baseline", "kind": "none", "instance": None,
+                                                "address": "%s:%d" % self.backend.address, "cpus": None,
+                                                "pid": None})
+
+    def test_wait_routable_checks_every_size(self):
+        wrong = self.start_backend("wrong")
+        with self.assertRaisesRegex(BenchError, "nothing routes at 127.0.0.1:\\d+ after 0.2 s: GET /1mib: status"
+                                                " 200 and 1048575 B, expected 200 and 1048576 B$"):
+            run.wait_routable(wrong.address, lambda: None, timeout=0.2)
+        routes, problems = run.route_problems(("127.0.0.1", run.free_port("127.0.0.1")))
+        self.assertEqual((routes, len(problems)), ({}, 4))
+        self.assertIn("Connection refused", problems[0])
+
+    def test_wait_routable_stops_when_its_target_dies(self):
+        def dead():
+            raise BenchError("it died")
+
+        with self.assertRaisesRegex(BenchError, "it died"):
+            run.wait_routable(self.backend.address, dead)
+
+    def test_sozu(self):
+        if self.os_cpus == self.cpus:
+            self.skipTest("needs two CPUs to tell the proxy CPU from the OS CPUs")
+        target = self.sozu_target()
+        with target:
+            info = target.info
+            master, worker = info["main_pid"], info["worker_pid"]
+            # The worker is the main process's child, and what is sampled.
+            self.assertEqual(run.child_pids(master), [worker])
+            self.assertEqual(target.cpu_pid, worker)
+            # The fake taskset pins nothing, so the main process keeps this
+            # process's CPUs, the OS CPUs here; every thread of the worker
+            # was moved to the proxy CPU, and to it alone.
+            self.assertEqual(info["affinity"], {"main": run.format_cpu_list(self.os_cpus),
+                                                "worker": run.format_cpu_list(self.cpus)})
+            self.assertEqual(info["worker_threads"], run.thread_ids(worker))
+            for tid in info["worker_threads"]:
+                self.assertEqual(sorted(os.sched_getaffinity(tid)), self.cpus)
+            self.assertEqual(info["routes"], self.ROUTES)
+            self.assertEqual(info["command"], run.sozu_command(self.sozu, self.run_dir / "proxies/r1-sozu/sozu.toml",
+                                                               self.os_cpus))
+            # The rendered config, in the run directory, with its hash.
+            config = self.run_dir / "proxies/r1-sozu/sozu.toml"
+            self.assertEqual(info["config"], {"path": "proxies/r1-sozu/sozu.toml", "sha256": run.sha256_file(config),
+                                              "template": "configs/sozu.toml",
+                                              "template_sha256": run.sha256_file(run.CONFIGS_DIR / "sozu.toml")})
+            rendered = tomllib.loads(config.read_text())
+            self.assertEqual(rendered["listeners"][0]["address"], info["address"])
+            self.assertEqual(rendered["clusters"]["backend"]["backends"][0]["address"],
+                             "%s:%d" % self.backend.address)
+            socket_dir = Path(info["command_socket"]).parent
+            self.assertEqual(rendered["command_socket"], info["command_socket"])
+            self.assertTrue(socket_dir.is_dir())
+            self.assertFalse(socket_dir.is_relative_to(run.REPO_ROOT))
+            target.check_alive()
+            record = target.step_record()
+            self.assertEqual(record["binary"], {"path": str(self.sozu), "sha256": "ab", "version": "sozu 9.9.9"})
+            self.assertEqual((record["pid"], record["cpus"], record["config"]),
+                             (worker, run.format_cpu_list(self.cpus), info["config"]))
+        self.assertEqual((info["exit_status"], info["worker_stopped"]), (0, True))
+        self.assertFalse(socket_dir.exists())
+        self.assertIsNone(run.proc_identity(worker))
+        target.stop()  # idempotent
+        self.assertEqual(info["exit_status"], 0)
+
+    def test_sozu_worker_death_is_reported(self):
+        with self.sozu_target() as target:
+            os.kill(target.worker_pid, signal.SIGKILL)
+            time.sleep(0.3)
+            with self.assertRaisesRegex(BenchError, f"sozu worker {target.worker_pid} is gone"):
+                target.check_alive()
+
+    def test_sozu_main_process_death_is_reported(self):
+        with self.sozu_target() as target:
+            target.proc.kill()
+            target.proc.wait(5)
+            with self.assertRaisesRegex(BenchError, "sozu main process exited during the run \\(status -9\\)"):
+                target.check_alive()
+
+    def test_sozu_with_two_workers_is_refused(self):
+        os.environ["FAKE_SOZU_MODE"] = "orphan"  # SIGTERM leaves the worker running
+        target = self.sozu_target()
+        real_child_pids, calls = run.child_pids, []
+
+        def child_pids(parent):
+            # Two workers once the real one runs, then the real ones: the stop must reap it.
+            calls.append(parent)
+            if len(calls) > 1:
+                return real_child_pids(parent)
+            deadline = time.monotonic() + 10
+            while not real_child_pids(parent) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            return [7, 8]
+
+        with mock.patch.object(run, "child_pids", side_effect=child_pids), \
+                self.assertRaisesRegex(BenchError, "sozu started 2 workers \\(\\[7, 8\\]\\), configs/sozu.toml asks"
+                                                   " for one"):
+            target.__enter__()
+        # Stopped, and its worker with it, though wait_worker never returned it.
+        self.assertEqual(target.info["exit_status"], -signal.SIGTERM)
+        self.assertNotIn("worker_stopped", target.info)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.forwarders(), [])
+
+    def forwarders(self) -> list[int]:
+        """The fake workers still running (``FAKE_FORWARDER`` processes), wherever they were reparented."""
+        forwarder = os.fsencode(os.environ["FAKE_FORWARDER"])
+        running = []
+        for entry in Path("/proc").iterdir():
+            with contextlib.suppress(OSError):
+                if entry.name.isdigit() and forwarder in (entry / "cmdline").read_bytes() \
+                        and run.is_running(run.proc_identity(int(entry.name))):
+                    running.append(int(entry.name))
+        return running
+
+    def test_sozu_that_cannot_start(self):
+        os.environ["FAKE_SOZU_MODE"] = "crash"
+        target = self.sozu_target()
+        with self.assertRaisesRegex(BenchError, "sozu exited with status 1: cannot load the config"):
+            target.__enter__()
+        self.assertEqual(target.info["exit_status"], 1)
+        self.assertFalse(Path(target.info["command_socket"]).parent.exists())
+
+    def test_sozu_without_a_worker_is_stopped(self):
+        os.environ["FAKE_SOZU_MODE"] = "no-worker"
+        target = self.sozu_target()
+        with mock.patch.object(run, "PROXY_READY_TIMEOUT_S", 0.3), \
+                self.assertRaisesRegex(BenchError, "sozu started no worker in 0.3 s"):
+            target.__enter__()
+        self.assertEqual(target.info["exit_status"], -signal.SIGTERM)
+
+    def test_interrupt_while_waiting_for_routes_stops_sozu(self):
+        target = self.sozu_target()
+        with mock.patch.object(run, "route_problems", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            target.__enter__()
+        self.assertEqual((target.info["exit_status"], target.info["worker_stopped"]), (0, True))
+
+    def test_sozu_socket_path_too_long(self):
+        long_dir = self.dir / ("d" * 120)
+        long_dir.mkdir()
+        with mock.patch.object(run.tempfile, "mkdtemp", return_value=str(long_dir)), \
+                self.assertRaisesRegex(BenchError, "too long for a unix socket: set TMPDIR"):
+            self.sozu_target().__enter__()
+        self.assertFalse(long_dir.exists())
+
+    def test_haproxy_container(self):
+        target = self.haproxy_target()
+        with target:
+            pid = target.cpu_pid
+            self.assertEqual(self.left_containers(), ["latency-haproxy-test-r1"])
+            self.assertEqual(target.info["routes"], self.ROUTES)
+            command = target.info["command"]
+            config = self.run_dir / "proxies/r1-haproxy/haproxy.cfg"
+            self.assertEqual(command, run.docker_run_command(
+                "h@sha256:x", self.cpus, "latency-haproxy-test-r1", run.haproxy_args(), nofile=run.PROXY_NOFILE,
+                mounts=[(config.resolve(), run.HAPROXY_CONFIG_PATH)]))
+            # Readable by the container's own user.
+            self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o644)
+            self.assertIn(f"bind {target.info['address']}", config.read_text())
+            self.assertEqual(target.info["config"]["sha256"], run.sha256_file(config))
+            target.check_alive()
+            self.assertEqual(target.step_record()["image"], {"reference": "h@sha256:x", "id": "sha256:id"})
+        # Stopped with `docker stop` (a soft stop for HAProxy), then gone.
+        self.assertIn("stop --time 10 latency-haproxy-test-r1", self.log.read_text())
+        self.assertEqual(target.info["exit_status"], -signal.SIGTERM)
+        self.assertEqual(self.left_containers(), [])
+        self.assertIsNone(run.proc_identity(pid))
+        target.stop()  # idempotent: no second `docker stop`
+        self.assertEqual(self.log.read_text().count("stop --time"), 1)
+
+    def test_haproxy_container_death_is_reported(self):
+        with self.haproxy_target() as target:
+            os.kill(target.cpu_pid, signal.SIGKILL)
+            target.proc.wait(5)
+            with self.assertRaisesRegex(BenchError, "haproxy container exited during the run \\(status -9\\)"):
+                target.check_alive()
+
+    def test_haproxy_container_that_vanishes_is_reported(self):
+        with self.haproxy_target() as target:
+            # Its process exits as the daemon forgets the container.
+            os.kill(target.cpu_pid, signal.SIGKILL)
+            with mock.patch.object(run, "container_pid", return_value=None), \
+                    self.assertRaisesRegex(BenchError, "haproxy container exited during the run \\(status -9\\)"):
+                target.check_alive()
+        with self.haproxy_target(2) as target:
+            # Another process in the container, the client still attached.
+            with mock.patch.object(run, "container_pid", return_value=1), \
+                    mock.patch.object(run, "PROXY_STOP_TIMEOUT_S", 0.2), \
+                    self.assertRaisesRegex(BenchError, f"container latency-haproxy-test-r2 no longer runs pid"
+                                                       f" {target.cpu_pid}"):
+                target.check_alive()
+        self.assertEqual(self.left_containers(), [])
+
+    def test_haproxy_container_that_never_runs(self):
+        os.environ["FAKE_DOCKER_MODE"] = "fail"
+        with self.assertRaisesRegex(BenchError, "haproxy container exited with status 125: docker: Error response"):
+            self.haproxy_target().__enter__()
+        os.environ["FAKE_DOCKER_MODE"] = "ok"
+        target = self.haproxy_target(2)
+        with mock.patch.object(run, "container_pid", return_value=None), \
+                mock.patch.object(run, "PROXY_READY_TIMEOUT_S", 0.3), \
+                self.assertRaisesRegex(BenchError, "haproxy container not running after 0.3 s"):
+            target.__enter__()
+        self.assertEqual(self.left_containers(), [])
+
+    def test_haproxy_that_cannot_start(self):
+        broken = write_script(self.dir / "broken", "import sys\nsys.exit(print('[ALERT] bad config') or 1)\n")
+        os.environ["FAKE_FORWARDER"] = str(broken)
+        target = self.haproxy_target()
+        with self.assertRaisesRegex(BenchError, "haproxy container exited .*status 1.*\\[ALERT\\] bad config"):
+            target.__enter__()
+        self.assertEqual(self.left_containers(), [])
+
+
 class MainChecksTest(unittest.TestCase):
     """The checks main() makes before it starts anything (``--dry-run``)."""
 
@@ -1561,6 +2286,19 @@ class MainChecksTest(unittest.TestCase):
         governors = {cpu: "performance" for cpu in range(15)}
         with self.assertRaisesRegex(BenchError, "cpu15: governor unreadable"):
             self.dry_run(governors, "0")
+
+    def test_smoke_runs_on_any_governor(self):
+        files = {f"cpu{cpu}/cpufreq/scaling_governor": "powersave" for cpu in range(16)}
+        fake_sysfs(self.sysfs, {**files, "cpufreq/boost": "1"})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(run.main(["--smoke", "--proxy", "sozu", "haproxy", "--dry-run"]), 0)
+        self.assertIn("governor: powersave on 0-15; boost: on", out.getvalue())
+        self.assertIn("warning: CPU governor not 'performance' everywhere: powersave on 0-15; allowed for the"
+                      " smoke test only", out.getvalue())
+        # A measurement still refuses.
+        with self.assertRaisesRegex(BenchError, "cpu0: governor 'powersave'"), contextlib.redirect_stdout(out):
+            run.main(["--rate", "1", "--proxy", "sozu", "--dry-run"])
 
     def test_missing_tool(self):
         run.shutil.which.side_effect = lambda tool: None if tool == "taskset" else "/usr/bin/true"
@@ -1631,6 +2369,58 @@ class EnvironmentTest(FakeToolsTest):
         with self.assertRaisesRegex(BenchError, "missing or not executable"):
             run.backend_binary(run.Recorder(), binary)
 
+    def test_given_sozu_binary(self):
+        path, info = run.sozu_binary(run.Recorder(), self.sozu, {"sha": "abc", "dirty": False})
+        self.assertEqual(path, self.sozu.resolve())
+        self.assertEqual(info, {"path": str(self.sozu.resolve()), "sha256": run.sha256_file(self.sozu),
+                                "version": "sozu 9.9.9 (fake bench/http-latency)",
+                                "features": "+jemallocator +crypto-ring", "built_here": False})
+        with self.assertRaisesRegex(BenchError, "Sōzu binary .*/nope is missing or not executable"):
+            run.sozu_binary(run.Recorder(), self.dir / "nope", {})
+
+    def test_sozu_is_built_from_this_branch(self):
+        bindir = self.dir / "bin"
+        write_script(bindir / "cargo", """\
+            import os, sys
+            with open(os.environ["FAKE_DOCKER_LOG"] + ".cargo", "w") as f:
+                f.write(os.getcwd() + " " + " ".join(sys.argv[1:]))
+            """)
+        write_script(bindir / "rustc", "print('rustc 1.93.1 (fake)')\n")
+        recorder = run.Recorder()
+        with mock.patch.object(run, "SOZU_BIN", self.sozu), contextlib.redirect_stdout(io.StringIO()):
+            path, info = run.sozu_binary(recorder, None, {"sha": "abc", "dirty": True})
+        self.assertEqual(Path(str(self.log) + ".cargo").read_text(),
+                         f"{run.REPO_ROOT} build -p sozu --release --locked")
+        self.assertEqual(path, self.sozu)
+        self.assertEqual({k: info[k] for k in ("build", "rustc", "git_sha", "git_dirty", "built_here", "version")},
+                         {"build": ["cargo", "build", "-p", "sozu", "--release", "--locked"],
+                          "rustc": "rustc 1.93.1 (fake)", "git_sha": "abc", "git_dirty": True, "built_here": True,
+                          "version": "sozu 9.9.9 (fake bench/http-latency)"})
+        self.assertEqual([c["purpose"] for c in recorder.commands], ["build sozu", "rustc version", "sozu version"])
+
+    def test_proxy_identities(self):
+        images = run.parse_images_lock(run.IMAGES_LOCK.read_text())
+        identities, sozu = run.proxy_identities(run.Recorder(), ["baseline", "sozu", "haproxy"], images, self.sozu,
+                                                {"sha": "abc", "dirty": False})
+        self.assertEqual(sozu, self.sozu.resolve())
+        self.assertEqual(identities["baseline"], {"kind": "none"})
+        self.assertEqual(identities["sozu"]["config_template"],
+                         {"path": "configs/sozu.toml", "sha256": run.sha256_file(run.CONFIGS_DIR / "sozu.toml")})
+        self.assertEqual(identities["sozu"]["binary"]["sha256"], run.sha256_file(self.sozu))
+        self.assertEqual(identities["haproxy"]["image"]["run"], images["haproxy"].reference)
+        self.assertEqual(identities["haproxy"]["config_template"]["path"], "configs/haproxy.cfg")
+        # Without Sōzu, nothing is built.
+        self.assertEqual(run.proxy_identities(run.Recorder(), ["baseline"], images, None, {})[1], None)
+        with self.assertRaisesRegex(BenchError, "images.lock has no haproxy image"):
+            run.proxy_identities(run.Recorder(), ["haproxy"], {}, None, {})
+        # A broken template stops the run before any step.
+        configs = self.dir / "configs"
+        configs.mkdir()
+        (configs / "haproxy.cfg").write_text("bind ${listen_address}\n")
+        with mock.patch.object(run, "CONFIGS_DIR", configs), \
+                self.assertRaisesRegex(BenchError, "haproxy.cfg: no placeholder for backend_address"):
+            run.proxy_identities(run.Recorder(), ["haproxy"], images, None, {})
+
     def test_git_state(self):
         recorder = run.Recorder()
         outputs = {"rev-parse HEAD": "abc\n", "rev-parse --abbrev-ref HEAD": "main\n", "status --porcelain": ""}
@@ -1672,10 +2462,11 @@ class MainRunTest(FakeToolsTest):
                 return LSCPU_5800X3D
             return real_output(recorder, argv, purpose, cwd, env)
 
+        self.setaffinity = mock.MagicMock()
         for patch in (
             mock.patch.object(run, "SYSFS_CPU", self.dir / "sys"),
             mock.patch.object(run.Recorder, "output", output),
-            mock.patch.object(run.os, "sched_setaffinity"),
+            mock.patch.object(run.os, "sched_setaffinity", self.setaffinity),
             mock.patch.object(run.resource, "setrlimit"),
             mock.patch.object(run, "STEP_GRACE_S", 5),
         ):
@@ -1686,13 +2477,169 @@ class MainRunTest(FakeToolsTest):
         return ["--rate", *(rates or ["20000"]), "--duration", "1", "--warmup", "0",
                 "--backend-bin", str(self.backend), "--results-dir", str(self.results), *extra]
 
-    def main(self, *rates: str, extra: Sequence[str] = ()) -> Path:
+    def main(self, *rates: str, extra: Sequence[str] = (), code: int = 0) -> Path:
         with contextlib.redirect_stdout(io.StringIO()):
             try:
-                self.assertEqual(run.main(self.argv(*rates, extra=extra)), 0)
+                self.assertEqual(run.main(self.argv(*rates, extra=extra)), code)
             finally:
                 (run_dir,) = self.results.iterdir()
         return run_dir
+
+    def test_proxies_run_one_block_each(self):
+        # 2 s steps whose client outlives the CPU window's end, so that the
+        # window averages exist.
+        os.environ["FAKE_DOCKER_RUN_S"] = "1.4"
+        run_dir = self.main(extra=["--duration", "2", "--proxy", "sozu", "baseline", "haproxy",
+                                   "--sozu-bin", str(self.sozu)])
+        meta = json.loads((run_dir / "run.json").read_text())
+        self.assertEqual(meta["status"], "completed")
+        self.assertEqual((meta["mode"], meta["usable_for_measurement"], meta["not_usable_reasons"]),
+                         ("measurement", True, []))
+        self.assertEqual([Path(step).name for step in meta["steps"]], [
+            "001-sozu-1kib-c64-q20000-oha", "002-baseline-1kib-c64-q20000-oha", "003-haproxy-1kib-c64-q20000-oha"])
+        self.assertEqual(list(meta["proxies"]), ["sozu", "baseline", "haproxy"])
+        self.assertEqual(meta["proxies"]["sozu"]["binary"]["sha256"], run.sha256_file(self.sozu))
+        self.assertEqual(meta["proxies"]["haproxy"]["image"]["lock_name"], "haproxy")
+        instances = meta["proxy_instances"]
+        self.assertEqual([(i["proxy"], i["instance"]) for i in instances],
+                         [("sozu", "proxies/r1-sozu"), ("baseline", None), ("haproxy", "proxies/r1-haproxy")])
+        # Each proxy ran on the proxy CPU of PLAN.md §3, was stopped cleanly,
+        # and left its rendered config and log in the run directory.
+        self.assertEqual((instances[0]["cpus"], instances[0]["exit_status"], instances[0]["worker_stopped"]),
+                         ("1", 0, True))
+        self.assertIn("taskset -c 0,7,8,15 ", shlex.join(instances[0]["command"]))
+        # run.py itself on the OS CPUs, then every thread of Sōzu's worker on
+        # the proxy CPU, and nothing else moved.
+        self.assertEqual(self.setaffinity.call_args_list,
+                         [mock.call(0, (0, 7, 8, 15))]
+                         + [mock.call(tid, (1,)) for tid in instances[0]["worker_threads"]])
+        self.assertIn("--cpuset-cpus 1 ", shlex.join(instances[2]["command"]))
+        self.assertEqual(instances[2]["exit_status"], -signal.SIGTERM)
+        for instance in (instances[0], instances[2]):
+            self.assertEqual(run.sha256_file(run_dir / instance["config"]["path"]), instance["config"]["sha256"])
+            self.assertTrue((run_dir / instance["log"]).is_file())
+        self.assertEqual(self.left_containers(), [])
+        # Every step targets its proxy and records what ran.
+        for step, instance in zip(meta["steps"], instances):
+            step_meta = json.loads((run_dir / step / "step.json").read_text())
+            self.assertEqual(step_meta["url"], f"http://{instance['address']}/1kib")
+            self.assertEqual(step_meta["proxy_identity"]["instance"], instance["instance"])
+            self.assertEqual(step_meta["proxy_identity"]["pid"], instance.get("worker_pid", instance.get("pid")))
+            self.assertEqual((step_meta["mode"], step_meta["usable_for_measurement"]), ("measurement", True))
+            # The proxy's process is sampled, none for the baseline.
+            sampled = step_meta["proxy"] != "baseline"
+            for key in ("proxy_percent", "proxy_rss_max_kib"):
+                self.assertEqual(step_meta["cpu"][key] is not None, sampled, (step_meta["proxy"], key))
+            self.assertEqual({s["proxy_usec"] is not None for s in step_meta["cpu_samples"]}, {sampled})
+            self.assertIn("correctness", step_meta["checks"])
+            self.assertNotIn("shortfall", step_meta["checks"])
+        self.assertEqual(json.loads((run_dir / meta["steps"][0] / "step.json").read_text())["proxy_identity"]
+                         ["config"]["sha256"], instances[0]["config"]["sha256"])
+
+    SMOKE = ["--smoke", "--rate", "2", "--duration", "2", "--warmup", "0"]
+    # 4 rows of 2 s at 2 req/s, and the client alive past the CPU window's end.
+    SMOKE_ENV = {"FAKE_DOCKER_RUN_S": "1.4", "FAKE_CPU_RATE": "0.5", "FAKE_DOCKER_STARTS": "0.1,0.6,1.1,1.6"}
+
+    def smoke(self, *extra: str, code: int, **env: str) -> tuple[Path, dict]:
+        os.environ.update({**self.SMOKE_ENV, **env})
+        argv = [*self.SMOKE, "--backend-bin", str(self.backend), "--results-dir", str(self.results), *extra]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(run.main(argv), code)
+        (run_dir,) = self.results.iterdir()
+        self.output = out.getvalue()
+        return run_dir, json.loads((run_dir / "run.json").read_text())
+
+    def test_smoke_test_passes_on_any_governor(self):
+        fake_sysfs(self.dir / "sys", {f"cpu{cpu}/cpufreq/scaling_governor": "powersave" for cpu in range(16)})
+        run_dir, meta = self.smoke("--proxy", "sozu", "--sozu-bin", str(self.sozu), code=0)
+        self.assertEqual((meta["status"], meta["mode"], meta["usable_for_measurement"]), ("completed", "smoke", False))
+        self.assertEqual(meta["not_usable_reasons"],
+                         ["smoke test: a functional check at a low rate, not a measurement",
+                          "CPU governor not 'performance' everywhere: powersave on 0-15"])
+        self.assertEqual(meta["environment"]["governor"], {"powersave": "0-15"})
+        self.assertEqual(meta["smoke"], {"passed": True, "steps": 8, "failed": {}})
+        self.assertIn("smoke test PASSED: 8 steps, 0 failed (not a measurement)", self.output)
+        self.assertEqual([Path(step).name.rsplit("-c", 1)[0] for step in meta["steps"]],
+                         [f"{i:03d}-{proxy}-{path.strip('/')}" for i, (proxy, path) in enumerate(
+                             ((proxy, path) for proxy in ("baseline", "sozu") for path in run.BACKEND_PATHS), 1)])
+        for step in meta["steps"]:
+            step_meta = json.loads((run_dir / step / "step.json").read_text())
+            self.assertEqual((step_meta["mode"], step_meta["usable_for_measurement"]), ("smoke", False))
+            self.assertEqual(step_meta["checks"]["shortfall"]["value"], 0)
+            self.assertEqual(step_meta["checks"]["correctness"]["limit"]["bytes"],
+                             run.BACKEND_BODY_BYTES[step_meta["path"]])
+            self.assertEqual((step_meta["valid"], step_meta["invalid_reasons"]), (True, []))
+
+    def test_smoke_test_failure_exits_with_1(self):
+        os.environ["FAKE_DOCKER_WRONG_PATH"] = "/0b"
+        run_dir, meta = self.smoke(code=1)
+        self.assertEqual(meta["status"], "completed")
+        self.assertEqual(meta["smoke"], {"passed": False, "steps": 4,
+                                         "failed": {"001-baseline-0b-c64-q2-oha": ["correctness"]}})
+        self.assertIn("smoke test FAILED: 4 steps, 1 failed", self.output)
+        self.assertIn("  001-baseline-0b-c64-q2-oha: correctness", self.output)
+        check = json.loads((run_dir / meta["steps"][0] / "step.json").read_text())["checks"]["correctness"]
+        self.assertEqual(check["value"], {"rows": 4, "wrong_status": 0, "wrong_size": 4})
+
+    def test_smoke_test_shortfall_fails_it(self):
+        # 99 rows of the 100 scheduled in 2 s at 50 req/s: within the 1% the
+        # achieved-rate check allows, not the zero of the smoke test.
+        starts = ",".join(str(i / 50) for i in range(99))
+        _, meta = self.smoke("--proxy", "baseline", "--rate", "50", code=1, FAKE_DOCKER_STARTS=starts)
+        self.assertEqual(list(meta["smoke"]["failed"].values()), [["shortfall"]] * 4)
+
+    def kill_proxy_after_first_step(self) -> list[int]:
+        """Patches ``run_step`` to kill the step's proxy process once the first step is done."""
+        real_run_step, killed = run.run_step, []
+
+        def run_step(*args, **kwargs):
+            meta = real_run_step(*args, **kwargs)
+            pid = kwargs["proxy_pid"]
+            if not killed and pid is not None:
+                os.kill(pid, signal.SIGKILL)
+                killed.append(pid)
+                deadline = time.monotonic() + 5
+                while run.is_running(run.proc_identity(pid)) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+            return meta
+
+        patch = mock.patch.object(run, "run_step", side_effect=run_step)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return killed
+
+    def check_proxy_death_fails_the_run(self, proxy: str, message: str) -> None:
+        killed = self.kill_proxy_after_first_step()
+        with self.assertRaisesRegex(BenchError, "^" + message.format(pid="\\d+")):
+            self.main("10", "20", extra=["--proxy", proxy, "--sozu-bin", str(self.sozu)])
+        (run_dir,) = self.results.iterdir()
+        meta = json.loads((run_dir / "run.json").read_text())
+        # The run stops after the first step: the second never runs against
+        # the dead proxy.
+        self.assertEqual(len(killed), 1)
+        self.assertEqual(meta["status"], "failed")
+        self.assertRegex(meta["error"], "^" + message.format(pid=killed[0]))
+        self.assertEqual([Path(step).name for step in meta["steps"]], [f"001-{proxy}-1kib-c64-q10-oha"])
+        self.assertEqual(run.run_step.call_count, 1)
+        self.assertEqual(self.left_containers(), [])
+
+    def test_a_sozu_worker_that_dies_during_a_step_fails_the_run(self):
+        self.check_proxy_death_fails_the_run("sozu", "sozu worker {pid} is gone")
+
+    def test_a_haproxy_container_that_dies_during_a_step_fails_the_run(self):
+        self.check_proxy_death_fails_the_run("haproxy", "haproxy container exited during the run \\(status -9\\)")
+
+    def test_a_proxy_that_cannot_start_fails_the_run(self):
+        os.environ["FAKE_SOZU_MODE"] = "crash"
+        with self.assertRaisesRegex(BenchError, "sozu exited with status 1: cannot load the config"):
+            self.main(extra=["--proxy", "baseline", "sozu", "--sozu-bin", str(self.sozu)])
+        (run_dir,) = self.results.iterdir()
+        meta = json.loads((run_dir / "run.json").read_text())
+        self.assertEqual((meta["status"], meta["backend"]["exit_status"]), ("failed", -signal.SIGTERM))
+        self.assertEqual(meta["steps"], ["steps/001-baseline-1kib-c64-q20000-oha"])
+        self.assertEqual((meta["proxy_instances"][1]["proxy"], meta["proxy_instances"][1]["exit_status"]),
+                         ("sozu", 1))
 
     def test_complete_result_directory(self):
         run_dir = self.main()

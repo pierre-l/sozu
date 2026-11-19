@@ -1,10 +1,20 @@
-# Container images of the latency benchmark (PLAN.md §2, §5). run.py reads
-# this file and checks every image a run uses before its first timed step.
+# Container images of the latency benchmark (PLAN.md §2, §5): the clients
+# and the containerized proxies. run.py reads this file and checks every
+# image a run uses before its first timed step.
 #
 # A registry image: <name> <reference>. The reference must carry an
 # `@sha256:` digest; the tag before it is only there for the reader, Docker
 # resolves the image by its digest alone, and run.py pulls it if absent.
 oha ghcr.io/hatoo/oha:1.17.0@sha256:9e8cd7468794d692acda410de42738aa1d2fa0268a5c56d1d58581874ee2b0eb
+#
+# HAProxy 3.4.8, the official image (Debian trixie, glibc, OpenSSL 3.5.7),
+# pinned 2026-11-19. 3.4 is the current LTS branch (the `lts` tag pointed at
+# the same image, id sha256:f4e654e486af6c50ee03d78387723d6396f8029bbf7390cb7cc683b5ec6a4108;
+# `haproxy -vv`: "long-term supported branch - will stop receiving fixes
+# around Q2 2031"): the release a production user would deploy, where 3.5 is
+# still in development. The Debian variant rather than Alpine's, so that it
+# runs on glibc like Sōzu's build.
+haproxy docker.io/library/haproxy:3.4.8@sha256:ae3c7962a174bd8a793e91403b7ca63bb2b355e311a1aa5d90fac353bbfec294
 
 # A locally built image has no registry digest. It is pinned by its image id
 # (`id=`), which steps run, together with how it was built: `source=` (repo

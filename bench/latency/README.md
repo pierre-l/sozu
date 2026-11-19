@@ -7,13 +7,16 @@ against a direct-to-backend baseline. It is meant to answer the comparison asked
 - **Plan:** [`PLAN.md`](PLAN.md): goals, method, scenarios, validity checks and milestones.
 - **Status:** milestones 1 (the backend server, [`backend/`](backend/README.md)),
   2 (the `run.py` skeleton, baseline only), 3 (oha's behaviour, its ceiling and
-  the client-headroom checks) and 4 (the client cross-check, with wrk2 and a
-  patched oha, [`CLIENT.md`](CLIENT.md#sweep-results-2026-11-17)) are done.
+  the client-headroom checks), 4 (the client cross-check, with wrk2 and a
+  patched oha, [`CLIENT.md`](CLIENT.md#sweep-results-2026-11-17)) and 5 (Sōzu
+  and HAProxy over HTTP: their configs in [`configs/`](configs/), HAProxy's
+  image in [`images.lock`](images.lock), the correctness check and the smoke
+  test, [below](#proxies-and-the-smoke-test)) are done.
   Stock oha stays the client. On the isolated reference host prepared by
   `setup-host.sh` (PLAN.md §3), the baseline is clean up to 200,000 req/s
   (p99 under 1 ms, nothing over 10 ms): the stalls seen on the desktop machine
   were host noise.
-  Next: milestone 5 (Sōzu and HAProxy over HTTP). No
+  Next: milestone 6 (nginx and Traefik over HTTP). No
   published results yet.
 
 ## Benchmark host
@@ -49,13 +52,19 @@ only for disk I/O issued from that CPU. A baseline step at 50,000 req/s (1 KiB,
 ## Running
 
 `run.py` uses only the Python standard library. As it stands it runs steps
-against the backend directly (the baseline) and applies the client-headroom
-checks of PLAN.md §6; proxies, scenarios, the other checks and `analyze.py`
-come with later milestones.
+against the backend directly (the baseline) or through Sōzu or HAProxy, and
+applies the client-headroom and correctness checks of PLAN.md §6; nginx,
+Traefik, the scenarios, the backend-headroom check and `analyze.py` come with
+later milestones.
 
 ```bash
 cd bench/latency
-python3 -I run.py --rate 20000                # 70 s at 20,000 req/s, 64 connections, /1kib
+python3 -I run.py --rate 20000                # 70 s at 20,000 req/s, 64 connections, /1kib, against the backend
+python3 -I run.py --rate 20000 --proxy sozu   # the same through Sōzu, on the proxy CPU
+python3 -I run.py --rate 20000 50000 --proxy baseline sozu haproxy --repetitions 3
+                                              # one block of steps per target, each on a fresh proxy start;
+                                              # the order rotates per repetition
+python3 -I run.py --smoke --proxy sozu haproxy  # the smoke test, see below
 python3 -I run.py --rate 50000 100000 150000  # one step per rate, in order, on one backend
 python3 -I run.py --rate 50000 100000 --client oha oha-prealloc wrk2 --repetitions 3
                                               # at each rate one step per client; the order rotates per repetition
@@ -78,7 +87,9 @@ The clients (`--client`, default `oha`) are:
   and the CPU window start within the same second as wrk2's.
 
 Requirements: Linux with `lscpu` and `taskset` (util-linux), `cargo` (it builds
-the backend in release mode unless `--backend-bin` is given), `git`, and Docker
+the backend in release mode unless `--backend-bin` is given, and with
+`--proxy sozu` Sōzu, `cargo build -p sozu --release --locked` at the
+repository root, unless `--sozu-bin` is given), `git`, and Docker
 with the current user in the `docker` group (see [`PLAN.md`](PLAN.md) §2 for why
 not podman). The oha image is pulled by the digest in [`images.lock`](images.lock)
 if it is not present yet. Locally built images are pinned there by image id and
@@ -87,6 +98,60 @@ that each one is present and that its tag still points at it, and runs it by
 id. `images.lock` says how to build each one: the wrk2 image with
 `docker build -t latency-wrk2:44a94c1 wrk2`, from [`wrk2/Dockerfile`](wrk2/Dockerfile).
 Nothing needs root and `run.py` changes no system setting.
+
+### Proxies and the smoke test
+
+`--proxy` puts a proxy between the client and the backend (PLAN.md §3). Each
+block of steps gets a fresh start of its proxy, on a free loopback port, from
+a template in [`configs/`](configs/) rendered with that port and the
+backend's; the rendered file and its SHA-256 go into the run directory, with
+the template's SHA-256. Before the first timed step of a block, `run.py`
+waits until a GET of every endpoint comes back through the proxy with status
+200 and the endpoint's size; after each step it checks the proxy is still the
+process it started; after the block, it stops it (also on errors, Ctrl-C and
+SIGTERM).
+
+- **Sōzu** ([`configs/sozu.toml`](configs/sozu.toml)) is a release build of
+  the current branch with the default features, run natively. Its main process
+  is started with `taskset` on the OS CPUs, and its one worker, every thread
+  of it, is then moved to the proxy CPU: the worker does all the proxying,
+  and the main process, which only serves the command socket, stays off the
+  measured CPU. The command socket is in a temporary directory, removed on
+  stop. One worker, 20,000 connections, access logs off (`log_level =
+  "warn"`: Sōzu logs a successful request at info, and has no other switch for
+  it), `buffer_size = 16393`, the default timeouts written out.
+- **HAProxy** ([`configs/haproxy.cfg`](configs/haproxy.cfg)) is the official
+  3.4 LTS image pinned in `images.lock`, run like the client (`docker run
+  --rm --network host --cpuset-cpus <proxy CPU> --ulimit nofile=65536:65536`,
+  its config mounted read-only) as one process, without the master the
+  image's entrypoint would add. `nbthread 1`, `maxconn 20000`, no logging,
+  `http-reuse safe`, keep-alive on both sides, and Sōzu's timeouts. It is
+  stopped with `docker stop` (a soft stop).
+- Both add `X-Forwarded-For`, `-Proto` and `-Port`; Sōzu also adds `Sozu-Id`
+  and `X-Request-Id`, which cannot be turned off (PLAN.md §3, known
+  differences).
+
+The proxy's CPU (Sōzu's worker, HAProxy's process) is sampled over the
+window like the backend's, with its resident memory; no check applies to it
+yet.
+
+`--smoke` is the smoke test of milestone 5: for the baseline and each
+`--proxy`, one 5 s step per endpoint (`/0b`, `/1kib`, `/100kib`, `/1mib`) at
+100 req/s, measured from its start (`--rate`, `--duration` and `--warmup`
+override these). A step passes when every response has status 200 and the
+endpoint's exact size, when its shortfall is zero (every request scheduled
+came back), and when the client checks pass. `run.py` prints the verdict and
+exits with 1 if any step failed. It is a functional check, not a
+measurement: it runs whatever the CPU governor (a measurement refuses to
+start without `performance`), records the governor and boost it saw, and
+marks the run and every step `"usable_for_measurement": false`.
+
+The smoke test passed on 2026-11-19 on the desktop machine of milestones 1
+to 4 (governor `powersave`, boost on), for the baseline, Sōzu
+(built from `1e3c5773`: this milestone changes nothing outside
+`bench/latency/`) and HAProxy 3.4.8: 12 steps, 500
+requests each, every one 200 with the right size (run
+`20261119T094555Z-1e3c5773-dirty`, kept in the gitignored `results/`).
 
 What a run does, in order:
 
@@ -100,11 +165,14 @@ What a run does, in order:
    `isolcpus` or systemd `AllowedCPUs=`, both root), so close what you can.
 2. Refuses to start unless every CPU's governor is `performance`, and records the
    boost state (with a warning when it is not off).
-3. Raises its soft `RLIMIT_NOFILE` for the backend if needed, builds the backend,
+3. Raises its soft `RLIMIT_NOFILE` for the backend if needed, pulls or checks
+   every image, builds Sōzu if it runs, builds the backend,
    starts it with `taskset` on its cores on a free loopback port, and waits until
    it accepts connections.
-4. Runs the client in its container, on the client cores, once per `--rate`
-   and `--client` (wrk2's invocation is above). For oha:
+4. For each `--proxy` in turn (rotated per repetition), starts it as above and
+   waits until it routes, then runs the client in its container, on the
+   client cores, once per `--rate` and `--client` (wrk2's invocation is
+   above), then stops the proxy. For oha:
    `docker run --rm --log-driver none --network host --cpuset-cpus <client> --ulimit nofile=17408:17408 <oha image> -z 70s -w -c <conns> -q <rate> --latency-correction --worker-threads <client CPUs> --no-tui --output-format csv <url>`.
    `--worker-threads` matters: oha defaults to the host's physical core count
    (8), whatever the cpuset, which in a closed loop costs it about 20% of its
@@ -114,11 +182,12 @@ What a run does, in order:
    the client-CPU check fails from about 120,000 req/s at 1 KiB.
 5. While oha runs, samples once a second, from the moment its container has a
    process: the container's CPU from its cgroup's `cpu.stat` (all of oha's
-   threads), the backend's from `/proc/<pid>/stat`, and every CPU's busy time
+   threads), the backend's and the proxy's from `/proc/<pid>/stat` (and the
+   proxy's RSS from `/proc/<pid>/status`), and every CPU's busy time
    from `/proc/stat` at both ends of the window, which shows what else ran on
    the measured cores. None of it needs root.
 6. Once oha exits, gzips its csv (about 3.5 times smaller) in one pass that
-   also counts its rows, and applies the client-headroom checks of PLAN.md §6:
+   also counts its rows, and applies the checks of PLAN.md §6:
    - **client CPU** averaged over seconds 10 to 69 (with the default 70 s step
      and 10 s warm-up) under 70% of its cpuset
      (210% of one CPU for 3); the window stops one second short of the end so
@@ -127,27 +196,35 @@ What a run does, in order:
    - **achieved rate**, the rows whose `request-start` is in [10 s, 70 s)
      divided by 60 s, at least 99% of the target. Failed requests have no
      row, nor do the ones oha never sent before the deadline, so the
-     shortfall, `rate × 60 − rows`, counts both.
+     shortfall, `rate × 60 − rows`, counts both;
+   - **correctness** (PLAN.md §6), every row of the csv, the warm-up's
+     included, with status 200 and the endpoint's body size;
+   - in a smoke step, **shortfall** zero.
 
    For wrk2, it parses wrk2's report into `step.json` instead. Its achieved
    rate is the corrected histogram's count over wrk2's own measured window
-   ([10.105 s, 70 s) for 64 connections on 3 threads).
+   ([10.105 s, 70 s) for 64 connections on 3 threads). Its correctness check
+   is that no response had a status above 399, all wrk2 counts; a latency
+   distribution without one of the percentiles `step.json` reports (wrk2 at
+   150,000 req/s in milestone 4) fails the `wrk2_percentiles` check instead
+   of the run.
 
    A failed check marks the step `"valid": false` in its `step.json`, with
    the failed checks in `invalid_reasons`; the run goes on.
 7. Stops the backend, also on errors, Ctrl-C and SIGTERM (the client's container is then
    removed too, retrying until its docker client has exited, since the client
-   may still create it after a first removal), and marks the run `completed`,
-   `failed` or `interrupted`.
+   may still create it after a first removal, and the proxy is stopped), and
+   marks the run `completed`, `failed` or `interrupted`.
 
 Each run writes `results/<UTC time>-<git sha>[-dirty]/` (gitignored):
 
 | File | Content |
 |---|---|
-| `run.json` | Status, start and end times, kernel, CPU model, governor, boost, git SHA and dirty state, the CPU split, every client's image (`clients`: its lock name, the reference or id it runs by, its id, and for a local image its tag's id and how it was built), the repetitions, the backend binary's SHA-256 and version, and every command run |
+| `run.json` | Status, `mode` (`measurement` or `smoke`), `usable_for_measurement` and why not, start and end times, kernel, CPU model, governor, boost, git SHA and dirty state, the CPU split, every client's image (`clients`: its lock name, the reference or id it runs by, its id, and for a local image its tag's id and how it was built), every proxy (`proxies`: its config template and its SHA-256; Sōzu's binary path, SHA-256, `--version`, features, and the build command, rustc and git SHA when built here; HAProxy's image), every proxy start (`proxy_instances`: address, rendered config and its SHA-256, command, pids, CPU affinity, file-descriptor limit, the routing check, exit status), the repetitions, the backend binary's SHA-256 and version, the smoke test's verdict, and every command run |
 | `lscpu-e.txt` | The `lscpu -e` output the CPU split was derived from |
 | `backend.log` | The backend's stdout and stderr |
-| `steps/<NNN>-<proxy>-<path>-c<conns>-q<rate>-<client>/step.json` | Target rate, connections, URL, proxy (`baseline`), the client (`client_name`, `client_tool`), the exact `image` it ran, its `client_args` and the whole `command`, the repetition, duration and warm-up, start and end times, load average, exit code; then `requests` (for oha: scheduled, rows before, in and after the window, shortfall, achieved rate, status codes and body sizes in the window; for wrk2: its measured window, scheduled, measured, shortfall, achieved rate, the whole run's request count, socket errors and non-2xx/3xx responses), for wrk2 a `wrk2` section (corrected and uncorrected p50, p90, p99, p99.9, p99.99 and max in ms, the full percentile spectra, calibration, connections opened), `cpu` (client total, user and system, and backend CPU over the window, in percent of one CPU, and every CPU's busy share), `client` (the container's pid, cgroup and file-descriptor limit), `checks` with each check's value, limit and verdict, `valid`, `invalid_reasons`, and the raw once-a-second `cpu_samples` |
+| `proxies/r<rep>-<proxy>/` | One proxy start: its rendered config (`sozu.toml`, `haproxy.cfg`) and its stdout and stderr (`sozu.log`, `haproxy.log`) |
+| `steps/<NNN>-<proxy>-<path>-c<conns>-q<rate>-<client>/step.json` | `mode` and `usable_for_measurement`, target rate, connections, URL, proxy (`baseline`, `sozu` or `haproxy`) and `proxy_identity` (its start, address, CPUs, sampled pid, binary or image, rendered config and template with their SHA-256), the client (`client_name`, `client_tool`), the exact `image` it ran, its `client_args` and the whole `command`, the repetition, duration and warm-up, start and end times, load average, exit code; then `requests` (for oha: scheduled, rows before, in and after the window, shortfall, achieved rate, status codes and body sizes in the window and in the whole csv; for wrk2: its measured window, scheduled, measured, shortfall, achieved rate, the whole run's request count, socket errors and non-2xx/3xx responses), for wrk2 a `wrk2` section (corrected and uncorrected p50, p90, p99, p99.9, p99.99 and max in ms, the full percentile spectra, calibration, connections opened), `cpu` (client total, user and system, backend and proxy CPU over the window, in percent of one CPU, the proxy's largest RSS in KiB, and every CPU's busy share), `client` (the container's pid, cgroup and file-descriptor limit), `checks` with each check's value, limit and verdict, `valid`, `invalid_reasons`, and the raw once-a-second `cpu_samples` |
 | `steps/.../oha.csv.gz` | oha's csv (both oha clients), gzipped, one row per successful request (about 20 MB for 70 s at 20,000 req/s, 200 MB at 200,000); left as `oha.csv` if oha failed or its csv is not oha's |
 | `steps/.../wrk2.out` | wrk2's report (stdout), which `step.json`'s `wrk2` section is parsed from |
 | `steps/.../oha.stderr`, `wrk2.stderr` | the client's stderr |

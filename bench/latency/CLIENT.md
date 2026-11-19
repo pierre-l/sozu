@@ -517,7 +517,10 @@ oha clients failed the client-CPU check (234% against 210%).
   1 KiB at 64 connections, not 120,000.
 - **wrk2 at 150,000 req/s** printed a latency distribution without a p50;
   `run.py` then failed the whole run instead of marking the step invalid. The
-  14 steps before it are complete. This is a known bug, not yet fixed.
+  14 steps before it are complete. Fixed in milestone 5: wrk2 pads a time
+  in seconds with a trailing space (`50.000%    1.19s `), which `run.py` did
+  not parse; it now does, and a percentile that is still missing marks the
+  step invalid (`wrk2_percentiles`) instead of failing the run.
 
 ### Decisions (2026-11-17)
 
