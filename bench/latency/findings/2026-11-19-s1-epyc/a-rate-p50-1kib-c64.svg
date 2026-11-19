@@ -1,0 +1,138 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="520" viewBox="0 0 880 520" role="img" aria-label="p50 latency vs request rate, /1kib, 64 connections, keep-alive">
+<title>p50 latency vs request rate, /1kib, 64 connections, keep-alive</title>
+<style>
+text{font-family:system-ui, -apple-system, 'Segoe UI', sans-serif} .ln{fill:none;stroke-width:2} .eb{stroke-width:1.25}
+.mk{stroke-width:1.5} .hollow{stroke-width:2} .grid{stroke-width:1} .axis{stroke-width:1}
+.bg{fill:#fcfcfb} .t{fill:#0b0b0b} .m{fill:#52514e} .grid{stroke:#e8e7e3}
+.axis{stroke:#a3a29c} .mk{stroke:#fcfcfb} .hollow{fill:#fcfcfb}
+.flag{fill:#d03b3b}
+.c-baseline{stroke:#52514e} .f-baseline{fill:#52514e}
+.c-sozu{stroke:#2a78d6} .f-sozu{fill:#2a78d6}
+.c-haproxy{stroke:#eb6834} .f-haproxy{fill:#eb6834}
+.c-nginx{stroke:#1baf7a} .f-nginx{fill:#1baf7a}
+.c-traefik{stroke:#eda100} .f-traefik{fill:#eda100}
+.c-other{stroke:#6250d6} .f-other{fill:#6250d6}
+@media (prefers-color-scheme: dark) {
+.bg{fill:#1a1a19} .t{fill:#f0efec} .m{fill:#c3c2b7} .grid{stroke:#383835}
+.axis{stroke:#6b6a64} .mk{stroke:#1a1a19} .hollow{fill:#1a1a19}
+.flag{fill:#e66767}
+.c-baseline{stroke:#c3c2b7} .f-baseline{fill:#c3c2b7}
+.c-sozu{stroke:#3987e5} .f-sozu{fill:#3987e5}
+.c-haproxy{stroke:#d95926} .f-haproxy{fill:#d95926}
+.c-nginx{stroke:#199e70} .f-nginx{fill:#199e70}
+.c-traefik{stroke:#c98500} .f-traefik{fill:#c98500}
+.c-other{stroke:#9085e9} .f-other{fill:#9085e9}
+}
+</style>
+<rect class="bg" x="0" y="0" width="880" height="520"/>
+<text x="76.0" y="26.0" class="t" font-size="16" text-anchor="start" font-weight="600">p50 latency vs request rate, /1kib, 64 connections, keep-alive</text>
+<text x="76.0" y="46.0" class="m" font-size="12" text-anchor="start" font-weight="normal">run 20261119T150355Z-0cb30180 · AMD EPYC 7313P 16-Core Processor · governor performance, boost off</text>
+<line class="grid" x1="76" x2="660" y1="456.0" y2="456.0"/>
+<text x="68.0" y="460.0" class="m" font-size="11" text-anchor="end" font-weight="normal">0.05</text>
+<line class="grid" x1="76" x2="660" y1="389.1" y2="389.1"/>
+<text x="68.0" y="393.1" class="m" font-size="11" text-anchor="end" font-weight="normal">0.1</text>
+<line class="grid" x1="76" x2="660" y1="322.2" y2="322.2"/>
+<text x="68.0" y="326.2" class="m" font-size="11" text-anchor="end" font-weight="normal">0.2</text>
+<line class="grid" x1="76" x2="660" y1="233.8" y2="233.8"/>
+<text x="68.0" y="237.8" class="m" font-size="11" text-anchor="end" font-weight="normal">0.5</text>
+<line class="grid" x1="76" x2="660" y1="166.9" y2="166.9"/>
+<text x="68.0" y="170.9" class="m" font-size="11" text-anchor="end" font-weight="normal">1</text>
+<line class="grid" x1="76" x2="660" y1="100.0" y2="100.0"/>
+<text x="68.0" y="104.0" class="m" font-size="11" text-anchor="end" font-weight="normal">2</text>
+<line class="axis" x1="76.0" x2="76.0" y1="456" y2="461"/>
+<text x="76.0" y="475.0" class="m" font-size="11" text-anchor="middle" font-weight="normal">0</text>
+<line class="axis" x1="222.0" x2="222.0" y1="456" y2="461"/>
+<text x="222.0" y="475.0" class="m" font-size="11" text-anchor="middle" font-weight="normal">10k</text>
+<line class="axis" x1="368.0" x2="368.0" y1="456" y2="461"/>
+<text x="368.0" y="475.0" class="m" font-size="11" text-anchor="middle" font-weight="normal">20k</text>
+<line class="axis" x1="514.0" x2="514.0" y1="456" y2="461"/>
+<text x="514.0" y="475.0" class="m" font-size="11" text-anchor="middle" font-weight="normal">30k</text>
+<line class="axis" x1="660.0" x2="660.0" y1="456" y2="461"/>
+<text x="660.0" y="475.0" class="m" font-size="11" text-anchor="middle" font-weight="normal">40k</text>
+<line class="axis" x1="76" x2="660" y1="456" y2="456"/>
+<line class="axis" x1="76" x2="76" y1="100" y2="456"/>
+<text x="368.0" y="502.0" class="t" font-size="12" text-anchor="middle" font-weight="normal">Target rate (requests per second)</text>
+<text x="18.0" y="278.0" class="t" font-size="12" text-anchor="middle" font-weight="normal" transform="rotate(-90 18 278.0)">Latency, request-duration (ms, log scale)</text>
+<polyline class="ln c-baseline" points="149.0,429.4 222.0,409.3 295.0,382.3 368.0,362.9 441.0,350.3 484.8,336.3 528.6,328.2 572.4,320.6"/>
+<path class="eb c-baseline" d="M149.0 429.5V428.5M145.0 429.5h8M145.0 428.5h8"/>
+<path class="eb c-baseline" d="M222.0 409.4V409.0M218.0 409.4h8M218.0 409.0h8"/>
+<path class="eb c-baseline" d="M295.0 383.3V382.3M291.0 383.3h8M291.0 382.3h8"/>
+<path class="eb c-baseline" d="M368.0 362.9V362.6M364.0 362.9h8M364.0 362.6h8"/>
+<path class="eb c-baseline" d="M441.0 351.7V348.2M437.0 351.7h8M437.0 348.2h8"/>
+<path class="eb c-baseline" d="M484.8 341.2V335.6M480.8 341.2h8M480.8 335.6h8"/>
+<path class="eb c-baseline" d="M528.6 328.4V327.8M524.6 328.4h8M524.6 327.8h8"/>
+<path class="eb c-baseline" d="M572.4 321.9V320.5M568.4 321.9h8M568.4 320.5h8"/>
+<circle cx="149.0" cy="429.4" r="4.5" class="f-baseline mk"><title>baseline (oha), 5k req/s: p50 0.0659 ms (min 0.0658, max 0.0665), 3 of 3 repetitions valid</title></circle>
+<circle cx="222.0" cy="409.3" r="4.5" class="f-baseline mk"><title>baseline (oha), 10k req/s: p50 0.0811 ms (min 0.081, max 0.0814), 3 of 3 repetitions valid</title></circle>
+<circle cx="295.0" cy="382.3" r="4.5" class="f-baseline mk"><title>baseline (oha), 15k req/s: p50 0.1073 ms (min 0.1062, max 0.1073), 3 of 3 repetitions valid</title></circle>
+<circle cx="368.0" cy="362.9" r="4.5" class="f-baseline mk"><title>baseline (oha), 20k req/s: p50 0.1312 ms (min 0.1312, max 0.1316), 3 of 3 repetitions valid</title></circle>
+<circle cx="441.0" cy="350.3" r="4.5" class="f-baseline mk"><title>baseline (oha), 25k req/s: p50 0.1495 ms (min 0.1473, max 0.1528), 3 of 3 repetitions valid</title></circle>
+<circle cx="484.8" cy="336.3" r="4.5" class="f-baseline mk"><title>baseline (oha), 28k req/s: p50 0.1728 ms (min 0.1643, max 0.1741), 3 of 3 repetitions valid</title></circle>
+<circle cx="528.6" cy="328.2" r="4.5" class="f-baseline mk"><title>baseline (oha), 31k req/s: p50 0.1879 ms (min 0.1876, max 0.1887), 3 of 3 repetitions valid</title></circle>
+<circle cx="572.4" cy="320.6" r="4.5" class="f-baseline mk"><title>baseline (oha), 34k req/s: p50 0.2033 ms (min 0.2007, max 0.2036), 3 of 3 repetitions valid</title></circle>
+<line class="ln c-baseline" x1="680" x2="708" y1="104" y2="104"/>
+<circle cx="694.0" cy="104.0" r="4.5" class="f-baseline mk"></circle>
+<text x="716.0" y="108.0" class="t" font-size="12" text-anchor="start" font-weight="normal">baseline</text>
+<polyline class="ln c-sozu" points="149.0,319.9 222.0,264.6 295.0,220.1 368.0,181.4 441.0,156.8 484.8,185.8"/>
+<path class="eb c-sozu" d="M149.0 321.9V319.5M145.0 321.9h8M145.0 319.5h8"/>
+<path class="eb c-sozu" d="M222.0 266.7V264.2M218.0 266.7h8M218.0 264.2h8"/>
+<path class="eb c-sozu" d="M295.0 223.0V220.1M291.0 223.0h8M291.0 220.1h8"/>
+<path class="eb c-sozu" d="M368.0 182.4V178.1M364.0 182.4h8M364.0 178.1h8"/>
+<path class="eb c-sozu" d="M441.0 156.9V156.7M437.0 156.9h8M437.0 156.7h8"/>
+<path class="eb c-sozu" d="M484.8 188.2V185.2M480.8 188.2h8M480.8 185.2h8"/>
+<rect x="144.5" y="315.4" width="9.0" height="9.0" class="f-sozu mk"><title>sozu (oha), 5k req/s: p50 0.2048 ms (min 0.2006, max 0.2056), 3 of 3 repetitions valid</title></rect>
+<rect x="217.5" y="260.1" width="9.0" height="9.0" class="f-sozu mk"><title>sozu (oha), 10k req/s: p50 0.3635 ms (min 0.3554, max 0.3649), 3 of 3 repetitions valid</title></rect>
+<rect x="290.5" y="215.6" width="9.0" height="9.0" class="f-sozu mk"><title>sozu (oha), 15k req/s: p50 0.5763 ms (min 0.5593, max 0.5764), 3 of 3 repetitions valid</title></rect>
+<rect x="363.5" y="176.9" width="9.0" height="9.0" class="f-sozu mk"><title>sozu (oha), 20k req/s: p50 0.8607 ms (min 0.852, max 0.8906), 3 of 3 repetitions valid</title></rect>
+<rect x="436.5" y="152.3" width="9.0" height="9.0" class="f-sozu mk"><title>sozu (oha), 25k req/s: p50 1.1098 ms (min 1.1086, max 1.1117), 3 of 3 repetitions valid</title></rect>
+<rect x="480.3" y="181.3" width="9.0" height="9.0" class="f-sozu mk"><title>sozu (oha), 28k req/s: p50 0.8219 ms (min 0.802, max 0.8268), 3 of 3 repetitions valid</title></rect>
+<line class="ln c-sozu" x1="680" x2="708" y1="126" y2="126"/>
+<rect x="689.5" y="121.5" width="9.0" height="9.0" class="f-sozu mk"></rect>
+<text x="716.0" y="130.0" class="t" font-size="12" text-anchor="start" font-weight="normal">sozu</text>
+<polyline class="ln c-haproxy" points="149.0,314.6 222.0,269.5 295.0,230.8 368.0,210.1 441.0,156.2 484.8,143.7"/>
+<path class="eb c-haproxy" d="M149.0 316.4V314.5M145.0 316.4h8M145.0 314.5h8"/>
+<path class="eb c-haproxy" d="M222.0 273.2V268.5M218.0 273.2h8M218.0 268.5h8"/>
+<path class="eb c-haproxy" d="M295.0 230.9V228.4M291.0 230.9h8M291.0 228.4h8"/>
+<path class="eb c-haproxy" d="M368.0 214.3V208.6M364.0 214.3h8M364.0 208.6h8"/>
+<path class="eb c-haproxy" d="M441.0 157.0V154.4M437.0 157.0h8M437.0 154.4h8"/>
+<path class="eb c-haproxy" d="M484.8 146.5V138.3M480.8 146.5h8M480.8 138.3h8"/>
+<polygon points="149.0,309.0 154.6,319.1 143.4,319.1" class="f-haproxy mk"><title>haproxy (oha), 5k req/s: p50 0.2164 ms (min 0.2124, max 0.2166), 3 of 3 repetitions valid</title></polygon>
+<polygon points="222.0,263.9 227.6,274.0 216.4,274.0" class="f-haproxy mk"><title>haproxy (oha), 10k req/s: p50 0.3454 ms (min 0.3323, max 0.3488), 3 of 3 repetitions valid</title></polygon>
+<polygon points="295.0,225.1 300.6,235.3 289.4,235.3" class="f-haproxy mk"><title>haproxy (oha), 15k req/s: p50 0.5159 ms (min 0.5151, max 0.5289), 3 of 3 repetitions valid</title></polygon>
+<polygon points="368.0,204.5 373.6,214.6 362.4,214.6" class="f-haproxy mk"><title>haproxy (oha), 20k req/s: p50 0.639 ms (min 0.6116, max 0.6493), 3 of 3 repetitions valid</title></polygon>
+<polygon points="441.0,150.6 446.6,160.7 435.4,160.7" class="f-haproxy mk"><title>haproxy (oha), 25k req/s: p50 1.1173 ms (min 1.1077, max 1.1382), 3 of 3 repetitions valid</title></polygon>
+<polygon points="484.8,138.1 490.4,148.2 479.2,148.2" class="f-haproxy mk"><title>haproxy (oha), 28k req/s: p50 1.2719 ms (min 1.2352, max 1.3449), 3 of 3 repetitions valid</title></polygon>
+<line class="ln c-haproxy" x1="680" x2="708" y1="148" y2="148"/>
+<polygon points="694.0,142.4 699.6,152.5 688.4,152.5" class="f-haproxy mk"></polygon>
+<text x="716.0" y="152.0" class="t" font-size="12" text-anchor="start" font-weight="normal">haproxy</text>
+<polyline class="ln c-nginx" points="149.0,338.6 222.0,284.3 295.0,261.5 368.0,200.0 441.0,173.4 484.8,158.1 528.6,151.0 572.4,189.2"/>
+<path class="eb c-nginx" d="M149.0 338.7V338.5M145.0 338.7h8M145.0 338.5h8"/>
+<path class="eb c-nginx" d="M222.0 286.0V284.3M218.0 286.0h8M218.0 284.3h8"/>
+<path class="eb c-nginx" d="M295.0 261.6V261.1M291.0 261.6h8M291.0 261.1h8"/>
+<path class="eb c-nginx" d="M368.0 200.8V193.7M364.0 200.8h8M364.0 193.7h8"/>
+<path class="eb c-nginx" d="M441.0 179.8V170.7M437.0 179.8h8M437.0 170.7h8"/>
+<path class="eb c-nginx" d="M484.8 158.7V156.6M480.8 158.7h8M480.8 156.6h8"/>
+<path class="eb c-nginx" d="M528.6 152.2V150.6M524.6 152.2h8M524.6 150.6h8"/>
+<path class="eb c-nginx" d="M572.4 189.6V188.4M568.4 189.6h8M568.4 188.4h8"/>
+<polygon points="149.0,333.0 154.6,338.6 149.0,344.3 143.4,338.6" class="f-nginx mk"><title>nginx (oha), 5k req/s: p50 0.1687 ms (min 0.1686, max 0.1689), 3 of 3 repetitions valid</title></polygon>
+<polygon points="222.0,278.7 227.6,284.3 222.0,290.0 216.4,284.3" class="f-nginx mk"><title>nginx (oha), 10k req/s: p50 0.2961 ms (min 0.291, max 0.2962), 3 of 3 repetitions valid</title></polygon>
+<polygon points="295.0,255.9 300.6,261.5 295.0,267.2 289.4,261.5" class="f-nginx mk"><title>nginx (oha), 15k req/s: p50 0.375 ms (min 0.3749, max 0.3769), 3 of 3 repetitions valid</title></polygon>
+<polygon points="368.0,194.3 373.6,200.0 368.0,205.6 362.4,200.0" class="f-nginx mk"><title>nginx (oha), 20k req/s: p50 0.7098 ms (min 0.7039, max 0.7571), 3 of 3 repetitions valid</title></polygon>
+<polygon points="441.0,167.8 446.6,173.4 441.0,179.0 435.4,173.4" class="f-nginx mk"><title>nginx (oha), 25k req/s: p50 0.9347 ms (min 0.8751, max 0.9612), 3 of 3 repetitions valid</title></polygon>
+<polygon points="484.8,152.5 490.4,158.1 484.8,163.7 479.2,158.1" class="f-nginx mk"><title>nginx (oha), 28k req/s: p50 1.0956 ms (min 1.0884, max 1.1131), 3 of 3 repetitions valid</title></polygon>
+<polygon points="528.6,145.4 534.2,151.0 528.6,156.6 523.0,151.0" class="f-nginx mk"><title>nginx (oha), 31k req/s: p50 1.1789 ms (min 1.1641, max 1.1839), 3 of 3 repetitions valid</title></polygon>
+<polygon points="572.4,183.5 578.0,189.2 572.4,194.8 566.8,189.2" class="f-nginx mk"><title>nginx (oha), 34k req/s: p50 0.7939 ms (min 0.7902, max 0.8005), 3 of 3 repetitions valid</title></polygon>
+<line class="ln c-nginx" x1="680" x2="708" y1="170" y2="170"/>
+<polygon points="694.0,164.4 699.6,170.0 694.0,175.6 688.4,170.0" class="f-nginx mk"></polygon>
+<text x="716.0" y="174.0" class="t" font-size="12" text-anchor="start" font-weight="normal">nginx</text>
+<text x="680.0" y="200.0" class="m" font-size="11" text-anchor="start" font-weight="normal">Median of the valid</text>
+<text x="680.0" y="215.0" class="m" font-size="11" text-anchor="start" font-weight="normal">repetitions; bars from min to</text>
+<text x="680.0" y="230.0" class="m" font-size="11" text-anchor="start" font-weight="normal">max.</text>
+<text x="680.0" y="251.0" class="m" font-size="11" text-anchor="start" font-weight="normal">Hollow marker: spread over 10%</text>
+<text x="680.0" y="266.0" class="m" font-size="11" text-anchor="start" font-weight="normal">(PLAN.md §6).</text>
+<text x="680.0" y="287.0" class="m" font-size="11" text-anchor="start" font-weight="normal">Invalid steps are left out.</text>
+<text x="680.0" y="308.0" class="m" font-size="11" text-anchor="start" font-weight="normal">Not plotted (no valid step, or</text>
+<text x="680.0" y="323.0" class="m" font-size="11" text-anchor="start" font-weight="normal">p50 withheld): sozu at 31k,</text>
+<text x="680.0" y="338.0" class="m" font-size="11" text-anchor="start" font-weight="normal">sozu at 34k, haproxy at 31k,</text>
+<text x="680.0" y="353.0" class="m" font-size="11" text-anchor="start" font-weight="normal">haproxy at 34k.</text>
+</svg>
