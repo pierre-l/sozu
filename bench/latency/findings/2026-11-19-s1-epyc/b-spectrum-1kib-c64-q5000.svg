@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="520" viewBox="0 0 880 520" role="img" aria-label="Latency by percentile at 5k req/s, /1kib, 64 connections, keep-alive">
+<title>Latency by percentile at 5k req/s, /1kib, 64 connections, keep-alive</title>
+<style>
+text{font-family:system-ui, -apple-system, 'Segoe UI', sans-serif} .ln{fill:none;stroke-width:2} .eb{stroke-width:1.25}
+.mk{stroke-width:1.5} .hollow{stroke-width:2} .grid{stroke-width:1} .axis{stroke-width:1}
+.bg{fill:#fcfcfb} .t{fill:#0b0b0b} .m{fill:#52514e} .grid{stroke:#e8e7e3}
+.axis{stroke:#a3a29c} .mk{stroke:#fcfcfb} .hollow{fill:#fcfcfb}
+.flag{fill:#d03b3b}
+.c-baseline{stroke:#52514e} .f-baseline{fill:#52514e}
+.c-sozu{stroke:#2a78d6} .f-sozu{fill:#2a78d6}
+.c-haproxy{stroke:#eb6834} .f-haproxy{fill:#eb6834}
+.c-nginx{stroke:#1baf7a} .f-nginx{fill:#1baf7a}
+.c-traefik{stroke:#eda100} .f-traefik{fill:#eda100}
+.c-other{stroke:#6250d6} .f-other{fill:#6250d6}
+@media (prefers-color-scheme: dark) {
+.bg{fill:#1a1a19} .t{fill:#f0efec} .m{fill:#c3c2b7} .grid{stroke:#383835}
+.axis{stroke:#6b6a64} .mk{stroke:#1a1a19} .hollow{fill:#1a1a19}
+.flag{fill:#e66767}
+.c-baseline{stroke:#c3c2b7} .f-baseline{fill:#c3c2b7}
+.c-sozu{stroke:#3987e5} .f-sozu{fill:#3987e5}
+.c-haproxy{stroke:#d95926} .f-haproxy{fill:#d95926}
+.c-nginx{stroke:#199e70} .f-nginx{fill:#199e70}
+.c-traefik{stroke:#c98500} .f-traefik{fill:#c98500}
+.c-other{stroke:#9085e9} .f-other{fill:#9085e9}
+}
+</style>
+<rect class="bg" x="0" y="0" width="880" height="520"/>
+<text x="76.0" y="26.0" class="t" font-size="16" text-anchor="start" font-weight="600">Latency by percentile at 5k req/s, /1kib, 64 connections, keep-alive</text>
+<text x="76.0" y="46.0" class="m" font-size="12" text-anchor="start" font-weight="normal">run 20261119T170622Z-0cb30180 · AMD EPYC 7313P 16-Core Processor · governor performance, boost off</text>
+<line class="grid" x1="76" x2="660" y1="456.0" y2="456.0"/>
+<text x="68.0" y="460.0" class="m" font-size="11" text-anchor="end" font-weight="normal">0.05</text>
+<line class="grid" x1="76" x2="660" y1="409.4" y2="409.4"/>
+<text x="68.0" y="413.4" class="m" font-size="11" text-anchor="end" font-weight="normal">0.1</text>
+<line class="grid" x1="76" x2="660" y1="362.9" y2="362.9"/>
+<text x="68.0" y="366.9" class="m" font-size="11" text-anchor="end" font-weight="normal">0.2</text>
+<line class="grid" x1="76" x2="660" y1="301.3" y2="301.3"/>
+<text x="68.0" y="305.3" class="m" font-size="11" text-anchor="end" font-weight="normal">0.5</text>
+<line class="grid" x1="76" x2="660" y1="254.7" y2="254.7"/>
+<text x="68.0" y="258.7" class="m" font-size="11" text-anchor="end" font-weight="normal">1</text>
+<line class="grid" x1="76" x2="660" y1="208.1" y2="208.1"/>
+<text x="68.0" y="212.1" class="m" font-size="11" text-anchor="end" font-weight="normal">2</text>
+<line class="grid" x1="76" x2="660" y1="146.6" y2="146.6"/>
+<text x="68.0" y="150.6" class="m" font-size="11" text-anchor="end" font-weight="normal">5</text>
+<line class="grid" x1="76" x2="660" y1="100.0" y2="100.0"/>
+<text x="68.0" y="104.0" class="m" font-size="11" text-anchor="end" font-weight="normal">10</text>
+<line class="axis" x1="76.0" x2="76.0" y1="456" y2="461"/>
+<text x="76.0" y="475.0" class="m" font-size="11" text-anchor="middle" font-weight="normal">50%</text>
+<line class="axis" x1="186.4" x2="186.4" y1="456" y2="461"/>
+<text x="186.4" y="475.0" class="m" font-size="11" text-anchor="middle" font-weight="normal">90%</text>
+<line class="axis" x1="344.2" x2="344.2" y1="456" y2="461"/>
+<text x="344.2" y="475.0" class="m" font-size="11" text-anchor="middle" font-weight="normal">99%</text>
+<line class="axis" x1="502.1" x2="502.1" y1="456" y2="461"/>
+<text x="502.1" y="475.0" class="m" font-size="11" text-anchor="middle" font-weight="normal">99.9%</text>
+<line class="axis" x1="660.0" x2="660.0" y1="456" y2="461"/>
+<text x="660.0" y="475.0" class="m" font-size="11" text-anchor="middle" font-weight="normal">99.99%</text>
+<line class="axis" x1="76" x2="660" y1="456" y2="456"/>
+<line class="axis" x1="76" x2="76" y1="100" y2="456"/>
+<text x="368.0" y="502.0" class="t" font-size="12" text-anchor="middle" font-weight="normal">Percentile (log scale of 1 / (1 − p))</text>
+<text x="18.0" y="278.0" class="t" font-size="12" text-anchor="middle" font-weight="normal" transform="rotate(-90 18 278.0)">Latency, request-duration (ms, log scale)</text>
+<polyline class="ln c-baseline" points="76.0,437.1 123.5,429.1 186.4,420.0 233.9,413.3 344.2,401.9 391.8,397.6 502.1,389.9 549.6,387.2"/>
+<path class="eb c-baseline" d="M76.0 438.0V436.9M72.0 438.0h8M72.0 436.9h8"/>
+<path class="eb c-baseline" d="M123.5 430.1V428.8M119.5 430.1h8M119.5 428.8h8"/>
+<path class="eb c-baseline" d="M186.4 420.7V419.4M182.4 420.7h8M182.4 419.4h8"/>
+<path class="eb c-baseline" d="M233.9 414.4V412.9M229.9 414.4h8M229.9 412.9h8"/>
+<path class="eb c-baseline" d="M344.2 403.6V401.5M340.2 403.6h8M340.2 401.5h8"/>
+<path class="eb c-baseline" d="M391.8 398.9V397.4M387.8 398.9h8M387.8 397.4h8"/>
+<path class="eb c-baseline" d="M502.1 391.1V389.2M498.1 391.1h8M498.1 389.2h8"/>
+<path class="eb c-baseline" d="M549.6 388.4V386.3M545.6 388.4h8M545.6 386.3h8"/>
+<circle cx="76.0" cy="437.1" r="4.5" class="f-baseline mk"><title>baseline (oha), p50 0.0662 ms (min 0.0654, max 0.0664)</title></circle>
+<circle cx="123.5" cy="429.1" r="4.5" class="f-baseline mk"><title>baseline (oha), p75 0.0746 ms (min 0.0735, max 0.075)</title></circle>
+<circle cx="186.4" cy="420.0" r="4.5" class="f-baseline mk"><title>baseline (oha), p90 0.0855 ms (min 0.0845, max 0.0862)</title></circle>
+<circle cx="233.9" cy="413.3" r="4.5" class="f-baseline mk"><title>baseline (oha), p95 0.0944 ms (min 0.0929, max 0.0949)</title></circle>
+<circle cx="344.2" cy="401.9" r="4.5" class="f-baseline mk"><title>baseline (oha), p99 0.1119 ms (min 0.1091, max 0.1125)</title></circle>
+<circle cx="391.8" cy="397.6" r="4.5" class="f-baseline mk"><title>baseline (oha), p99.5 0.1193 ms (min 0.117, max 0.1196)</title></circle>
+<circle cx="502.1" cy="389.9" r="4.5" class="f-baseline mk"><title>baseline (oha), p99.9 0.1337 ms (min 0.1314, max 0.1352)</title></circle>
+<circle cx="549.6" cy="387.2" r="4.5" class="f-baseline mk"><title>baseline (oha), p99.95 0.1392 ms (min 0.1368, max 0.141)</title></circle>
+<line class="ln c-baseline" x1="680" x2="708" y1="104" y2="104"/>
+<circle cx="694.0" cy="104.0" r="4.5" class="f-baseline mk"></circle>
+<text x="716.0" y="108.0" class="t" font-size="12" text-anchor="start" font-weight="normal">baseline</text>
+<polyline class="ln c-traefik" points="76.0,309.4 123.5,298.7 186.4,276.6 233.9,242.1 344.2,178.3 391.8,167.1 502.1,150.2 549.6,145.1"/>
+<path class="eb c-traefik" d="M76.0 309.9V307.0M72.0 309.9h8M72.0 307.0h8"/>
+<path class="eb c-traefik" d="M123.5 301.0V284.7M119.5 301.0h8M119.5 284.7h8"/>
+<path class="eb c-traefik" d="M186.4 276.9V265.1M182.4 276.9h8M182.4 265.1h8"/>
+<path class="eb c-traefik" d="M233.9 248.4V241.3M229.9 248.4h8M229.9 241.3h8"/>
+<path class="eb c-traefik" d="M344.2 184.6V177.3M340.2 184.6h8M340.2 177.3h8"/>
+<path class="eb c-traefik" d="M391.8 171.1V164.3M387.8 171.1h8M387.8 164.3h8"/>
+<path class="eb c-traefik" d="M502.1 150.7V149.4M498.1 150.7h8M498.1 149.4h8"/>
+<path class="eb c-traefik" d="M549.6 146.1V142.3M545.6 146.1h8M545.6 142.3h8"/>
+<polygon points="76.0,315.0 81.6,304.9 70.4,304.9" class="f-traefik mk"><title>traefik (oha), p50 0.4434 ms (min 0.44, max 0.4594)</title></polygon>
+<polygon points="123.5,304.3 129.2,294.2 117.9,294.2" class="f-traefik mk"><title>traefik (oha), p75 0.5198 ms (min 0.5024, max 0.6401)</title></polygon>
+<polygon points="186.4,282.2 192.0,272.1 180.7,272.1" class="f-traefik mk"><title>traefik (oha), p90 0.7224 ms (min 0.7193, max 0.8564)</title></polygon>
+<polygon points="233.9,247.8 239.5,237.6 228.3,237.6" class="f-traefik mk"><title>traefik (oha), p95 1.2057 ms (min 1.0987, max 1.2203)</title></polygon>
+<polygon points="344.2,184.0 349.9,173.8 338.6,173.8" class="f-traefik mk"><title>traefik (oha), p99 3.1159 ms (min 2.8387, max 3.1626)</title></polygon>
+<polygon points="391.8,172.7 397.4,162.6 386.1,162.6" class="f-traefik mk"><title>traefik (oha), p99.5 3.684 ms (min 3.4706, max 3.8432)</title></polygon>
+<polygon points="502.1,155.9 507.7,145.7 496.5,145.7" class="f-traefik mk"><title>traefik (oha), p99.9 4.7339 ms (min 4.702, max 4.7951)</title></polygon>
+<polygon points="549.6,150.7 555.3,140.6 544.0,140.6" class="f-traefik mk"><title>traefik (oha), p99.95 5.1126 ms (min 5.036, max 5.3283)</title></polygon>
+<line class="ln c-traefik" x1="680" x2="708" y1="126" y2="126"/>
+<polygon points="694.0,131.6 699.6,121.5 688.4,121.5" class="f-traefik mk"></polygon>
+<text x="716.0" y="130.0" class="t" font-size="12" text-anchor="start" font-weight="normal">traefik</text>
+<text x="680.0" y="156.0" class="m" font-size="11" text-anchor="start" font-weight="normal">Median of the valid</text>
+<text x="680.0" y="171.0" class="m" font-size="11" text-anchor="start" font-weight="normal">repetitions at each</text>
+<text x="680.0" y="186.0" class="m" font-size="11" text-anchor="start" font-weight="normal">percentile; bars from min to</text>
+<text x="680.0" y="201.0" class="m" font-size="11" text-anchor="start" font-weight="normal">max.</text>
+<text x="680.0" y="222.0" class="m" font-size="11" text-anchor="start" font-weight="normal">A percentile above p99 is</text>
+<text x="680.0" y="237.0" class="m" font-size="11" text-anchor="start" font-weight="normal">shown only with 100 measured</text>
+<text x="680.0" y="252.0" class="m" font-size="11" text-anchor="start" font-weight="normal">requests above it.</text>
+</svg>

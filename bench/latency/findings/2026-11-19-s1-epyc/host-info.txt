@@ -1,0 +1,119 @@
+Architecture:                            x86_64
+CPU op-mode(s):                          32-bit, 64-bit
+Address sizes:                           48 bits physical, 48 bits virtual
+Byte Order:                              Little Endian
+CPU(s):                                  32
+On-line CPU(s) list:                     0-31
+Vendor ID:                               AuthenticAMD
+Model name:                              AMD EPYC 7313P 16-Core Processor
+CPU family:                              25
+Model:                                   1
+Thread(s) per core:                      2
+Core(s) per socket:                      16
+Socket(s):                               1
+Stepping:                                1
+Frequency boost:                         disabled
+CPU(s) scaling MHz:                      77%
+CPU max MHz:                             3730.7351
+CPU min MHz:                             1500.0000
+BogoMIPS:                                5999.37
+Flags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx mmxext fxsr_opt pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology nonstop_tsc cpuid extd_apicid aperfmperf rapl pni pclmulqdq monitor ssse3 fma cx16 pcid sse4_1 sse4_2 movbe popcnt aes xsave avx f16c rdrand lahf_lm cmp_legacy svm extapic cr8_legacy abm sse4a misalignsse 3dnowprefetch osvw ibs skinit wdt tce topoext perfctr_core perfctr_nb bpext perfctr_llc mwaitx cpb cat_l3 cdp_l3 hw_pstate ssbd mba ibrs ibpb stibp vmmcall fsgsbase bmi1 avx2 smep bmi2 erms invpcid cqm rdt_a rdseed adx smap clflushopt clwb sha_ni xsaveopt xsavec xgetbv1 xsaves cqm_llc cqm_occup_llc cqm_mbm_total cqm_mbm_local user_shstk clzero irperf xsaveerptr rdpru wbnoinvd amd_ppin brs arat npt lbrv svm_lock nrip_save tsc_scale vmcb_clean flushbyasid decodeassists pausefilter pfthreshold v_vmsave_vmload vgif v_spec_ctrl umip pku ospke vaes vpclmulqdq rdpid overflow_recov succor smca fsrm debug_swap
+Virtualization:                          AMD-V
+L1d cache:                               512 KiB (16 instances)
+L1i cache:                               512 KiB (16 instances)
+L2 cache:                                8 MiB (16 instances)
+L3 cache:                                128 MiB (4 instances)
+NUMA node(s):                            1
+NUMA node0 CPU(s):                       0-31
+Vulnerability Gather data sampling:      Not affected
+Vulnerability Ghostwrite:                Not affected
+Vulnerability Indirect target selection: Not affected
+Vulnerability Itlb multihit:             Not affected
+Vulnerability L1tf:                      Not affected
+Vulnerability Mds:                       Not affected
+Vulnerability Meltdown:                  Not affected
+Vulnerability Mmio stale data:           Not affected
+Vulnerability Old microcode:             Not affected
+Vulnerability Reg file data sampling:    Not affected
+Vulnerability Retbleed:                  Not affected
+Vulnerability Spec rstack overflow:      Mitigation; Safe RET
+Vulnerability Spec store bypass:         Mitigation; Speculative Store Bypass disabled via prctl
+Vulnerability Spectre v1:                Mitigation; usercopy/swapgs barriers and __user pointer sanitization
+Vulnerability Spectre v2:                Mitigation; Retpolines; IBPB conditional; IBRS_FW; STIBP always-on; RSB filling; PBRSB-eIBRS Not affected; BHI Not affected
+Vulnerability Srbds:                     Not affected
+Vulnerability Tsa:                       Mitigation; Clear CPU buffers
+Vulnerability Tsx async abort:           Not affected
+Vulnerability Vmscape:                   Mitigation; IBPB before exit to userspace
+
+CPU CORE SOCKET NODE L1d:L1i:L2:L3 ONLINE    MAXMHZ
+  0    0      0    0 0:0:0:0          yes 3730.7351
+  1    1      0    0 1:1:1:0          yes 3730.7351
+  2    2      0    0 2:2:2:0          yes 3730.7351
+  3    3      0    0 3:3:3:0          yes 3730.7351
+  4    4      0    0 4:4:4:1          yes 3730.7351
+  5    5      0    0 5:5:5:1          yes 3730.7351
+  6    6      0    0 6:6:6:1          yes 3730.7351
+  7    7      0    0 7:7:7:1          yes 3730.7351
+  8    8      0    0 8:8:8:2          yes 3730.7351
+  9    9      0    0 9:9:9:2          yes 3730.7351
+ 10   10      0    0 10:10:10:2       yes 3730.7351
+ 11   11      0    0 11:11:11:2       yes 3730.7351
+ 12   12      0    0 12:12:12:3       yes 3730.7351
+ 13   13      0    0 13:13:13:3       yes 3730.7351
+ 14   14      0    0 14:14:14:3       yes 3730.7351
+ 15   15      0    0 15:15:15:3       yes 3730.7351
+ 16    0      0    0 0:0:0:0          yes 3730.7351
+ 17    1      0    0 1:1:1:0          yes 3730.7351
+ 18    2      0    0 2:2:2:0          yes 3730.7351
+ 19    3      0    0 3:3:3:0          yes 3730.7351
+ 20    4      0    0 4:4:4:1          yes 3730.7351
+ 21    5      0    0 5:5:5:1          yes 3730.7351
+ 22    6      0    0 6:6:6:1          yes 3730.7351
+ 23    7      0    0 7:7:7:1          yes 3730.7351
+ 24    8      0    0 8:8:8:2          yes 3730.7351
+ 25    9      0    0 9:9:9:2          yes 3730.7351
+ 26   10      0    0 10:10:10:2       yes 3730.7351
+ 27   11      0    0 11:11:11:2       yes 3730.7351
+ 28   12      0    0 12:12:12:3       yes 3730.7351
+ 29   13      0    0 13:13:13:3       yes 3730.7351
+ 30   14      0    0 14:14:14:3       yes 3730.7351
+ 31   15      0    0 15:15:15:3       yes 3730.7351
+
+BOOT_IMAGE=/boot/vmlinuz-7.0.0-43-generic root=UUID=afaa0187-5313-4dd8-8291-f97d7e52d75c ro irqaffinity=0,7-16,23-31 rcu_nocbs=1-6,17-22
+Linux <host> 7.0.0-43-generic #43-Ubuntu SMP PREEMPT_DYNAMIC Fri Oct 23 13:25:25 UTC 2026 x86_64 GNU/Linux
+PRETTY_NAME="Ubuntu 26.04.1 LTS"
+NAME="Ubuntu"
+VERSION_ID="26.04"
+VERSION="26.04.1 LTS (Resolute Raccoon)"
+VERSION_CODENAME=resolute
+ID=ubuntu
+ID_LIKE=debian
+HOME_URL="https://www.ubuntu.com/"
+SUPPORT_URL="https://help.ubuntu.com/"
+BUG_REPORT_URL="https://bugs.launchpad.net/ubuntu/"
+PRIVACY_POLICY_URL="https://www.ubuntu.com/legal/terms-and-policies/privacy-policy"
+UBUNTU_CODENAME=resolute
+LOGO=ubuntu-logo
+
+               total        used        free      shared  buff/cache   available
+Mem:              62           1          54           0           7          61
+Swap:              7           0           7
+
+29.1.3
+
+cores: 16 physical; benchmark CPUs 1-6,17-22, OS CPUs 0,7-16,23-31
+kernel: 7.0.0-43-generic
+cmdline: BOOT_IMAGE=/boot/vmlinuz-7.0.0-43-generic root=UUID=afaa0187-5313-4dd8-8291-f97d7e52d75c ro irqaffinity=0,7-16,23-31 rcu_nocbs=1-6,17-22
+governor: 32 performance
+boost: boost=0 (run.py wants boost=0, or no_turbo=1)
+init.scope AllowedCPUs=0 7-16 23-31
+system.slice AllowedCPUs=0 7-16 23-31
+user.slice AllowedCPUs=0 7-16 23-31
+bench.slice AllowedCPUs=0-31
+docker: cgroup 2, driver systemd
+daemon.json: {"cgroup-parent":"bench.slice","exec-opts":["native.cgroupdriver=systemd"]}
+workqueue cpumask: ff81ff81
+interrupts landing on benchmark CPUs: 36 (per-CPU timer and IPI interrupts are not listed here)
+services: irqbalance=inactive tuned=inactive power-profiles-daemon=inactive auto-cpufreq=inactive ondemand=inactive
+unbound kernel threads allowed on benchmark CPUs: 0
+PID 1 allowed CPUs: 0,7-16,23-31

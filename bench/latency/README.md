@@ -18,8 +18,11 @@ against a direct-to-backend baseline. It is meant to answer the comparison asked
   `setup-host.sh` (PLAN.md §3), the baseline is clean up to 200,000 req/s
   (p99 under 1 ms, nothing over 10 ms): the stalls seen on the desktop machine
   were host noise.
-  Next: milestone 8, the S1 sweep of all four proxies and the baseline, on
-  the reference host. No published results yet.
+  Milestone 8's measurements are done (S1 for all four proxies and the
+  baseline, on a rented EPYC 7313P rather than the 7700X):
+  [`findings/2026-11-19-s1-epyc/`](findings/2026-11-19-s1-epyc/README.md).
+  Next: the method review those findings raise, before S2–S4. No published
+  results yet.
 
 ## Benchmark host
 
