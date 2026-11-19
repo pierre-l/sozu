@@ -15,6 +15,25 @@ oha ghcr.io/hatoo/oha:1.17.0@sha256:9e8cd7468794d692acda410de42738aa1d2fa0268a5c
 # still in development. The Debian variant rather than Alpine's, so that it
 # runs on glibc like Sōzu's build.
 haproxy docker.io/library/haproxy:3.4.8@sha256:ae3c7962a174bd8a793e91403b7ca63bb2b355e311a1aa5d90fac353bbfec294
+#
+# nginx 1.30.7, the official image (Debian trixie, glibc, OpenSSL 3.5.7),
+# pinned 2026-11-19 (image id sha256:116ac237607e9329e45b7d5afb863aead759d8e1a2279b3c4ddac86b6d60d0e3).
+# 1.30 is nginx's stable line (the `stable` tag pointed at the same image);
+# mainline, 1.31, is where new features land first. Debian rather than
+# Alpine, for glibc as with HAProxy and Sōzu; every variant runs the same
+# master and worker processes. run.py runs /usr/sbin/nginx as the entrypoint,
+# without the image's script, and samples the worker.
+nginx docker.io/library/nginx:1.30.7@sha256:7fad6c0dff97965adbddf28027d934b111fc0221a554315dc274712f3fba24d3
+#
+# Traefik 3.7.19 (Go 1.27.4), the official image, pinned 2026-11-19 (image
+# id sha256:8944b2f2cff92fb467db5d2abe00ede4d3582a8fb1f7b7e468cd076e80ddff8a).
+# The current v3 release (the `v3` and `latest` tags pointed at the same
+# image; 3.8 is a release candidate), and 3.4 or later, as PLAN.md §3 needs
+# for disableSessionTickets. The image is Alpine-based, its only Linux
+# variant; Traefik is one statically linked Go binary, so the libc does not
+# matter, and one process, which run.py runs as the entrypoint, without the
+# image's script.
+traefik docker.io/library/traefik:v3.7.19@sha256:a6c0194dda77bcb804824580f36fa7edc56e315b1acfe933366c8b52844a78a4
 
 # A locally built image has no registry digest. It is pinned by its image id
 # (`id=`), which steps run, together with how it was built: `source=` (repo

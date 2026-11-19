@@ -8,16 +8,16 @@ against a direct-to-backend baseline. It is meant to answer the comparison asked
 - **Status:** milestones 1 (the backend server, [`backend/`](backend/README.md)),
   2 (the `run.py` skeleton, baseline only), 3 (oha's behaviour, its ceiling and
   the client-headroom checks), 4 (the client cross-check, with wrk2 and a
-  patched oha, [`CLIENT.md`](CLIENT.md#sweep-results-2026-11-17)) and 5 (Sōzu
+  patched oha, [`CLIENT.md`](CLIENT.md#sweep-results-2026-11-17)), 5 (Sōzu
   and HAProxy over HTTP: their configs in [`configs/`](configs/), HAProxy's
   image in [`images.lock`](images.lock), the correctness check and the smoke
-  test, [below](#proxies-and-the-smoke-test)) are done.
+  test, [below](#proxies-and-the-smoke-test)) and 6 (nginx and Traefik over
+  HTTP, the same way) are done.
   Stock oha stays the client. On the isolated reference host prepared by
   `setup-host.sh` (PLAN.md §3), the baseline is clean up to 200,000 req/s
   (p99 under 1 ms, nothing over 10 ms): the stalls seen on the desktop machine
   were host noise.
-  Next: milestone 6 (nginx and Traefik over HTTP). No
-  published results yet.
+  Next: milestone 7 (`analyze.py`). No published results yet.
 
 ## Benchmark host
 
@@ -52,19 +52,19 @@ only for disk I/O issued from that CPU. A baseline step at 50,000 req/s (1 KiB,
 ## Running
 
 `run.py` uses only the Python standard library. As it stands it runs steps
-against the backend directly (the baseline) or through Sōzu or HAProxy, and
-applies the client-headroom and correctness checks of PLAN.md §6; nginx,
-Traefik, the scenarios, the backend-headroom check and `analyze.py` come with
-later milestones.
+against the backend directly (the baseline) or through Sōzu, HAProxy, nginx
+or Traefik, and applies the client-headroom and correctness checks of
+PLAN.md §6; the scenarios, the backend-headroom check and `analyze.py` come
+with later milestones.
 
 ```bash
 cd bench/latency
 python3 -I run.py --rate 20000                # 70 s at 20,000 req/s, 64 connections, /1kib, against the backend
 python3 -I run.py --rate 20000 --proxy sozu   # the same through Sōzu, on the proxy CPU
-python3 -I run.py --rate 20000 50000 --proxy baseline sozu haproxy --repetitions 3
+python3 -I run.py --rate 20000 50000 --proxy baseline sozu haproxy nginx traefik --repetitions 3
                                               # one block of steps per target, each on a fresh proxy start;
                                               # the order rotates per repetition
-python3 -I run.py --smoke --proxy sozu haproxy  # the smoke test, see below
+python3 -I run.py --smoke --proxy sozu haproxy nginx traefik  # the smoke test, see below
 python3 -I run.py --rate 50000 100000 150000  # one step per rate, in order, on one backend
 python3 -I run.py --rate 50000 100000 --client oha oha-prealloc --repetitions 3
                                               # at each rate one step per client; the order rotates per repetition
@@ -98,9 +98,9 @@ Nothing needs root and `run.py` changes no system setting.
 
 `--proxy` puts a proxy between the client and the backend (PLAN.md §3). Each
 block of steps gets a fresh start of its proxy, on a free loopback port, from
-a template in [`configs/`](configs/) rendered with that port and the
-backend's; the rendered file and its SHA-256 go into the run directory, with
-the template's SHA-256. Before the first timed step of a block, `run.py`
+its templates in [`configs/`](configs/) rendered with that port and the
+backend's; the rendered files and their SHA-256 go into the run directory,
+with the templates' SHA-256. Before the first timed step of a block, `run.py`
 waits until a GET of every endpoint comes back through the proxy with status
 200 and the endpoint's size; after each step it checks the proxy is still the
 process it started; after the block, it stops it (also on errors, Ctrl-C and
@@ -122,13 +122,36 @@ SIGTERM).
   image's entrypoint would add. `nbthread 1`, `maxconn 20000`, no logging,
   `http-reuse safe`, keep-alive on both sides, and Sōzu's timeouts. It is
   stopped with `docker stop` (a soft stop).
-- Both add `X-Forwarded-For`, `-Proto` and `-Port`; Sōzu also adds `Sozu-Id`
-  and `X-Request-Id`, which cannot be turned off (PLAN.md §3, known
-  differences).
+- **nginx** ([`configs/nginx.conf`](configs/nginx.conf)) is the official
+  1.30 (stable) image pinned in `images.lock`, run the same way with
+  `/usr/sbin/nginx` as the entrypoint, in the foreground: its master, the
+  container's process, and one worker, its child, which does the proxying
+  and is what `run.py` samples (the master only handles signals). 40,000
+  `worker_connections` (nginx counts the backend's too), no access log,
+  errors from `warn` on, keep-alive on both sides with an idle-connection
+  cache as large as the client connections can be and up to 10^9 requests
+  per connection (1,000 by default), unbuffered through one 16 KiB buffer like the others, and
+  Sōzu's timeouts. It is stopped with `docker stop` (`SIGQUIT`, a soft
+  stop).
+- **Traefik** ([`configs/traefik.toml`](configs/traefik.toml), its static
+  configuration, and [`configs/traefik-dynamic.toml`](configs/traefik-dynamic.toml),
+  the route read by its file provider, both rendered, mounted and hashed) is
+  the official 3.7 image pinned in `images.lock`, run the same way with
+  `/usr/local/bin/traefik` as the entrypoint and `GOMAXPROCS=1`, as one
+  process. No version check, telemetry, API or access log, its log at
+  `WARN`, a backend pool of up to 20,000 idle connections, and Sōzu's
+  timeouts as far as Go has them. It is stopped with `docker stop`.
+- All four add `X-Forwarded-For`, `-Proto` and `-Port` (Traefik's other
+  forwarding headers are removed); Sōzu also adds `Sozu-Id` and
+  `X-Request-Id`, which cannot be turned off, and nginx and Traefik a `Date`
+  response header (PLAN.md §3, known differences).
 
-The proxy's CPU (Sōzu's worker, HAProxy's process) is sampled over the
-window like the backend's, with its resident memory; no check applies to it
-yet.
+PLAN.md §3 lists each choice and the differences the configs cannot remove,
+Traefik's Go runtime among them.
+
+The proxy's CPU (Sōzu's and nginx's worker, HAProxy's and Traefik's
+process, every thread of it) is sampled over the window like the backend's,
+with its resident memory; no check applies to it yet.
 
 `--smoke` is the smoke test of milestone 5: for the baseline and each
 `--proxy`, one 5 s step per endpoint (`/0b`, `/1kib`, `/100kib`, `/1mib`) at
@@ -147,6 +170,11 @@ to 4 (governor `powersave`, boost on), for the baseline, Sōzu
 `bench/latency/`) and HAProxy 3.4.8: 12 steps, 500
 requests each, every one 200 with the right size (run
 `20261119T094555Z-1e3c5773-dirty`, kept in the gitignored `results/`).
+It passed again on 2026-11-19 on the same machine and settings for the
+baseline and all four proxies, Sōzu built from `de41b228`, HAProxy 3.4.8,
+nginx 1.30.7 and Traefik 3.7.19: 20 steps, 500 requests each, every one 200
+with the right size, and nothing in nginx's log; Traefik's has only its two
+startup warnings (run `20261119T112933Z-de41b228-dirty`).
 
 What a run does, in order:
 
@@ -207,11 +235,11 @@ Each run writes `results/<UTC time>-<git sha>[-dirty]/` (gitignored):
 
 | File | Content |
 |---|---|
-| `run.json` | Status, `mode` (`measurement` or `smoke`), `usable_for_measurement` and why not, start and end times, kernel, CPU model, governor, boost, git SHA and dirty state, the CPU split, every client's image (`clients`: its lock name, the reference or id it runs by, its id, and for a local image its tag's id and how it was built), every proxy (`proxies`: its config template and its SHA-256; Sōzu's binary path, SHA-256, `--version`, features, and the build command, rustc and git SHA when built here; HAProxy's image), every proxy start (`proxy_instances`: address, rendered config and its SHA-256, command, pids, CPU affinity, file-descriptor limit, the routing check, exit status), the repetitions, the backend binary's SHA-256 and version, the smoke test's verdict, and every command run |
+| `run.json` | Status, `mode` (`measurement` or `smoke`), `usable_for_measurement` and why not, start and end times, kernel, CPU model, governor, boost, git SHA and dirty state, the CPU split, every client's image (`clients`: its lock name, the reference or id it runs by, its id, and for a local image its tag's id and how it was built), every proxy (`proxies`: its config templates and their SHA-256; Sōzu's binary path, SHA-256, `--version`, features, and the build command, rustc and git SHA when built here; the image of HAProxy, nginx and Traefik), every proxy start (`proxy_instances`: address, rendered configs and their SHA-256, command, pids (the worker's for Sōzu and nginx), CPU affinity, file-descriptor limit, the routing check, exit status), the repetitions, the backend binary's SHA-256 and version, the smoke test's verdict, and every command run |
 | `lscpu-e.txt` | The `lscpu -e` output the CPU split was derived from |
 | `backend.log` | The backend's stdout and stderr |
-| `proxies/r<rep>-<proxy>/` | One proxy start: its rendered config (`sozu.toml`, `haproxy.cfg`) and its stdout and stderr (`sozu.log`, `haproxy.log`) |
-| `steps/<NNN>-<proxy>-<path>-c<conns>-q<rate>-<client>/step.json` | `mode` and `usable_for_measurement`, target rate, connections, URL, proxy (`baseline`, `sozu` or `haproxy`) and `proxy_identity` (its start, address, CPUs, sampled pid, binary or image, rendered config and template with their SHA-256), the client (`client_name`, `client_tool`), the exact `image` it ran, its `client_args` and the whole `command`, the repetition, duration and warm-up, start and end times, load average, exit code; then `requests` (scheduled, rows before, in and after the window, shortfall, achieved rate, status codes and body sizes in the window and in the whole csv), `cpu` (client total, user and system, backend and proxy CPU over the window, in percent of one CPU, the proxy's largest RSS in KiB, and every CPU's busy share), `client` (the container's pid, cgroup and file-descriptor limit), `checks` with each check's value, limit and verdict, `valid`, `invalid_reasons`, and the raw once-a-second `cpu_samples` |
+| `proxies/r<rep>-<proxy>/` | One proxy start: its rendered configs (`sozu.toml`, `haproxy.cfg`, `nginx.conf`, `traefik.toml` and `traefik-dynamic.toml`) and its stdout and stderr (`<proxy>.log`) |
+| `steps/<NNN>-<proxy>-<path>-c<conns>-q<rate>-<client>/step.json` | `mode` and `usable_for_measurement`, target rate, connections, URL, proxy (`baseline`, `sozu`, `haproxy`, `nginx` or `traefik`) and `proxy_identity` (its start, address, CPUs, sampled pid, binary or image, and `configs`: each rendered config and its template, with their SHA-256), the client (`client_name`, `client_tool`), the exact `image` it ran, its `client_args` and the whole `command`, the repetition, duration and warm-up, start and end times, load average, exit code; then `requests` (scheduled, rows before, in and after the window, shortfall, achieved rate, status codes and body sizes in the window and in the whole csv), `cpu` (client total, user and system, backend and proxy CPU over the window, in percent of one CPU, the proxy's largest RSS in KiB, and every CPU's busy share), `client` (the container's pid, cgroup and file-descriptor limit), `checks` with each check's value, limit and verdict, `valid`, `invalid_reasons`, and the raw once-a-second `cpu_samples` |
 | `steps/.../oha.csv.gz` | oha's csv (both oha clients), gzipped, one row per successful request (about 20 MB for 70 s at 20,000 req/s, 200 MB at 200,000); left as `oha.csv` if oha failed or its csv is not oha's |
 | `steps/.../oha.stderr` | the client's stderr |
 
