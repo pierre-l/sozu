@@ -46,8 +46,10 @@ drop-in. CPU pinning is the point of the test bed (§3), so podman is not used.
   in the measured window. So are requests still waiting in oha for a connection
   at the deadline: with `-w` oha drops them without a row or an error.
   `--output-format json` (fixed percentiles up to p99.99, status-code and error
-  breakdowns) is used for the smoke test; it was used to check the failure
-  accounting in milestone 3 ([`CLIENT.md`](CLIENT.md)).
+  breakdowns) was used to check the failure accounting in milestone 3
+  ([`CLIENT.md`](CLIENT.md)). It was also meant for the smoke test, but it
+  has no body sizes: the smoke test of milestone 5 reads the csv instead,
+  which has each response's status and size (corrected in milestone 5).
 - `--disable-keepalive` covers the no-keep-alive scenario; `--connect-to` maps a
   hostname to `127.0.0.1` so SNI works without editing `/etc/hosts`.
 
@@ -167,7 +169,7 @@ measured, and the backend-headroom check in §6 stands in for that requirement.
 |---|---|---|---|---|
 | One worker | `worker_count = 1` | `nbthread 1` | `worker_processes 1` | `GOMAXPROCS=1` |
 | Connection limits raised | `max_connections` | `maxconn` | `worker_connections` | defaults are high enough |
-| Access logs | off | off | `access_log off` | off (default) |
+| Access logs | off: `log_level = "warn"` (see below) | off: no `log` line | `access_log off` | off (default) |
 | Backend keep-alive | per client session (see below) | `http-reuse safe` | `upstream keepalive` + `proxy_http_version 1.1` + empty `Connection` header | pooled by default |
 | TLS | ECDSA P-256 certificate, TLS 1.3 only, same certificate for all |
 | TLS session resumption | off: `send_tls13_tickets = 0` | `no-tls-tickets` + `tune.ssl.cachesize 0` | `ssl_session_tickets off` + `ssl_session_cache off` | `disableSessionTickets` TLS option (Traefik ≥ 3.4) |
@@ -180,6 +182,34 @@ or later, the first release with `disableSessionTickets`.
 
 The configs follow each project's own tuning guidance and are published with
 the results, so a mistuned proxy can be spotted and corrected.
+
+Decisions made in milestone 5, which this plan had left open
+([`configs/`](configs/), [`README.md`](README.md#proxies-and-the-smoke-test)):
+
+- **Sōzu's processes.** Its main process runs on the OS CPUs (`taskset`),
+  and its one worker, which does all the proxying, is moved alone to the
+  proxy CPU before the first request. The main process only serves the
+  command socket; on the proxy CPU it would compete with the worker.
+- **HAProxy's process.** The official image's entrypoint starts HAProxy in
+  master-worker mode; `run.py` runs `haproxy -db` directly, so the container
+  holds one process, on the proxy CPU. HAProxy is the 3.4 LTS release
+  (3.4.8, Debian variant, `images.lock`). Its other settings stay at their
+  defaults: `tune.bufsize` 16384 (Sōzu's buffers are 16393), no splicing
+  (Sōzu's default build has no `splice` feature either), and no `cpu-map`,
+  the container's cpuset having one CPU.
+- **Sōzu's access logs.** Sōzu has no switch for them: it logs a successful
+  request at info and a failed one at error, so `log_level = "warn"` turns
+  off the former and keeps every error.
+- **Connection limits.** 20,000 client connections for every proxy (S2 goes
+  to 16,384), and a file-descriptor limit of 65,536 for HAProxy's container,
+  two per connection; Sōzu raises its own.
+- **Forwarding headers.** Both add `X-Forwarded-For`, `X-Forwarded-Proto`
+  and `X-Forwarded-Port`: Sōzu with `forwarded_headers = "x_forwarded"`
+  (its default also adds an RFC 7239 `Forwarded`), HAProxy with `option
+  forwardfor` and two `http-request set-header` rules.
+- **Timeouts.** Sōzu's defaults, written out, and the same in HAProxy:
+  connect 3 s, client 60 s, server 30 s, request 10 s, and 60 s for an idle
+  client connection.
 
 Known differences, reported rather than hidden:
 
@@ -196,6 +226,9 @@ Known differences, reported rather than hidden:
   beyond `--cpuset-cpus`) and Sōzu does not; one S1 sweep of Sōzu in a container
   measures the difference, which is treated as negligible if it stays within
   the 10% repetition spread of §6.
+- **Sōzu's own headers.** Sōzu adds a `Sozu-Id` header to every request and
+  response and an `X-Request-Id` to every request; it can rename `Sozu-Id`
+  but not drop either (found in milestone 5). HAProxy adds neither.
 
 Every version, image digest and a hash of every config file are recorded with the
 results.
@@ -278,8 +311,11 @@ A step is marked **invalid** and excluded from the curves when any of these fail
   run.
 - **Backend headroom:** the baseline's knee rate must be above every proxy's knee
   at the same settings.
-- **Correctness:** every row has the expected `status` and `bytes` (csv columns).
-  Failed requests, which have no row, are caught by the achieved-rate check.
+- **Correctness:** every row has the expected `status` and `bytes` (csv columns),
+  the warm-up's rows included. Failed requests, which have no row, are caught
+  by the achieved-rate check. With wrk2, which counts only statuses above 399
+  and no sizes, no such status. The smoke test also requires a shortfall of
+  zero.
 - **Sample count:** p99.9 is reported only when the step has at least 100,000
   measured requests.
 
@@ -320,6 +356,11 @@ before any proxy config is written.
    image, and the smoke test: one low-rate step per proxy that checks status codes
    and body sizes. Two proxies settle the harness before it is repeated four times.
    *Done when* both pass the smoke test.
+   Status: done on 2026-11-19 (`run.py --smoke`, [`README.md`](README.md#proxies-and-the-smoke-test)).
+   The smoke test is one 5 s step per endpoint at 100 req/s for the
+   baseline and each proxy, and runs on any CPU governor: it is a
+   functional check, never a measurement. Steps also record the proxy's CPU
+   and RSS.
 6. **nginx and Traefik over HTTP.** Their configs and image pins.
    *Done when* all four pass the smoke test.
 7. **`analyze.py`.** Drop the warm-up rows, compute the percentiles, take the

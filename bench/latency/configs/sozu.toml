@@ -1,0 +1,73 @@
+# Sōzu for the latency benchmark (PLAN.md §3, "Making the proxies comparable").
+#
+# A template: run.py renders it once per proxy start, filling the
+# placeholders (the listen address is a free loopback port, the backend's
+# port is dynamic), writes the result to the run directory and records its
+# SHA-256 with the results. Everything else is fixed here.
+#
+# run.py starts the main process with taskset on the OS CPUs and moves the
+# worker, every thread of it, to the proxy CPU before the first timed step,
+# so that the main process (idle once the worker runs) never competes with it.
+
+# A temporary directory, never the repository: a unix socket path is limited
+# to 108 bytes.
+command_socket = "${command_socket}"
+
+# Access logs off. Sōzu has no switch for them: a successful request is
+# logged at info and a failed one at error (`log_access!` in
+# command/src/logging/logs.rs), so `warn` drops the former and keeps every
+# error, the startup alerts and the warnings. The log goes to stdout, which
+# run.py writes to sozu.log in the run directory.
+log_level = "warn"
+log_target = "stdout"
+
+# One worker (PLAN.md §3). A crashed worker is not restarted: run.py checks
+# after every step that the worker it pinned is still the one running.
+worker_count = 1
+worker_automatic_restart = false
+# run.py pins the processes itself: this option would put the main process on
+# CPU 0 and the worker on CPU 1, whatever the CPU split.
+handle_process_affinity = false
+
+# Client connections: PLAN.md §4 S2 goes up to 16,384 (the 500 of
+# bin/config.toml would refuse most of them). Sōzu raises its own soft
+# RLIMIT_NOFILE to the two descriptors per connection it needs.
+max_connections = ${max_connections}
+# Each request stream takes two buffers from the pool (bin/config.toml: "max_buffers =
+# number of concurrent requests * 2"); the pool grows on demand from
+# min_buffers, so the ceiling costs nothing until it is used.
+max_buffers = ${max_buffers}
+# The default, and the minimum HTTP/2 needs (CLAUDE.md, doc/configure.md).
+buffer_size = 16393
+
+# The defaults, written out so they can be compared with haproxy.cfg's
+# timeouts: front (client) 60 s, back (server) 30 s, connect 3 s, request 10 s.
+front_timeout = 60
+back_timeout = 30
+connect_timeout = 3
+request_timeout = 10
+
+activate_listeners = true
+
+[[listeners]]
+protocol = "http"
+address = "${listen_address}"
+# The X-Forwarded-For, -Proto and -Port headers, which haproxy.cfg adds too;
+# the default, "both", would also add an RFC 7239 Forwarded header. Sōzu
+# adds Sozu-Id (request and response) and X-Request-Id (request) whatever
+# this says (PLAN.md §3, known differences).
+forwarded_headers = "x_forwarded"
+
+[clusters.backend]
+protocol = "http"
+load_balancing = "ROUND_ROBIN"
+# oha sends `Host: 127.0.0.1:<port>`; the hostname matches it without the port.
+frontends = [
+    { address = "${listen_address}", hostname = "127.0.0.1" },
+]
+# Backend keep-alive: Sōzu keeps the backend connection of a client session
+# open and reuses it for that session's next requests; there is no pool
+# shared between sessions (#124, PLAN.md §3, known differences).
+backends = [
+    { address = "${backend_address}", backend_id = "latency-backend" },
+]
