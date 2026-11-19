@@ -3,13 +3,13 @@
 
     python3 -I compare.py [--keep-csv] <run dir>... > report.txt
 
-For every step of the given run.py result directories: oha clients' latency
-percentiles computed from their csv over the measured window (rows whose
-request-start is in [warm-up, duration)), with TTFB, the count over 10 ms
-and the stall episodes; wrk2's from its step.json. Then one table per rate
-(every repetition, and the median/min/max where there are several), and the
-agreement of each oha client with wrk2 on p50 and p99 against the 10%
-criterion of PLAN.md §7 milestone 4, |oha - wrk2| / wrk2 <= 10%.
+For every oha step of the given run.py result directories (oha or
+oha-prealloc): the latency percentiles computed from its csv over the
+measured window (rows whose request-start is in [warm-up, duration)), with
+TTFB, the count over 10 ms and the stall episodes. Then one table per rate
+(every repetition, and the median/min/max where there are several). A step
+of any other client is skipped: the runs of milestone 4 hold some, from the
+cross-check client it dropped (CLIENT.md).
 
 A stall episode is a run of consecutive 100 ms slots, by release time
 (request-start - (request-duration - Response-delay), the time oha stamped
@@ -37,7 +37,6 @@ from pathlib import Path
 SLOW_MS = 10.0
 SLOT_S = 0.1
 PERCENTILES = (50, 90, 99, 99.9, 99.99)
-AGREEMENT = 0.10
 
 
 def nearest_rank(sorted_values, p: float) -> float:
@@ -100,44 +99,22 @@ def summarize_oha(step_dir: Path, meta: dict) -> dict:
     }
 
 
-def wrk2_over(distribution: dict, threshold_ms: float) -> tuple[int, int]:
-    """Bounds on the count over ``threshold_ms`` from wrk2's percentile spectrum."""
-    total = distribution["count"]
-    below = [row[2] for row in distribution["spectrum"] if row[0] <= threshold_ms]
-    above = [row[2] for row in distribution["spectrum"] if row[0] > threshold_ms]
-    upper = total - (below[-1] if below else 0)
-    lower = total - above[0] if above else 0
-    return max(0, lower), upper
-
-
-def summarize_wrk2(meta: dict) -> dict:
-    wrk2 = meta["wrk2"]
-    latency = dict(wrk2["latency_ms"])
-    return {
-        "rows_window": meta["requests"]["measured"],
-        "latency_ms": latency,
-        "uncorrected_ms": wrk2["uncorrected_latency_ms"],
-        "over_10ms_bounds": wrk2_over(wrk2["latency"], SLOW_MS),
-        "socket_errors": meta["requests"]["socket_errors"],
-        "non_2xx_or_3xx": meta["requests"]["non_2xx_or_3xx"],
-    }
-
-
 def step_summary(step_dir: Path, keep_csv: bool) -> dict | None:
     meta = json.loads((step_dir / "step.json").read_text())
     if meta.get("status") != "completed":
         return None
+    if meta["client_tool"] != "oha":
+        print(f"skipped {step_dir.parent.parent.name}/{step_dir.name}: {meta['client_tool']}, not oha",
+              file=sys.stderr, flush=True)
+        return None
     cached = step_dir / "compare.json"
     if cached.exists():
         data = json.loads(cached.read_text())
-    elif meta["client_tool"] == "oha":
+    else:
         data = summarize_oha(step_dir, meta)
         cached.write_text(json.dumps(data, indent=1) + "\n")
         if not keep_csv:
             (step_dir / meta["csv"]).unlink()
-    else:
-        data = summarize_wrk2(meta)
-        cached.write_text(json.dumps(data, indent=1) + "\n")
     busy = meta["cpu"]["host_cpu_busy_percent"] or {}
     return {
         "step": f"{step_dir.parent.parent.name}/{step_dir.name}",
@@ -153,11 +130,6 @@ def step_summary(step_dir: Path, keep_csv: bool) -> dict | None:
         "loadavg": meta.get("loadavg_end"),
         **data,
     }
-
-
-def agreement(oha: float, wrk2: float) -> str:
-    diff = (oha - wrk2) / wrk2
-    return f"{diff:+.0%} {'agree' if abs(diff) <= AGREEMENT else 'DISAGREE'}"
 
 
 def main(argv: list[str]) -> int:
@@ -178,16 +150,16 @@ def main(argv: list[str]) -> int:
     for rate in sorted(by_rate):
         print(f"\n## {rate:,} req/s\n")
         print("| client | rep | valid | achieved | client CPU | p50 | p90 | p99 | p99.9 | max | over 10 ms |"
-              " TTFB or uncorrected p50 / p99 | step |")
+              " TTFB p50 / p99 | step |")
         print("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
         for row in sorted(by_rate[rate], key=lambda r: (r["client"], r["repetition"], r["step"])):
             lat = row["latency_ms"]
-            second = row.get("ttfb_ms") or row.get("uncorrected_ms") or {}
-            over = row.get("over_10ms", row.get("over_10ms_bounds"))
+            ttfb = row["ttfb_ms"]
+            over = row["over_10ms"]
             print(f"| {row['client']} | {row['repetition']} | {'yes' if row['valid'] else 'NO ' + ','.join(row['invalid'])}"
                   f" | {row['achieved']:.0f} | {row['client_cpu']} | {lat['p50']:.3f} | {lat['p90']:.3f}"
                   f" | {lat['p99']:.3f} | {lat['p99.9']:.2f} | {lat['max']:.1f} | {over}"
-                  f" | {second.get('p50', float('nan')):.3f} / {second.get('p99', float('nan')):.3f} | {row['step']} |")
+                  f" | {ttfb['p50']:.3f} / {ttfb['p99']:.3f} | {row['step']} |")
         clients = sorted({r["client"] for r in by_rate[rate]})
         medians = {}
         for client in clients:
@@ -201,10 +173,6 @@ def main(argv: list[str]) -> int:
                       f" ({spread['p99'][0]:.3f}-{spread['p99'][1]:.3f}), p99.9 {medians[client]['p99.9']:.2f}"
                       f" ({spread['p99.9'][0]:.2f}-{spread['p99.9'][1]:.2f}), max {medians[client]['max']:.1f}"
                       f" ({spread['max'][0]:.1f}-{spread['max'][1]:.1f})")
-        if "wrk2" in medians:
-            for client in (c for c in clients if c != "wrk2"):
-                print(f"\n{client} vs wrk2 (medians): p50 {agreement(medians[client]['p50'], medians['wrk2']['p50'])},"
-                      f" p99 {agreement(medians[client]['p99'], medians['wrk2']['p99'])}")
         for row in by_rate[rate]:
             if row.get("episodes"):
                 print(f"\nstall episodes, {row['step']} (release time s, slow requests, max ms, result index,"

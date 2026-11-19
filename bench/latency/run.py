@@ -7,11 +7,11 @@ backend directly, the baseline, or Sōzu or HAProxy in front of it, on the
 proxy CPU) runs one client step per target rate and client. It samples the
 client's, the backend's and the proxy's CPU over the measured window,
 applies the client-headroom and correctness checks of PLAN.md §6 and writes
-everything to ``results/<run-id>/``. The client is oha (the benchmark's),
-the locally built oha-prealloc, or wrk2 (the cross-check of milestone 4).
-``--smoke`` runs the smoke test of milestone 5 instead: one short low-rate
-step per backend endpoint for the baseline and each proxy. nginx, Traefik,
-the scenarios and the analysis come in later milestones.
+everything to ``results/<run-id>/``. The client is oha (the benchmark's)
+or the locally built oha-prealloc. ``--smoke`` runs the smoke test of
+milestone 5 instead: one short low-rate step per backend endpoint for the
+baseline and each proxy. nginx, Traefik, the scenarios and the analysis come
+in later milestones.
 
 Standard library only; run it with ``python3 -I run.py``. Every function that
 touches the system (sysfs, subprocesses, the clock) is kept small, so the
@@ -713,187 +713,6 @@ def request_accounting(summary: CsvSummary, target_rate: int, warmup_s: int, dur
 
 
 # --------------------------------------------------------------------------
-# wrk2's output (PLAN.md §7, milestone 4)
-
-# wrk2 (giltene/wrk2 at 44a94c1, src/wrk.h and src/wrk.c): each thread opens
-# connections / threads connections, staggered 5 ms apart, and resets its
-# latency histograms once ("calibrate") CALIBRATE_DELAY_MS + 5 ms per
-# connection after it starts; only what completes after that is in the
-# percentiles. Every thread stops at the same deadline, ``-d`` after the
-# start. The request count it prints covers the whole run, calibration
-# included.
-WRK2_CALIBRATE_DELAY_MS = 10_000
-WRK2_CONNECT_STAGGER_MS = 5
-
-_WRK2_TIME_UNITS_MS = {"us": 1e-3, "ms": 1.0, "s": 1e3, "m": 60e3, "h": 3600e3}
-
-
-def wrk2_connections(connections: int, threads: int) -> int:
-    """The connections wrk2 opens: ``connections / threads`` per thread, rounded down."""
-    return connections // threads * threads
-
-
-def wrk2_window_s(connections: int, threads: int, duration_s: int) -> tuple[float, float]:
-    """The window wrk2's percentiles cover, in seconds from its start."""
-    start = (WRK2_CALIBRATE_DELAY_MS + connections // threads * WRK2_CONNECT_STAGGER_MS) / 1000
-    return start, float(duration_s)
-
-
-def parse_wrk2_time_ms(text: str) -> float:
-    """A wrk2 time (``63.00us``, ``0.88ms``, ``1.02s``, ``1.17m``) in milliseconds."""
-    match = re.fullmatch(r"(\d+(?:\.\d+)?)(us|ms|s|m|h)", text)
-    if not match:
-        raise BenchError(f"unexpected wrk2 time {text!r}")
-    # wrk2 prints 2 decimals of its unit, so 0.01 us at best: 6 decimals of
-    # a millisecond keep all of it and drop the float noise (700.00us is 0.7).
-    return round(float(match.group(1)) * _WRK2_TIME_UNITS_MS[match.group(2)], 6)
-
-
-def percentile_key(percent: str) -> str:
-    """``99.900`` -> ``p99.9``, ``100.000`` -> ``p100``."""
-    return "p" + format(float(percent), "g")
-
-
-# The percentiles every wrk2 latency distribution must have: step.json's
-# (``latency_summary``) and p100.
-WRK2_PERCENTILES = ("p50", "p90", "p99", "p99.9", "p99.99", "p100")
-
-_WRK2_DISTRIBUTION = re.compile(r"^\s*Latency Distribution \(HdrHistogram - (.+)\)$")
-# wrk2 pads a time in seconds to the width of one in ms or us: " 50.000%    1.19s "
-# ends with a space (seen at 150,000 req/s, milestone 4).
-_WRK2_PERCENTILE = re.compile(r"^\s*(\d+\.\d+)%\s+(\S+)\s*$")
-_WRK2_SPECTRUM_ROW = re.compile(r"^\s*(\d+\.\d+)\s+(\d+\.\d+)\s+(\d+)\s+(\S+)\s*$")
-_WRK2_MEAN = re.compile(r"^#\[Mean\s*=\s*([\d.]+), StdDeviation\s*=\s*([\d.]+)\]$")
-_WRK2_MAX = re.compile(r"^#\[Max\s*=\s*([\d.]+), Total count\s*=\s*(\d+)\]$")
-
-
-def parse_wrk2_distribution(lines: Sequence[str]) -> dict[str, object]:
-    """One ``Latency Distribution`` section: its percentiles, spectrum and footer.
-
-    The percentile lines are in wrk2's own units, rounded to 2 decimals; the
-    spectrum and the footer are in milliseconds with 3 decimals (HdrHistogram
-    with 3 significant digits, so to about 0.1%). A percentile step.json
-    reports that the section lacks is listed in ``missing_percentiles``
-    rather than raised: the step is then invalid (``wrk2_percentiles_check``),
-    and the run goes on.
-    """
-    percentiles: dict[str, float] = {}
-    spectrum: list[list[float]] = []
-    footer: dict[str, float] = {}
-    for line in lines:
-        if match := _WRK2_PERCENTILE.match(line):
-            percentiles[percentile_key(match.group(1))] = parse_wrk2_time_ms(match.group(2))
-        elif match := _WRK2_SPECTRUM_ROW.match(line):
-            spectrum.append([float(match.group(1)), float(match.group(2)), int(match.group(3))])
-        elif match := _WRK2_MEAN.match(line.strip()):
-            footer["mean_ms"], footer["stddev_ms"] = float(match.group(1)), float(match.group(2))
-        elif match := _WRK2_MAX.match(line.strip()):
-            footer["max_ms"], footer["count"] = float(match.group(1)), int(match.group(2))
-    missing = [key for key in WRK2_PERCENTILES if key not in percentiles]
-    if "count" not in footer or "mean_ms" not in footer:
-        raise BenchError("wrk2 latency distribution has no #[Mean ...] / #[Max ...] footer: output cut?")
-    return {"percentiles_ms": percentiles, "missing_percentiles": missing, **footer, "spectrum": spectrum}
-
-
-def parse_wrk2_output(text: str) -> dict[str, object]:
-    """wrk2's stdout with ``--latency`` (and ``-U``), as numbers.
-
-    ``latency`` is the corrected distribution (measured from when each
-    request should have been sent), ``uncorrected_latency`` the one measured
-    from the actual send (``-U`` only, else None). Socket errors and
-    non-2xx/3xx responses (status > 399) are only printed when not zero.
-    """
-    lines = text.splitlines()
-    result: dict[str, object] = {
-        "threads": None,
-        "connections_requested": None,
-        "calibration": [],
-        "latency": None,
-        "uncorrected_latency": None,
-        "socket_errors": {"connect": 0, "read": 0, "write": 0, "timeout": 0},
-        "non_2xx_or_3xx": 0,
-    }
-    sections: list[tuple[str, int]] = []
-    for i, line in enumerate(lines):
-        if match := _WRK2_DISTRIBUTION.match(line):
-            sections.append((match.group(1), i))
-        elif match := re.match(r"^\s*(\d+) threads and (\d+) connections$", line):
-            result["threads"], result["connections_requested"] = int(match.group(1)), int(match.group(2))
-        elif match := re.match(
-            r"^\s*Thread calibration: mean lat\.: ([\d.]+)ms, rate sampling interval: (\d+)ms$", line
-        ):
-            result["calibration"].append(  # type: ignore[union-attr]
-                {"mean_ms": float(match.group(1)), "sampling_interval_ms": int(match.group(2))}
-            )
-        elif match := re.match(r"^\s*(\d+) requests in (\S+), (\S+) read$", line):
-            result["requests"] = int(match.group(1))
-            result["runtime_s"] = parse_wrk2_time_ms(match.group(2)) / 1000
-            result["read"] = match.group(3)
-        elif match := re.match(r"^\s*Socket errors: connect (\d+), read (\d+), write (\d+), timeout (\d+)$", line):
-            result["socket_errors"] = dict(zip(("connect", "read", "write", "timeout"), map(int, match.groups())))
-        elif match := re.match(r"^\s*Non-2xx or 3xx responses: (\d+)$", line):
-            result["non_2xx_or_3xx"] = int(match.group(1))
-        elif match := re.match(r"^Requests/sec:\s+([\d.]+)$", line):
-            result["requests_per_s"] = float(match.group(1))
-    for n, (title, start) in enumerate(sections):
-        end = sections[n + 1][1] if n + 1 < len(sections) else len(lines)
-        if title.startswith("Recorded Latency"):
-            key = "latency"
-        elif title.startswith("Uncorrected Latency"):
-            key = "uncorrected_latency"
-        else:
-            raise BenchError(f"unexpected wrk2 latency distribution {title!r}")
-        if result[key] is not None:
-            raise BenchError(f"wrk2 output has two {title!r} distributions")
-        result[key] = parse_wrk2_distribution(lines[start + 1 : end])
-    if result["latency"] is None:
-        raise BenchError("wrk2 output has no recorded latency distribution: was it run with --latency?")
-    if "requests" not in result or "requests_per_s" not in result:
-        raise BenchError("wrk2 output has no 'requests in' or 'Requests/sec' line: output cut?")
-    return result
-
-
-def latency_summary(distribution: dict[str, object] | None) -> dict[str, float | None] | None:
-    """The percentiles step.json reports, in ms, from one parsed distribution (None if missing)."""
-    if distribution is None:
-        return None
-    percentiles: dict[str, float] = distribution["percentiles_ms"]  # type: ignore[assignment]
-    summary: dict[str, float | None] = {key: percentiles.get(key) for key in ("p50", "p90", "p99", "p99.9", "p99.99")}
-    summary["max"] = distribution["max_ms"]  # type: ignore[assignment]
-    return summary
-
-
-def wrk2_accounting(
-    parsed: dict[str, object], target_rate: int, connections: int, threads: int, duration_s: int
-) -> dict[str, object]:
-    """Scheduled requests, achieved rate and shortfall over wrk2's measured window.
-
-    The counterpart of ``request_accounting`` for oha: the measured requests
-    are the corrected histogram's count, over the window after calibration
-    (``wrk2_window_s``). wrk2 paces each connection at ``rate / connections``,
-    so the target holds whatever number of connections it opened.
-    """
-    start, end = wrk2_window_s(connections, threads, duration_s)
-    window_s = end - start
-    if window_s <= 0:
-        raise BenchError(f"wrk2 measures nothing in {duration_s} s: its calibration takes {start} s")
-    latency: dict[str, object] = parsed["latency"]  # type: ignore[assignment]
-    measured: int = latency["count"]  # type: ignore[assignment]
-    scheduled = round(target_rate * window_s)
-    socket_errors: dict[str, int] = parsed["socket_errors"]  # type: ignore[assignment]
-    return {
-        "window_s": [start, end],
-        "scheduled": scheduled,
-        "measured": measured,
-        "shortfall": scheduled - measured,
-        "achieved_rate": measured / window_s,
-        "requests_total": parsed["requests"],
-        "socket_errors": sum(socket_errors.values()),
-        "non_2xx_or_3xx": parsed["non_2xx_or_3xx"],
-    }
-
-
-# --------------------------------------------------------------------------
 # Validity checks (PLAN.md §6)
 
 
@@ -944,32 +763,6 @@ def correctness_check(requests: dict[str, object], expected_bytes: int) -> dict[
         "unit": "rows with another status or body size, none allowed",
         "passed": wrong_status == 0 and wrong_size == 0,
     }
-
-
-def wrk2_correctness_check(requests: dict[str, object]) -> dict[str, object]:
-    """The correctness check wrk2 allows: no response with a status above 399.
-
-    wrk2 counts nothing else (PLAN.md §7, milestone 4): neither 1xx and 3xx
-    statuses nor body sizes.
-    """
-    non_2xx_or_3xx: int = requests["non_2xx_or_3xx"]  # type: ignore[assignment]
-    return {
-        "value": {"non_2xx_or_3xx": non_2xx_or_3xx},
-        "limit": {"non_2xx_or_3xx": 0},
-        "unit": "responses with a status above 399, none allowed (wrk2 checks no body size)",
-        "passed": non_2xx_or_3xx == 0,
-    }
-
-
-def wrk2_percentiles_check(parsed: dict[str, object]) -> dict[str, object]:
-    """Fails when a wrk2 latency distribution lacks a percentile step.json reports."""
-    missing = [
-        f"{key} {percentile}"
-        for key in ("latency", "uncorrected_latency")
-        if parsed.get(key) is not None
-        for percentile in parsed[key]["missing_percentiles"]  # type: ignore[index]
-    ]
-    return {"value": missing, "limit": [], "unit": "percentiles missing from wrk2's output", "passed": not missing}
 
 
 def shortfall_check(shortfall: int) -> dict[str, object]:
@@ -1088,34 +881,11 @@ def oha_args(
     return args + [url]
 
 
-def wrk2_args(url: str, rate: int, connections: int, duration_s: int, threads: int) -> list[str]:
-    """The wrk2 invocation of the cross-check (PLAN.md §7, milestone 4).
-
-    As many threads as the client has CPUs, like oha's ``--worker-threads``.
-    ``--latency`` prints the corrected percentiles (from when each request
-    should have been sent) and ``-U`` the uncorrected ones too (from the
-    actual send). wrk2 measures only after its ~10 s calibration
-    (``wrk2_window_s``), so the same ``-d`` as oha's ``-z`` gives the same
-    measured window as oha's warm-up of 10 s. It opens ``connections /
-    threads`` connections per thread (``wrk2_connections``: 63 for 64 on 3).
-    """
-    return [
-        "-t", str(threads),
-        "-c", str(connections),
-        "-d", f"{duration_s}s",
-        "-R", str(rate),
-        "--latency",
-        "-U",
-        url,
-    ]  # fmt: skip
-
-
 @dataclasses.dataclass(frozen=True)
 class Client:
-    """A load generator: which tool, which ``images.lock`` image, which extra options."""
+    """An oha build: which ``images.lock`` image, which extra options."""
 
     name: str
-    tool: str  # "oha" or "wrk2": how it is invoked and how its output is read
     image: str  # its images.lock name
     extra_args: tuple[str, ...] = ()
 
@@ -1124,12 +894,10 @@ CLIENTS = {
     client.name: client
     for client in (
         # The published oha 1.17.0: the benchmark's client (PLAN.md §2).
-        Client("oha", "oha", "oha"),
+        Client("oha", "oha"),
         # oha 1.17.0 with its result list reserved and pre-faulted before the
         # run (CLIENT.md), built locally.
-        Client("oha-prealloc", "oha", "oha-prealloc", ("--prefault-results",)),
-        # wrk2, built locally by wrk2/Dockerfile: the cross-check.
-        Client("wrk2", "wrk2", "wrk2"),
+        Client("oha-prealloc", "oha-prealloc", ("--prefault-results",)),
     )
 }
 DEFAULT_CLIENT = "oha"
@@ -1137,16 +905,8 @@ DEFAULT_CLIENT = "oha"
 
 def client_args(client: Client, url: str, spec: StepSpec, threads: int) -> list[str]:
     """The arguments of one step's client, after its image in ``docker run``."""
-    if client.tool == "oha":
-        args = oha_args(url, spec.rate, spec.connections, spec.duration_s, threads, spec.keepalive)
-    elif client.tool == "wrk2":
-        if not spec.keepalive:
-            # wrk2 would need a `-H "Connection: close"` header; not wired up.
-            raise BenchError("run.py does not run wrk2 without keep-alive")
-        args = wrk2_args(url, spec.rate, spec.connections, spec.duration_s, threads)
-    else:
-        raise BenchError(f"unknown client tool {client.tool!r}")
-    # Both builders end with the URL; the extra options go before it.
+    args = oha_args(url, spec.rate, spec.connections, spec.duration_s, threads, spec.keepalive)
+    # oha_args ends with the URL; the extra options go before it.
     return args[:-1] + list(client.extra_args) + args[-1:]
 
 
@@ -2086,15 +1846,13 @@ def run_step(
     ``base_url`` is the target's (the backend, or the proxy in front of it),
     ``proxy`` the proxy's identity for step.json (``Target.step_record``).
     While the client runs, its CPU, the backend's and the proxy's are sampled
-    (``sample_step``); once it is done, its output is read: oha's csv is
-    gzipped and counted, wrk2's percentiles are parsed into step.json. Then
-    the client-headroom and correctness checks of PLAN.md §6 (and in a smoke
-    step, a zero shortfall) decide whether the step is valid. A failed check
-    marks the step invalid in step.json and returns normally: it never
+    (``sample_step``); once it is done, oha's csv is gzipped and counted.
+    Then the client-headroom and correctness checks of PLAN.md §6 (and in a
+    smoke step, a zero shortfall) decide whether the step is valid. A failed
+    check marks the step invalid in step.json and returns normally: it never
     aborts the run.
     """
     client = CLIENTS[spec.client]
-    tool = client.tool
     step_dir = run_dir / "steps" / name
     step_dir.mkdir(parents=True)
     url = base_url + spec.path
@@ -2104,9 +1862,9 @@ def run_step(
     # be traced back to it.
     container = f"latency-{client.name}-{run_dir.name}-{index:03d}"
     command = docker_run_command(image, client_cpus, container, args)
-    # oha writes its csv to stdout, gzipped afterwards; wrk2 a short report.
-    output_key, output_name = ("csv", "oha.csv") if tool == "oha" else ("output", f"{tool}.out")
-    stderr_path = step_dir / f"{tool}.stderr"
+    # oha writes its csv to stdout, gzipped afterwards.
+    raw_csv = step_dir / "oha.csv"
+    stderr_path = step_dir / "oha.stderr"
     meta: dict[str, object] = {
         "index": index,
         "mode": "smoke" if spec.smoke else "measurement",
@@ -2114,7 +1872,7 @@ def run_step(
         "proxy": spec.proxy,
         "proxy_identity": proxy,
         "client_name": client.name,
-        "client_tool": tool,
+        "client_tool": "oha",
         "image": image,
         "repetition": spec.repetition,
         "target_rate": spec.rate,
@@ -2128,7 +1886,7 @@ def run_step(
         "client_args": args,
         "command": command,
         "container": container,
-        output_key: output_name,
+        "csv": raw_csv.name,
         "stderr": stderr_path.name,
         "status": "running",
         "started": isotime(utc_now()),
@@ -2137,10 +1895,9 @@ def run_step(
     write_json(step_dir / "step.json", meta)
     print(f"step {name}: {shlex.join(command)}", flush=True)
     proc = None
-    raw_output = step_dir / output_name
     try:
         with (
-            raw_output.open("wb") as out,
+            raw_csv.open("wb") as out,
             stderr_path.open("wb") as err,
             signals_deferred(),
         ):
@@ -2158,22 +1915,11 @@ def run_step(
         if exit_code != 0:
             stderr = stderr_path.read_text(errors="replace").strip()
             raise BenchError(f"{client.name} exited with status {exit_code}: {stderr}")
-        if tool == "oha":
-            meta["csv_raw_bytes"] = raw_output.stat().st_size
-            packed, summary = gzip_and_summarize(raw_output, spec.warmup_s, spec.duration_s)
-            meta["csv"] = packed.name
-            requests = request_accounting(summary, spec.rate, spec.warmup_s, spec.duration_s)
-            correctness = correctness_check(requests, BACKEND_BODY_BYTES[spec.path])
-        else:
-            parsed = parse_wrk2_output(raw_output.read_text(errors="replace"))
-            requests = wrk2_accounting(parsed, spec.rate, spec.connections, threads, spec.duration_s)
-            meta["wrk2"] = {
-                "latency_ms": latency_summary(parsed["latency"]),  # type: ignore[arg-type]
-                "uncorrected_latency_ms": latency_summary(parsed["uncorrected_latency"]),  # type: ignore[arg-type]
-                "connections_opened": wrk2_connections(spec.connections, threads),
-                **parsed,
-            }
-            correctness = wrk2_correctness_check(requests)
+        meta["csv_raw_bytes"] = raw_csv.stat().st_size
+        packed, summary = gzip_and_summarize(raw_csv, spec.warmup_s, spec.duration_s)
+        meta["csv"] = packed.name
+        requests = request_accounting(summary, spec.rate, spec.warmup_s, spec.duration_s)
+        correctness = correctness_check(requests, BACKEND_BODY_BYTES[spec.path])
         cpu = cpu_summary(sampled, spec.warmup_s, spec.duration_s)
         checks = client_checks(
             spec.rate,
@@ -2182,8 +1928,6 @@ def run_step(
             len(client_cpus),
         )
         checks["correctness"] = correctness
-        if tool == "wrk2":
-            checks["wrk2_percentiles"] = wrk2_percentiles_check(parsed)
         if spec.smoke:
             checks["shortfall"] = shortfall_check(requests["shortfall"])  # type: ignore[arg-type]
         valid, failed = validity(checks)
@@ -2215,8 +1959,8 @@ def run_step(
         raise
     finally:
         meta["finished"] = isotime(utc_now())
-        output = step_dir / str(meta[output_key])
-        meta[f"{output_key}_bytes"] = output.stat().st_size if output.exists() else 0
+        output = step_dir / str(meta["csv"])
+        meta["csv_bytes"] = output.stat().st_size if output.exists() else 0
         write_json(step_dir / "step.json", meta)
     return meta
 
@@ -2487,7 +2231,7 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument("--repetitions", type=positive, default=1,
                         help="passes over all the proxies and rates, default 1")
     parser.add_argument("--rate", type=positive, nargs="+",
-                        help="target requests per second (oha -q, wrk2 -R); several values run one step"
+                        help="target requests per second (oha -q); several values run one step"
                              f" each, in order. Required, except with --smoke ({SMOKE_RATE} there)")
     parser.add_argument("--connections", type=positive, default=64, help="connections (oha -c), default 64")
     parser.add_argument("--path", choices=BACKEND_PATHS,
@@ -2517,27 +2261,10 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     if args.smoke:
         if args.path is not None:
             parser.error("--smoke runs every endpoint: --path does not apply")
-        if any(CLIENTS[name].tool != "oha" for name in args.client):
-            parser.error("--smoke checks the status and size of every response, which only oha's csv has:"
-                         " use oha or oha-prealloc")
     elif args.path is None:
         args.path = DEFAULT_PATH
     if not 0 <= args.warmup < args.duration:
         parser.error(f"--warmup must be at least 0 and below --duration ({args.duration} s)")
-    if any(CLIENTS[name].tool == "wrk2" for name in args.client):
-        # One wrk2 thread per client CPU (PLAN.md §3), at least one connection each.
-        if args.connections < CLIENT_CORES:
-            parser.error(f"wrk2 needs at least one connection per thread ({CLIENT_CORES})")
-        calibration_s, _ = wrk2_window_s(args.connections, CLIENT_CORES, args.duration)
-        if args.duration <= calibration_s:
-            parser.error(f"wrk2 measures nothing before {calibration_s} s: --duration must be longer")
-        # wrk2 ignores --warmup: its window always starts at calibration_s.
-        # The warm-up, which is oha's window and every client's CPU window,
-        # must start within the same second, or the clients and the CPU
-        # window cover different seconds.
-        if args.warmup != int(calibration_s):
-            parser.error(f"wrk2 measures from {calibration_s} s on, whatever --warmup says: with wrk2,"
-                         f" --warmup must be {int(calibration_s)}")
     return args
 
 
@@ -2626,7 +2353,7 @@ def main(argv: Sequence[str]) -> int:
         if client.image not in images:
             raise BenchError(f"images.lock has no {client.image} image")
         clients[name] = {
-            "tool": client.tool,
+            "tool": "oha",
             "extra_args": list(client.extra_args),
             "image": resolve_image(recorder, images[client.image]),
         }

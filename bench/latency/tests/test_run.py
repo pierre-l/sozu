@@ -282,19 +282,19 @@ class ParsersTest(unittest.TestCase):
         self.assertEqual(images["oha"].run_reference, f"ghcr.io/hatoo/oha:1.17.0@{self.DIGEST}")
 
     def test_images_lock_local_image(self):
-        text = (f"w2 latency-wrk2:1  id={self.ID}  source=https://x/wrk2@abc dockerfile=wrk2/Dockerfile"
+        text = (f"p oha-bench:1  id={self.ID}  source=https://x/oha@abc dockerfile=Dockerfile"
                 f" base=debian@{self.DIGEST}  # built here\n"
                 f"o oha:p id={self.ID} source=hatoo/oha@a77950e\n"
                 f"d d:1 id={self.ID} dockerfile=Dockerfile\n")
         images = run.parse_images_lock(text)
         self.assertEqual(
-            images["w2"],
-            run.LockedImage("w2", "latency-wrk2:1", self.ID,
-                            {"source": "https://x/wrk2@abc", "dockerfile": "wrk2/Dockerfile",
+            images["p"],
+            run.LockedImage("p", "oha-bench:1", self.ID,
+                            {"source": "https://x/oha@abc", "dockerfile": "Dockerfile",
                              "base": f"debian@{self.DIGEST}"}),
         )
         # A local image runs by its id, never by its tag.
-        self.assertEqual(images["w2"].run_reference, self.ID)
+        self.assertEqual(images["p"].run_reference, self.ID)
         self.assertEqual(images["o"].build, {"source": "hatoo/oha@a77950e"})
         self.assertEqual(images["d"].build, {"dockerfile": "Dockerfile"})
 
@@ -326,17 +326,11 @@ class ParsersTest(unittest.TestCase):
         images = run.parse_images_lock(run.IMAGES_LOCK.read_text())
         self.assertTrue(images["oha"].reference.startswith("ghcr.io/hatoo/oha:1.17.0@sha256:"))
         self.assertIsNone(images["oha"].image_id)
-        for name in ("oha-prealloc", "wrk2"):
-            with self.subTest(name=name):
-                self.assertRegex(images[name].image_id, r"^sha256:[0-9a-f]{64}$")
-                self.assertIn("source", images[name].build)
-                for base in images[name].build["base"].split(","):
-                    self.assertRegex(base, r"@sha256:[0-9a-f]{64}$")
-        self.assertIn("44a94c17d8e6a0bac8559b53da76848e430cb7a7", images["wrk2"].build["source"])
-        # The Dockerfile the lock names is in the tree, and builds the commit and base the lock names.
-        dockerfile = (run.HERE / images["wrk2"].build["dockerfile"]).read_text()
-        self.assertIn(images["wrk2"].build["source"].rsplit("@", 1)[1], dockerfile)
-        self.assertIn(images["wrk2"].build["base"].split("@", 1)[1], dockerfile)
+        prealloc = images["oha-prealloc"]
+        self.assertRegex(prealloc.image_id, r"^sha256:[0-9a-f]{64}$")
+        self.assertIn("source", prealloc.build)
+        for base in prealloc.build["base"].split(","):
+            self.assertRegex(base, r"@sha256:[0-9a-f]{64}$")
         # Every client and every containerized proxy has its image pinned.
         self.assertLessEqual({client.image for client in run.CLIENTS.values()}, set(images))
         proxy_images = {proxy.image for proxy in run.PROXIES.values() if proxy.image}
@@ -577,167 +571,6 @@ class RequestAccountingTest(unittest.TestCase):
             run.request_accounting(self.summary(0, 0), 1, 10, 10)
 
 
-# wrk2's stdout with --latency and -U, from a 15 s run of the pinned image
-# against the backend (spectra cut to a few rows), plus the error lines it
-# prints only when not zero.
-WRK2_OUTPUT = """\
-Running 15s test @ http://127.0.0.1:35659/1kib
-  3 threads and 64 connections
-  Thread calibration: mean lat.: 0.916ms, rate sampling interval: 10ms
-  Thread calibration: mean lat.: 0.915ms, rate sampling interval: 10ms
-  Thread calibration: mean lat.: 0.919ms, rate sampling interval: 10ms
-  Thread Stats   Avg      Stdev     Max   +/- Stdev
-    Latency     0.90ms  440.17us   5.24ms   68.87%
-    Req/Sec     7.14k   350.53     8.90k    75.24%
-  Latency Distribution (HdrHistogram - Recorded Latency)
- 50.000%    0.88ms
- 75.000%    1.19ms
- 90.000%    1.42ms
- 99.000%    1.96ms
- 99.900%    3.83ms
- 99.990%    4.72ms
- 99.999%    5.24ms
-100.000%    5.25ms
-
-  Detailed Percentile spectrum:
-       Value   Percentile   TotalCount 1/(1-Percentile)
-
-       0.036     0.000000            1         1.00
-       0.883     0.500000        49013         2.00
-       5.235     0.999982        97891     54613.33
-       5.247     1.000000        97892          inf
-#[Mean    =        0.895, StdDeviation   =        0.440]
-#[Max     =        5.244, Total count    =        97892]
-#[Buckets =           27, SubBuckets     =         2048]
-----------------------------------------------------------
-
-  Latency Distribution (HdrHistogram - Uncorrected Latency (measured without taking delayed starts into account))
- 50.000%   63.00us
- 75.000%   80.00us
- 90.000%  101.00us
- 99.000%  696.00us
- 99.900%    2.76ms
- 99.990%    3.50ms
- 99.999%    3.72ms
-100.000%    3.72ms
-
-  Detailed Percentile spectrum:
-       Value   Percentile   TotalCount 1/(1-Percentile)
-
-       0.020     0.000000            2         1.00
-       3.725     1.000000        97892          inf
-#[Mean    =        0.086, StdDeviation   =        0.185]
-#[Max     =        3.724, Total count    =        97892]
-#[Buckets =           27, SubBuckets     =         2048]
-----------------------------------------------------------
-  299014 requests in 15.00s, 329.08MB read
-  Socket errors: connect 0, read 2, write 0, timeout 7
-  Non-2xx or 3xx responses: 3
-Requests/sec:  19934.10
-Transfer/sec:     21.94MB
-"""
-
-
-def wrk2_output(drop: Sequence[str] = (), replace: dict[str, str] | None = None) -> str:
-    """WRK2_OUTPUT without the lines holding any of ``drop``, then with ``replace`` applied."""
-    lines = [line for line in WRK2_OUTPUT.splitlines(keepends=True) if not any(d in line for d in drop)]
-    text = "".join(lines)
-    for old, new in (replace or {}).items():
-        text = text.replace(old, new)
-    return text
-
-
-class Wrk2OutputTest(unittest.TestCase):
-    def test_times(self):
-        for text, ms in {"63.00us": 0.063, "0.88ms": 0.88, "1.02s": 1020, "1.17m": 70200, "2h": 7_200_000}.items():
-            with self.subTest(text=text):
-                self.assertAlmostEqual(run.parse_wrk2_time_ms(text), ms)
-        # Exact, not merely close: step.json shows these values.
-        self.assertEqual(run.parse_wrk2_time_ms("700.00us"), 0.7)
-        self.assertEqual(run.parse_wrk2_time_ms("63.01us"), 0.06301)
-        for bad in ("", "1.2", "ms", "1,2ms", "-1ms", "1.2 ms"):
-            with self.subTest(bad=bad), self.assertRaisesRegex(BenchError, "unexpected wrk2 time"):
-                run.parse_wrk2_time_ms(bad)
-
-    def test_percentile_keys(self):
-        self.assertEqual([run.percentile_key(p) for p in ("50.000", "99.900", "99.990", "99.999", "100.000")],
-                         ["p50", "p99.9", "p99.99", "p99.999", "p100"])
-
-    def test_parse(self):
-        parsed = run.parse_wrk2_output(WRK2_OUTPUT)
-        self.assertEqual((parsed["threads"], parsed["connections_requested"]), (3, 64))
-        self.assertEqual(parsed["calibration"], [{"mean_ms": m, "sampling_interval_ms": 10}
-                                                 for m in (0.916, 0.915, 0.919)])
-        latency = parsed["latency"]
-        self.assertEqual(latency["percentiles_ms"], {
-            "p50": 0.88, "p75": 1.19, "p90": 1.42, "p99": 1.96, "p99.9": 3.83, "p99.99": 4.72,
-            "p99.999": 5.24, "p100": 5.25})
-        self.assertEqual((latency["mean_ms"], latency["stddev_ms"], latency["max_ms"], latency["count"]),
-                         (0.895, 0.440, 5.244, 97892))
-        self.assertEqual(latency["spectrum"], [[0.036, 0.0, 1], [0.883, 0.5, 49013], [5.235, 0.999982, 97891],
-                                               [5.247, 1.0, 97892]])
-        uncorrected = parsed["uncorrected_latency"]
-        self.assertAlmostEqual(uncorrected["percentiles_ms"]["p50"], 0.063)
-        self.assertAlmostEqual(uncorrected["percentiles_ms"]["p99"], 0.696)
-        self.assertEqual((uncorrected["max_ms"], uncorrected["count"], len(uncorrected["spectrum"])),
-                         (3.724, 97892, 2))
-        self.assertEqual((parsed["requests"], parsed["runtime_s"], parsed["read"]), (299014, 15.0, "329.08MB"))
-        self.assertEqual(parsed["socket_errors"], {"connect": 0, "read": 2, "write": 0, "timeout": 7})
-        self.assertEqual((parsed["non_2xx_or_3xx"], parsed["requests_per_s"]), (3, 19934.10))
-
-    def test_error_lines_are_zero_when_absent(self):
-        parsed = run.parse_wrk2_output(wrk2_output(drop=("Socket errors", "Non-2xx")))
-        self.assertEqual(parsed["socket_errors"], {"connect": 0, "read": 0, "write": 0, "timeout": 0})
-        self.assertEqual(parsed["non_2xx_or_3xx"], 0)
-
-    def test_without_u_latency(self):
-        start = WRK2_OUTPUT.index("\n  Latency Distribution (HdrHistogram - Uncorrected")
-        end = WRK2_OUTPUT.index("  299014 requests")
-        parsed = run.parse_wrk2_output(WRK2_OUTPUT[:start + 1] + WRK2_OUTPUT[end:])
-        self.assertIsNone(parsed["uncorrected_latency"])
-        self.assertEqual(parsed["latency"]["count"], 97892)
-        self.assertIsNone(run.latency_summary(parsed["uncorrected_latency"]))
-
-    def test_summary(self):
-        parsed = run.parse_wrk2_output(WRK2_OUTPUT)
-        self.assertEqual(run.latency_summary(parsed["latency"]),
-                         {"p50": 0.88, "p90": 1.42, "p99": 1.96, "p99.9": 3.83, "p99.99": 4.72, "max": 5.244})
-
-    def test_errors(self):
-        no_latency = WRK2_OUTPUT[:WRK2_OUTPUT.index("  Latency Distribution")] + "  299014 requests in 15.00s, 1MB read\n"
-        cases = {
-            no_latency + "Requests/sec: 1.0\n": "no recorded latency distribution: was it run with --latency",
-            wrk2_output(drop=("requests in",)): "no 'requests in' or 'Requests/sec' line",
-            wrk2_output(drop=("Requests/sec",)): "no 'requests in' or 'Requests/sec' line",
-            WRK2_OUTPUT[:WRK2_OUTPUT.index("#[Mean    =        0.895")]: "no #\\[Mean",
-            wrk2_output(replace={"Recorded Latency": "Other"}): "unexpected wrk2 latency distribution 'Other'",
-            wrk2_output(replace={"Uncorrected Latency": "Recorded Latency"}): "two 'Recorded Latency",
-            wrk2_output(replace={"   0.88ms": "   0.88xs"}): "unexpected wrk2 time '0.88xs'",
-        }
-        for text, message in cases.items():
-            with self.subTest(message=message), self.assertRaisesRegex(BenchError, message):
-                run.parse_wrk2_output(text)
-
-    def test_connections_and_window(self):
-        # 64 connections on 3 threads: 21 each, so 63, and calibration 21 × 5 ms after 10 s.
-        self.assertEqual(run.wrk2_connections(64, 3), 63)
-        self.assertEqual(run.wrk2_connections(3, 3), 3)
-        self.assertEqual(run.wrk2_window_s(64, 3, 70), (10.105, 70.0))
-        self.assertEqual(run.wrk2_window_s(4096, 3, 70), (16.825, 70.0))
-
-    def test_accounting(self):
-        parsed = run.parse_wrk2_output(WRK2_OUTPUT)
-        # The fixture's 15 s run: 4.895 s measured at 20,000 req/s.
-        requests = run.wrk2_accounting(parsed, 20000, 64, 3, 15)
-        self.assertEqual(requests, {
-            "window_s": [10.105, 15.0], "scheduled": 97900, "measured": 97892, "shortfall": 8,
-            "achieved_rate": 97892 / (15.0 - 10.105), "requests_total": 299014, "socket_errors": 9,
-            "non_2xx_or_3xx": 3})
-        self.assertTrue(run.client_checks(20000, requests["achieved_rate"], 50.0, 3)["achieved_rate"]["passed"])
-        with self.assertRaisesRegex(BenchError, "wrk2 measures nothing in 10 s: its calibration takes 10.105 s"):
-            run.wrk2_accounting(parsed, 20000, 64, 3, 10)
-
-
 class ClientChecksTest(unittest.TestCase):
     def verdicts(self, rate: int, achieved: float, cpu: float | None, cpus: int = 3) -> dict[str, bool]:
         return {name: check["passed"] for name, check in run.client_checks(rate, achieved, cpu, cpus).items()}
@@ -915,7 +748,8 @@ class ResultDirTest(unittest.TestCase):
 
     def test_step_dir_name(self):
         self.assertEqual(run.step_dir_name(1, "baseline", "/1kib", 64, 20000, "oha"), "001-baseline-1kib-c64-q20000-oha")
-        self.assertEqual(run.step_dir_name(120, "sozu", "/", 16384, 5, "wrk2"), "120-sozu-root-c16384-q5-wrk2")
+        self.assertEqual(run.step_dir_name(120, "sozu", "/", 16384, 5, "oha-prealloc"),
+                         "120-sozu-root-c16384-q5-oha-prealloc")
 
     def test_write_json_leaves_no_temporary(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -935,12 +769,6 @@ class CommandsTest(unittest.TestCase):
         )
         self.assertEqual(run.oha_args("u", 1, 2, 3, 4, keepalive=False)[-2:], ["--disable-keepalive", "u"])
 
-    def test_wrk2_args(self):
-        self.assertEqual(
-            run.wrk2_args("http://127.0.0.1:1/1kib", 20000, 64, 70, 3),
-            "-t 3 -c 64 -d 70s -R 20000 --latency -U http://127.0.0.1:1/1kib".split(),
-        )
-
     def test_client_args(self):
         spec = run.StepSpec("baseline", "/1kib", 64, 20000)
         url = "http://127.0.0.1:1/1kib"
@@ -949,21 +777,15 @@ class CommandsTest(unittest.TestCase):
         # The prealloc build takes one more option, before the URL.
         self.assertEqual(run.client_args(run.CLIENTS["oha-prealloc"], url, spec, 3),
                          oha[:-1] + ["--prefault-results", url])
-        self.assertEqual(run.client_args(run.CLIENTS["wrk2"], url, spec, 3), run.wrk2_args(url, 20000, 64, 70, 3))
         no_keepalive = dataclasses.replace(spec, keepalive=False)
         self.assertEqual(run.client_args(run.CLIENTS["oha-prealloc"], url, no_keepalive, 3)[-3:],
                          ["--disable-keepalive", "--prefault-results", url])
-        with self.assertRaisesRegex(BenchError, "run.py does not run wrk2 without keep-alive"):
-            run.client_args(run.CLIENTS["wrk2"], url, no_keepalive, 3)
-        with self.assertRaisesRegex(BenchError, "unknown client tool 'ab'"):
-            run.client_args(run.Client("ab", "ab", "ab"), url, spec, 3)
 
     def test_clients(self):
         self.assertEqual(run.DEFAULT_CLIENT, "oha")
-        self.assertEqual({name: (c.tool, c.image, c.extra_args) for name, c in run.CLIENTS.items()}, {
-            "oha": ("oha", "oha", ()),
-            "oha-prealloc": ("oha", "oha-prealloc", ("--prefault-results",)),
-            "wrk2": ("wrk2", "wrk2", ()),
+        self.assertEqual({name: (c.image, c.extra_args) for name, c in run.CLIENTS.items()}, {
+            "oha": ("oha", ()),
+            "oha-prealloc": ("oha-prealloc", ("--prefault-results",)),
         })
 
     def test_rotated(self):
@@ -973,37 +795,35 @@ class CommandsTest(unittest.TestCase):
         self.assertEqual(run.rotated([], 2), [])
 
     def test_plan_steps(self):
-        specs = run.plan_steps([10, 20], ["oha", "oha-prealloc", "wrk2"], 3, ["baseline"], ["/1kib"], 64, 70, 10)
+        specs = run.plan_steps([10, 20], ["oha", "oha-prealloc"], 3, ["baseline"], ["/1kib"], 64, 70, 10)
         self.assertEqual(
             [(s.repetition, s.rate, s.client) for s in specs],
-            [(1, 10, "oha"), (1, 10, "oha-prealloc"), (1, 10, "wrk2"),
-             (1, 20, "oha"), (1, 20, "oha-prealloc"), (1, 20, "wrk2"),
-             (2, 10, "oha-prealloc"), (2, 10, "wrk2"), (2, 10, "oha"),
-             (2, 20, "oha-prealloc"), (2, 20, "wrk2"), (2, 20, "oha"),
-             (3, 10, "wrk2"), (3, 10, "oha"), (3, 10, "oha-prealloc"),
-             (3, 20, "wrk2"), (3, 20, "oha"), (3, 20, "oha-prealloc")],
+            [(1, 10, "oha"), (1, 10, "oha-prealloc"), (1, 20, "oha"), (1, 20, "oha-prealloc"),
+             (2, 10, "oha-prealloc"), (2, 10, "oha"), (2, 20, "oha-prealloc"), (2, 20, "oha"),
+             (3, 10, "oha"), (3, 10, "oha-prealloc"), (3, 20, "oha"), (3, 20, "oha-prealloc")],
         )
         self.assertEqual(specs[0], run.StepSpec("baseline", "/1kib", 64, 10, 70, warmup_s=10, client="oha"))
         # The default: one oha step per rate, as before milestone 4.
         self.assertEqual(run.plan_steps([5, 5], ["oha"], 1, ["baseline"], ["/0b"], 16, 20, 0),
                          [run.StepSpec("baseline", "/0b", 16, 5, 20, warmup_s=0)] * 2)
-        with self.assertRaisesRegex(BenchError, "a client is listed twice: oha wrk2 oha"):
-            run.plan_steps([1], ["oha", "wrk2", "oha"], 1, ["baseline"], ["/0b"], 16, 20, 0)
+        with self.assertRaisesRegex(BenchError, "a client is listed twice: oha oha-prealloc oha"):
+            run.plan_steps([1], ["oha", "oha-prealloc", "oha"], 1, ["baseline"], ["/0b"], 16, 20, 0)
         with self.assertRaisesRegex(BenchError, "a proxy is listed twice: sozu baseline sozu"):
             run.plan_steps([1], ["oha"], 1, ["sozu", "baseline", "sozu"], ["/0b"], 16, 20, 0)
 
     def test_plan_steps_with_proxies_and_paths(self):
         # A block of steps per proxy, rotated per repetition like the
         # clients; in a block, every path, then every rate, then the clients.
-        specs = run.plan_steps([10, 20], ["oha", "wrk2"], 2, ["baseline", "sozu", "haproxy"], ["/0b", "/1mib"],
-                               64, 70, 10)
+        specs = run.plan_steps([10, 20], ["oha", "oha-prealloc"], 2, ["baseline", "sozu", "haproxy"],
+                               ["/0b", "/1mib"], 64, 70, 10)
         blocks = [key for key, _ in itertools.groupby(specs, key=lambda s: (s.repetition, s.proxy))]
         self.assertEqual(blocks, [(1, "baseline"), (1, "sozu"), (1, "haproxy"),
                                   (2, "sozu"), (2, "haproxy"), (2, "baseline")])
         self.assertEqual([(s.path, s.rate, s.client) for s in specs[:8]], [
-            ("/0b", 10, "oha"), ("/0b", 10, "wrk2"), ("/0b", 20, "oha"), ("/0b", 20, "wrk2"),
-            ("/1mib", 10, "oha"), ("/1mib", 10, "wrk2"), ("/1mib", 20, "oha"), ("/1mib", 20, "wrk2")])
-        self.assertEqual([s.client for s in specs[24:26]], ["wrk2", "oha"])
+            ("/0b", 10, "oha"), ("/0b", 10, "oha-prealloc"), ("/0b", 20, "oha"), ("/0b", 20, "oha-prealloc"),
+            ("/1mib", 10, "oha"), ("/1mib", 10, "oha-prealloc"), ("/1mib", 20, "oha"),
+            ("/1mib", 20, "oha-prealloc")])
+        self.assertEqual([s.client for s in specs[24:26]], ["oha-prealloc", "oha"])
         self.assertEqual(len(specs), 2 * 3 * 2 * 2 * 2)
         self.assertFalse(any(s.smoke for s in specs))
         smoke = run.plan_steps([100], ["oha"], 1, run.smoke_proxies(["haproxy"]), run.BACKEND_PATHS, 64, 5, 0,
@@ -1080,14 +900,9 @@ class CommandsTest(unittest.TestCase):
         self.assertEqual((args.client, args.repetitions), (["oha"], 1))
         args = run.parse_args(["--rate", "1000", "2000", "--duration", "20", "--warmup", "0"])
         self.assertEqual((args.rate, args.duration, args.warmup), ([1000, 2000], 20, 0))
-        args = run.parse_args(["--rate", "1", "--client", "wrk2", "oha-prealloc", "--repetitions", "3"])
-        self.assertEqual((args.client, args.repetitions), (["wrk2", "oha-prealloc"], 3))
-        # wrk2 measures from 10.105 s on with 64 connections on 3 threads.
-        self.assertEqual(run.parse_args(["--rate", "1", "--client", "wrk2", "--duration", "11"]).duration, 11)
-        # 640 connections: 213 per thread, so wrk2 measures from 11.065 s on.
-        args = run.parse_args(["--rate", "1", "--client", "oha", "wrk2", "--connections", "640", "--warmup", "11"])
-        self.assertEqual(args.warmup, 11)
-        # Without wrk2, any warm-up below the duration goes.
+        args = run.parse_args(["--rate", "1", "--client", "oha-prealloc", "oha", "--repetitions", "3"])
+        self.assertEqual((args.client, args.repetitions), (["oha-prealloc", "oha"], 3))
+        # Any warm-up below the duration goes.
         self.assertEqual(run.parse_args(["--rate", "1", "--client", "oha", "--warmup", "20"]).warmup, 20)
         args = run.parse_args(["--rate", "1", "--proxy", "sozu", "haproxy", "--sozu-bin", "/s"])
         self.assertEqual((args.proxy, args.sozu_bin, args.smoke), (["sozu", "haproxy"], Path("/s"), False))
@@ -1103,19 +918,12 @@ class CommandsTest(unittest.TestCase):
         bads = (
             ["--rate", "0"], [], ["--rate"], ["--rate", "1", "--path", "/x"], ["--rate", "1", "--proxy", "nginx"],
             ["--smoke", "--path", "/1kib"],  # the smoke test runs every endpoint
-            ["--smoke", "--client", "wrk2"],  # no row per response to check
             ["--smoke", "--duration", "5", "--warmup", "5"],
             ["--rate", "1", "--proxy"],
             ["--rate", "1", "--duration", "10"],  # no measured window after the 10 s warm-up
             ["--rate", "1", "--duration", "5", "--warmup", "5"],
             ["--rate", "1", "--warmup", "-1"],
             ["--rate", "1", "--client", "ab"], ["--rate", "1", "--client"], ["--rate", "1", "--repetitions", "0"],
-            ["--rate", "1", "--client", "wrk2", "--duration", "10", "--warmup", "0"],  # wrk2 still calibrating
-            ["--rate", "1", "--client", "oha", "wrk2", "--connections", "2"],  # fewer than wrk2's 3 threads
-            # wrk2 would still measure from 10.105 s on, oha and the CPU window not.
-            ["--rate", "1", "--client", "oha", "wrk2", "--warmup", "20"],
-            ["--rate", "1", "--client", "wrk2", "--warmup", "5"],
-            ["--rate", "1", "--client", "wrk2", "--connections", "640"],  # measured from 11.065 s on
         )
         with mock.patch("sys.stderr"):
             for bad in bads:
@@ -1217,20 +1025,6 @@ class ChecksTest(unittest.TestCase):
         check = run.correctness_check(requests, 1024)
         self.assertEqual((check["value"], check["passed"]), ({"rows": 3, "wrong_status": 0, "wrong_size": 1}, False))
 
-    def test_wrk2_correctness(self):
-        self.assertTrue(run.wrk2_correctness_check({"non_2xx_or_3xx": 0})["passed"])
-        check = run.wrk2_correctness_check({"non_2xx_or_3xx": 3})
-        self.assertEqual((check["value"], check["passed"]), ({"non_2xx_or_3xx": 3}, False))
-
-    def test_wrk2_percentiles(self):
-        parsed = run.parse_wrk2_output(WRK2_OUTPUT)
-        self.assertEqual(run.wrk2_percentiles_check(parsed)["passed"], True)
-        parsed = run.parse_wrk2_output(wrk2_output(drop=(" 50.000%    0.88ms", " 99.000%  696.00us")))
-        check = run.wrk2_percentiles_check(parsed)
-        self.assertEqual((check["value"], check["passed"]), (["latency p50", "uncorrected_latency p99"], False))
-        parsed["uncorrected_latency"] = None  # run without -U
-        self.assertEqual(run.wrk2_percentiles_check(parsed)["value"], ["latency p50"])
-
     def test_shortfall(self):
         self.assertTrue(run.shortfall_check(0)["passed"])
         self.assertFalse(run.shortfall_check(1)["passed"])
@@ -1257,44 +1051,6 @@ class ChecksTest(unittest.TestCase):
                                                                           "invalid_reasons": ["shortfall"]})]),
                          {"passed": False, "steps": 2, "failed": {"b": ["shortfall"]}})
         self.assertFalse(run.smoke_verdict([])["passed"])
-
-
-class Wrk2SecondsTest(unittest.TestCase):
-    # wrk2 at 150,000 req/s (milestone 4, run 20261117T215644Z-3a8702e0):
-    # times in seconds are padded with a trailing space.
-    SECONDS = textwrap.dedent("""\
-          Latency Distribution (HdrHistogram - Recorded Latency)
-         50.000%    1.19s 
-         75.000%    3.10s 
-         90.000%    4.42s 
-         99.000%    6.84s 
-         99.900%    7.43s 
-         99.990%    7.61s 
-         99.999%    7.72s 
-        100.000%    7.73s 
-
-          Detailed Percentile spectrum:
-               Value   Percentile   TotalCount 1/(1-Percentile)
-
-               0.020     0.000000            2         1.00
-            1192.959     0.500000      4229263         2.00 
-        #[Mean    =     1694.000, StdDeviation   =     1830.000]
-        #[Max     =     7729.000, Total count    =      8458000]
-        """)
-
-    def test_seconds_with_a_trailing_space(self):
-        distribution = run.parse_wrk2_distribution(self.SECONDS.splitlines()[1:])
-        self.assertEqual(distribution["missing_percentiles"], [])
-        self.assertEqual(run.latency_summary(distribution),
-                         {"p50": 1190.0, "p90": 4420.0, "p99": 6840.0, "p99.9": 7430.0, "p99.99": 7610.0,
-                          "max": 7729.0})
-        self.assertEqual(distribution["spectrum"][-1], [1192.959, 0.5, 4229263])
-
-    def test_missing_percentiles_are_listed_not_raised(self):
-        lines = [line for line in self.SECONDS.splitlines()[1:] if "50.000%" not in line and "100.000%" not in line]
-        distribution = run.parse_wrk2_distribution(lines)
-        self.assertEqual(distribution["missing_percentiles"], ["p50", "p100"])
-        self.assertIsNone(run.latency_summary(distribution)["p50"])
 
 
 class ProcTest(unittest.TestCase):
@@ -1568,8 +1324,7 @@ class BackendTest(unittest.TestCase):
 # client, `run` ignores SIGTERM and exits once its container is gone. In "ok"
 # mode the client is its own container for FAKE_DOCKER_RUN_S seconds, writing
 # a cpu.stat that grows by FAKE_CPU_RATE CPUs (to FAKE_CPU_STAT, if set), then
-# prints a csv with one row per start in FAKE_DOCKER_STARTS, or, run as wrk2
-# (`-R` given), the report in the file FAKE_WRK2_OUTPUT.
+# prints a csv with one row per start in FAKE_DOCKER_STARTS.
 FAKE_DOCKER = """\
 import json, os, signal, subprocess, sys, time
 log = os.environ["FAKE_DOCKER_LOG"]
@@ -1648,10 +1403,6 @@ while time.monotonic() - started < float(os.environ.get("FAKE_DOCKER_RUN_S", "0"
         os.replace(stat + ".tmp", stat)
     time.sleep(0.02)
 os.remove(pidfile)
-if "-R" in sys.argv:  # wrk2: its report, from FAKE_WRK2_OUTPUT
-    with open(os.environ["FAKE_WRK2_OUTPUT"]) as f:
-        sys.stdout.write(f.read())
-    sys.exit(0)
 # The body size of the URL's endpoint, one byte off for FAKE_DOCKER_WRONG_PATH.
 path = "/" + sys.argv[-1].rsplit("/", 1)[-1]
 size = {"/0b": 0, "/1kib": 1024, "/100kib": 102400, "/1mib": 1048576}[path]
@@ -1758,7 +1509,6 @@ class RunStepTest(FakeToolsTest):
                          ("oha", "oha", "img@sha256:x", 1))
         self.assertEqual(meta["client_args"], run.oha_args("http://127.0.0.1:9/1kib", 2, 64, 2, 3))
         self.assertEqual(meta["command"][-len(meta["client_args"]) - 1:], ["img@sha256:x", *meta["client_args"]])
-        self.assertNotIn("wrk2", meta)
         # The csv is gzipped, and the raw one removed.
         self.assertEqual(sorted(os.listdir(self.step_dir)), ["oha.csv.gz", "oha.stderr", "step.json"])
         with gzip.open(self.step_dir / "oha.csv.gz", "rt") as f:
@@ -1826,74 +1576,6 @@ class RunStepTest(FakeToolsTest):
         self.assertEqual(meta["client_args"][-2:], ["--prefault-results", "http://127.0.0.1:9/1kib"])
         self.assertEqual(meta["requests"]["rows_window"], 4)
         self.assertEqual(sorted(os.listdir(self.step_dir)), ["oha.csv.gz", "oha.stderr", "step.json"])
-
-    def wrk2_fixture(self, text: str = WRK2_OUTPUT) -> str:
-        path = self.dir / "wrk2-fixture.out"
-        path.write_text(text)
-        return str(path)
-
-    def test_wrk2_step(self):
-        # With no calibration delay, wrk2 measures from 21 × 5 ms on, so the
-        # fixture's 97,892 requests fall in 1.895 s of a 2 s step.
-        spec = dataclasses.replace(self.MEASURED, client="wrk2", rate=50000)
-        with mock.patch.object(run, "WRK2_CALIBRATE_DELAY_MS", 0):
-            meta = self.run_step("ok", spec, FAKE_DOCKER_RUN_S="1.4", FAKE_CPU_RATE="1",
-                                 FAKE_WRK2_OUTPUT=self.wrk2_fixture())
-        self.assertEqual(meta, self.step_json())
-        self.assertEqual((meta["status"], meta["client_name"], meta["client_tool"]), ("completed", "wrk2", "wrk2"))
-        self.assertEqual(meta["container"], "latency-wrk2-20261117T000000Z-abc-001")
-        self.assertEqual(meta["client_args"], run.wrk2_args("http://127.0.0.1:9/1kib", 50000, 64, 2, 3))
-        self.assertEqual(sorted(os.listdir(self.step_dir)), ["step.json", "wrk2.out", "wrk2.stderr"])
-        self.assertEqual((self.step_dir / "wrk2.out").read_text(), WRK2_OUTPUT)
-        self.assertEqual((meta["output"], meta["stderr"]), ("wrk2.out", "wrk2.stderr"))
-        self.assertEqual(meta["output_bytes"], len(WRK2_OUTPUT))
-        self.assertNotIn("csv", meta)
-        wrk2 = meta["wrk2"]
-        self.assertEqual(wrk2["latency_ms"],
-                         {"p50": 0.88, "p90": 1.42, "p99": 1.96, "p99.9": 3.83, "p99.99": 4.72, "max": 5.244})
-        self.assertAlmostEqual(wrk2["uncorrected_latency_ms"]["p50"], 0.063)
-        self.assertEqual((wrk2["connections_opened"], wrk2["non_2xx_or_3xx"], wrk2["latency"]["count"]),
-                         (63, 3, 97892))
-        requests = meta["requests"]
-        self.assertEqual((requests["window_s"], requests["measured"], requests["requests_total"]),
-                         ([0.105, 2.0], 97892, 299014))
-        self.assertAlmostEqual(requests["achieved_rate"], 97892 / 1.895)
-        self.assertAlmostEqual(meta["cpu"]["client_percent"], 100, delta=15)
-        # The fixture's 3 responses over 399 are the only failure.
-        self.assertEqual(meta["checks"]["correctness"]["value"], {"non_2xx_or_3xx": 3})
-        self.assertTrue(meta["checks"]["wrk2_percentiles"]["passed"])
-        self.assertEqual((meta["valid"], meta["invalid_reasons"]), (False, ["correctness"]))
-
-    def test_wrk2_step_without_a_p50_is_invalid_and_the_run_goes_on(self):
-        # Milestone 4 at 150,000 req/s: a distribution without a p50 failed the
-        # whole run. Now it marks the step invalid, with why.
-        spec = dataclasses.replace(self.MEASURED, client="wrk2", rate=50000)
-        text = wrk2_output(drop=(" 50.000%    0.88ms",), replace={"Non-2xx or 3xx responses: 3": ""})
-        with mock.patch.object(run, "WRK2_CALIBRATE_DELAY_MS", 0):
-            meta = self.run_step("ok", spec, FAKE_DOCKER_RUN_S="1.4", FAKE_CPU_RATE="1",
-                                 FAKE_WRK2_OUTPUT=self.wrk2_fixture(text))
-        self.assertEqual(meta["status"], "completed")
-        self.assertIsNone(meta["wrk2"]["latency_ms"]["p50"])
-        self.assertEqual(meta["wrk2"]["latency_ms"]["p99"], 1.96)
-        self.assertEqual(meta["checks"]["wrk2_percentiles"]["value"], ["latency p50"])
-        self.assertEqual((meta["valid"], meta["invalid_reasons"]), (False, ["wrk2_percentiles"]))
-
-    def test_wrk2_step_with_a_cut_output_fails_and_keeps_it(self):
-        spec = dataclasses.replace(self.MEASURED, client="wrk2")
-        cut = WRK2_OUTPUT[:WRK2_OUTPUT.index("  299014 requests")]
-        with self.assertRaisesRegex(BenchError, "no 'requests in' or 'Requests/sec' line"):
-            self.run_step("ok", spec, FAKE_WRK2_OUTPUT=self.wrk2_fixture(cut))
-        meta = self.step_json()
-        self.assertEqual(meta["status"], "failed")
-        self.assertEqual(sorted(os.listdir(self.step_dir)), ["step.json", "wrk2.out", "wrk2.stderr"])
-        self.assertEqual(meta["output_bytes"], len(cut))
-
-    def test_failed_wrk2_is_recorded(self):
-        spec = dataclasses.replace(self.MEASURED, client="wrk2")
-        with self.assertRaisesRegex(BenchError, "wrk2 exited with status 1: connection refused"):
-            self.run_step("fail", spec)
-        self.assertEqual((self.step_json()["status"], self.step_json()["exit_code"]), ("failed", 1))
-        self.assertIn("rm -f latency-wrk2-", self.log.read_text())
 
     def test_failed_oha_is_recorded(self):
         with self.assertRaisesRegex(BenchError, "oha exited with status 1: connection refused"):
@@ -2317,29 +1999,29 @@ class EnvironmentTest(FakeToolsTest):
                          ["inspect image", "inspect image", "pull image", "inspect image"])
 
     ID = "sha256:" + "cd" * 32
-    LOCAL = run.LockedImage("w", "latency-wrk2:1", ID, {"dockerfile": "wrk2/Dockerfile", "source": "x@1"})
+    LOCAL = run.LockedImage("w", "oha-bench:1", ID, {"dockerfile": "Dockerfile", "source": "x@1"})
 
     def test_local_image_is_checked_by_id(self):
         recorder = run.Recorder()
         os.environ["FAKE_TAG_ID"] = self.ID
         image = run.local_image(recorder, self.LOCAL)
-        self.assertEqual(image, {"reference": "latency-wrk2:1", "id": self.ID, "tag_id": self.ID, "created": None,
-                                 "labels": {"l": "v"}, "build": {"dockerfile": "wrk2/Dockerfile", "source": "x@1"}})
+        self.assertEqual(image, {"reference": "oha-bench:1", "id": self.ID, "tag_id": self.ID, "created": None,
+                                 "labels": {"l": "v"}, "build": {"dockerfile": "Dockerfile", "source": "x@1"}})
         # Inspected by id, then by tag; never pulled.
-        self.assertEqual([c["argv"][-1] for c in recorder.commands], [self.ID, "latency-wrk2:1"])
+        self.assertEqual([c["argv"][-1] for c in recorder.commands], [self.ID, "oha-bench:1"])
         self.assertNotIn("pull", self.log.read_text() if self.log.exists() else "")
 
     def test_local_image_whose_tag_moved_is_refused(self):
         os.environ["FAKE_TAG_ID"] = "sha256:" + "ef" * 32
-        with self.assertRaisesRegex(BenchError, f"latency-wrk2:1 is now sha256:efef.*, images.lock pins {self.ID}"):
+        with self.assertRaisesRegex(BenchError, f"oha-bench:1 is now sha256:efef.*, images.lock pins {self.ID}"):
             run.local_image(run.Recorder(), self.LOCAL)
 
     def test_local_image_errors(self):
         recorder = run.Recorder()
         absent = BenchError("No such image")
         with mock.patch.object(run, "inspect_image", side_effect=absent):
-            with self.assertRaisesRegex(BenchError, "image w \\(latency-wrk2:1, sha256:cdcd.*\\) is not present:"
-                                                    " build it as images.lock says \\(dockerfile=wrk2/Dockerfile,"
+            with self.assertRaisesRegex(BenchError, "image w \\(oha-bench:1, sha256:cdcd.*\\) is not present:"
+                                                    " build it as images.lock says \\(dockerfile=Dockerfile,"
                                                     " source=x@1\\)"):
                 run.local_image(recorder, self.LOCAL)
         # The pinned image is there but its tag is gone: it still runs, by id.
@@ -2700,43 +2382,39 @@ class MainRunTest(FakeToolsTest):
         self.assertEqual(meta["steps"], ["steps/001-baseline-1kib-c64-q20000-oha"])
 
     DIGEST = "sha256:" + "ab" * 32
-    WRK2_ID = "sha256:" + "cd" * 32
+    LOCAL_ID = "sha256:" + "cd" * 32
 
-    def lock(self, wrk2_id: str) -> None:
-        """A private images.lock: oha by digest, wrk2 and oha-prealloc built here."""
+    def lock(self) -> None:
+        """A private images.lock: oha by digest, oha-prealloc built here."""
         lock = self.dir / "images.lock"
         lock.write_text(f"oha o@{self.DIGEST}\n"
-                        f"oha-prealloc op:1 id={self.WRK2_ID} source=hatoo/oha@a77950e\n"
-                        f"wrk2 w:1 id={wrk2_id} dockerfile=wrk2/Dockerfile base=d@{self.DIGEST}\n")
+                        f"oha-prealloc op:1 id={self.LOCAL_ID} source=hatoo/oha@a77950e dockerfile=Dockerfile"
+                        f" base=d@{self.DIGEST}\n")
         patch = mock.patch.object(run, "IMAGES_LOCK", lock)
         patch.start()
         self.addCleanup(patch.stop)
 
-    def test_three_clients_interleaved_and_rotated(self):
-        self.lock(self.WRK2_ID)
-        # Both local images share one id here, which the fake reports for their tags.
-        os.environ.update(FAKE_TAG_ID=self.WRK2_ID, FAKE_WRK2_OUTPUT=str(self.dir / "wrk2.txt"))
-        (self.dir / "wrk2.txt").write_text(WRK2_OUTPUT)
-        with mock.patch.object(run, "WRK2_CALIBRATE_DELAY_MS", 0):
-            run_dir = self.main("1000", "2000", extra=["--client", "wrk2", "oha", "oha-prealloc",
-                                                       "--repetitions", "2"])
+    def test_two_clients_interleaved_and_rotated(self):
+        self.lock()
+        # The fake reports this id for the local image's tag.
+        os.environ["FAKE_TAG_ID"] = self.LOCAL_ID
+        run_dir = self.main("1000", "2000", extra=["--client", "oha-prealloc", "oha", "--repetitions", "2"])
         meta = json.loads((run_dir / "run.json").read_text())
         self.assertEqual(meta["status"], "completed")
         self.assertEqual([Path(step).name for step in meta["steps"]], [
-            "001-baseline-1kib-c64-q1000-wrk2", "002-baseline-1kib-c64-q1000-oha",
-            "003-baseline-1kib-c64-q1000-oha-prealloc", "004-baseline-1kib-c64-q2000-wrk2",
-            "005-baseline-1kib-c64-q2000-oha", "006-baseline-1kib-c64-q2000-oha-prealloc",
-            "007-baseline-1kib-c64-q1000-oha", "008-baseline-1kib-c64-q1000-oha-prealloc",
-            "009-baseline-1kib-c64-q1000-wrk2", "010-baseline-1kib-c64-q2000-oha",
-            "011-baseline-1kib-c64-q2000-oha-prealloc", "012-baseline-1kib-c64-q2000-wrk2",
+            "001-baseline-1kib-c64-q1000-oha-prealloc", "002-baseline-1kib-c64-q1000-oha",
+            "003-baseline-1kib-c64-q2000-oha-prealloc", "004-baseline-1kib-c64-q2000-oha",
+            "005-baseline-1kib-c64-q1000-oha", "006-baseline-1kib-c64-q1000-oha-prealloc",
+            "007-baseline-1kib-c64-q2000-oha", "008-baseline-1kib-c64-q2000-oha-prealloc",
         ])
         self.assertEqual(meta["repetitions"], 2)
-        self.assertEqual(list(meta["clients"]), ["wrk2", "oha", "oha-prealloc"])
-        wrk2 = meta["clients"]["wrk2"]
-        self.assertEqual((wrk2["tool"], wrk2["image"]["local"], wrk2["image"]["run"], wrk2["image"]["tag_id"]),
-                         ("wrk2", True, self.WRK2_ID, self.WRK2_ID))
-        self.assertEqual(wrk2["image"]["build"], {"dockerfile": "wrk2/Dockerfile", "base": f"d@{self.DIGEST}"})
-        self.assertEqual(meta["clients"]["oha-prealloc"]["extra_args"], ["--prefault-results"])
+        self.assertEqual(list(meta["clients"]), ["oha-prealloc", "oha"])
+        prealloc = meta["clients"]["oha-prealloc"]
+        self.assertEqual((prealloc["tool"], prealloc["image"]["local"], prealloc["image"]["run"],
+                          prealloc["image"]["tag_id"]), ("oha", True, self.LOCAL_ID, self.LOCAL_ID))
+        self.assertEqual(prealloc["image"]["build"], {"source": "hatoo/oha@a77950e", "dockerfile": "Dockerfile",
+                                                      "base": f"d@{self.DIGEST}"})
+        self.assertEqual(prealloc["extra_args"], ["--prefault-results"])
         self.assertEqual(meta["clients"]["oha"]["image"]["run"], f"o@{self.DIGEST}")
         # Every image is checked before the backend starts, so before any timed step.
         purposes = [c["purpose"] for c in meta["commands"]]
@@ -2744,20 +2422,18 @@ class MainRunTest(FakeToolsTest):
         for step in meta["steps"]:
             step_meta = json.loads((run_dir / step / "step.json").read_text())
             self.assertEqual(step_meta["status"], "completed")
-            self.assertEqual(step_meta["repetition"], 1 if int(Path(step).name[:3]) <= 6 else 2)
-            expected_image = f"o@{self.DIGEST}" if step_meta["client_name"] == "oha" else self.WRK2_ID
+            self.assertEqual(step_meta["repetition"], 1 if int(Path(step).name[:3]) <= 4 else 2)
+            expected_image = f"o@{self.DIGEST}" if step_meta["client_name"] == "oha" else self.LOCAL_ID
             self.assertEqual(step_meta["image"], expected_image)
             self.assertEqual(step_meta["command"][step_meta["command"].index(expected_image) + 1:],
                              step_meta["client_args"])
-            if step_meta["client_tool"] == "wrk2":
-                self.assertEqual(step_meta["wrk2"]["latency_ms"]["p99"], 1.96)
 
     def test_a_missing_local_image_stops_the_run_before_it_starts(self):
-        self.lock(self.WRK2_ID)
+        self.lock()
         os.environ["FAKE_TAG_ID"] = "sha256:" + "ef" * 32  # the tag moved since the lock was written
-        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(run, "WRK2_CALIBRATE_DELAY_MS", 0), \
-                self.assertRaisesRegex(BenchError, "w:1 is now sha256:efef.*rebuild it or update images.lock"):
-            run.main(self.argv(extra=["--client", "wrk2"]))
+        with contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(BenchError, "op:1 is now sha256:efef.*rebuild it or update images.lock"):
+            run.main(self.argv(extra=["--client", "oha-prealloc"]))
         self.assertFalse(self.results.exists())
 
     def test_a_client_missing_from_the_lock_stops_the_run(self):
