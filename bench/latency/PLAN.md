@@ -15,8 +15,8 @@ Phase 1 covers HTTP/1.1 and HTTPS (HTTP/1.1 over TLS 1.3), on one machine.
 
 | Topic | Decision |
 |---|---|
-| Load generator | **oha** (`hatoo/oha`, v1.17.0 at the time of writing), with wrk2 used once as a cross-check. `run.py --client` also runs wrk2 and `oha-prealloc`, a local oha build ([`CLIENT.md`](CLIENT.md)) |
-| Packaging | HAProxy, nginx, Traefik and the oha client in **digest-pinned Docker containers** (`docker run --network host --cpuset-cpus`, digests in `images.lock`); Sōzu as a release build of the current branch, pinned the same way. Locally built images (wrk2, `oha-prealloc`) are pinned in `images.lock` by image id, with how they were built |
+| Load generator | **oha** (`hatoo/oha`, v1.17.0 at the time of writing), with wrk2 used once as a cross-check. `run.py --client` also runs `oha-prealloc`, a local oha build ([`CLIENT.md`](CLIENT.md)). wrk2 support removed (2026-11-19): ~1 ms resolution, 10 s calibration; findings in [`CLIENT.md`](CLIENT.md#wrk2-support-removed-2026-11-19) |
+| Packaging | HAProxy, nginx, Traefik and the oha client in **digest-pinned Docker containers** (`docker run --network host --cpuset-cpus`, digests in `images.lock`); Sōzu as a release build of the current branch, pinned the same way. Locally built images (`oha-prealloc`) are pinned in `images.lock` by image id, with how they were built |
 | Location | `bench/latency/` in this repo |
 | Proxies compared | Sōzu, HAProxy, nginx, Traefik, and a direct-to-backend baseline |
 
@@ -290,7 +290,6 @@ bench/latency/
     nginx.conf
     traefik.yml        plus dynamic config for routes
   images.lock          pinned image digests for HAProxy, nginx, Traefik and oha; local images by id
-  wrk2/Dockerfile      wrk2 built from a pinned upstream commit, for milestone 4
   run.py               start the stack, pin CPUs, run the sweeps, stop; writes results/<run-id>/
   analyze.py           aggregate into CSV and charts
   results/             gitignored, except an example summary
@@ -313,8 +312,7 @@ A step is marked **invalid** and excluded from the curves when any of these fail
   at the same settings.
 - **Correctness:** every row has the expected `status` and `bytes` (csv columns),
   the warm-up's rows included. Failed requests, which have no row, are caught
-  by the achieved-rate check. With wrk2, which counts only statuses above 399
-  and no sizes, no such status. The smoke test also requires a shortfall of
+  by the achieved-rate check. The smoke test also requires a shortfall of
   zero.
 - **Sample count:** p99.9 is reported only when the step has at least 100,000
   measured requests.
@@ -352,6 +350,7 @@ before any proxy config is written.
    within 10%; the cross-check became a comparison of the tails instead
    ([`CLIENT.md`](CLIENT.md#sweep-results-2026-11-17)). wrk2 shows the same
    random 10–16 ms stalls as oha at 100,000 req/s, so they are not oha's.
+   Its support in `run.py` was removed on 2026-11-19 (§2).
 5. **Sōzu and HAProxy over HTTP.** Their configs, `images.lock` with the HAProxy
    image, and the smoke test: one low-rate step per proxy that checks status codes
    and body sizes. Two proxies settle the harness before it is repeated four times.

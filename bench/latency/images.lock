@@ -32,7 +32,3 @@ haproxy docker.io/library/haproxy:3.4.8@sha256:ae3c7962a174bd8a793e91403b7ca63bb
 # below, so with them a rebuild from a77950e gives this id (checked
 # 2026-11-17 with `docker buildx build --build-context`, see CLIENT.md).
 oha-prealloc oha-bench:prealloc id=sha256:b87ea08a6158410af8872195bd1b21577d63b04a1f294974b269393fe2940097 source=hatoo/oha@a77950ee55ef9cbcbc7dfa4673ccdd11eaa99139 dockerfile=Dockerfile base=docker.io/library/rust:slim@sha256:cc9edbcadf2c27013a642b1d1bb7504e26b1142d6b5ebe58f64cf2eb2bc128ae,registry.fedoraproject.org/fedora-minimal:latest@sha256:1157143a94cded6caec88763298aca87ba8e7c2146e069ca9337a16a18e3b2b5
-#
-# wrk2 at its last upstream commit, built by wrk2/Dockerfile here
-# (`docker build -t latency-wrk2:44a94c1 wrk2`), base pinned in it.
-wrk2 latency-wrk2:44a94c1 id=sha256:2cdd31f4ce560c48eeb948ba64abcbf1a6e96769eaea46526cb441c546fe7d13 source=https://github.com/giltene/wrk2@44a94c17d8e6a0bac8559b53da76848e430cb7a7 dockerfile=wrk2/Dockerfile base=debian:bookworm-slim@sha256:f06537653ac770703bc45b4b113475bd402f451e85223f0f2837acbf89ab020a

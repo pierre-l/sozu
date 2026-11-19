@@ -316,6 +316,9 @@ oha; not re-measured here.
 
 ## Milestone 4: wrk2 cross-check
 
+wrk2 support has since been removed from the benchmark; see
+[below](#wrk2-support-removed-2026-11-19).
+
 Status on 2026-11-17: the three-client support is built and tested, but **the
 sweep has not run**. The test bed rebooted at 22:11 and came back with the
 `powersave` governor (`amd-pstate-epp`, EPP `balance_performance`) and boost
@@ -325,7 +328,7 @@ in that state, and setting the governor back takes root
 
 ### What was built
 
-- **wrk2 image**: [`wrk2/Dockerfile`](wrk2/Dockerfile) builds giltene/wrk2 at
+- **wrk2 image**: `wrk2/Dockerfile` builds giltene/wrk2 at
   its last upstream commit, `44a94c17d8e6` (2019, wrk 4.0.0, LuaJIT 2.0.3
   bundled). The commit is pinned with a BuildKit git source, and the base is
   `debian:bookworm-slim@sha256:f0653765…`, an 8-month-old index digest.
@@ -541,6 +544,17 @@ now that the client saturates near 100,000 req/s while its checks still pass
 at 120,000. Keeping other work off the measured cores (`isolcpus` or systemd
 `AllowedCPUs=`, root) is the remaining way to tell host noise from the
 backend.
+
+### wrk2 support removed (2026-11-19)
+
+The user dropped wrk2 on 2026-11-19, superseding decision 2: its latency
+resolution, about ±1 ms, is too coarse for sub-millisecond tails, and its
+10 s calibration wastes step time. The measurements and findings above stand.
+`run.py`, `compare.py`, `images.lock` and the tests no longer know wrk2, and
+`wrk2/Dockerfile` is gone. The code lived in commits `3a8702e0` to
+`b5ea82b1`: to reproduce the cross-check, check out `b5ea82b1`, build the
+image as its `images.lock` says and run the commands of
+[Running the sweep](#running-the-sweep).
 
 ## Baseline on the isolated reference host (2026-11-18)
 
