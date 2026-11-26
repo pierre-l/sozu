@@ -19,15 +19,24 @@ direct-to-backend baseline, and a knee near 30k req/s that matches Sōzu's
 to requests queueing on one busy core. That measurement can't say where inside
 Sōzu the added time goes. This feature is meant to.
 
-**Opt-in, twice.** The feature is a Cargo feature, `latency-trace`, in `lib`
-and `bin`, off by default. A default build compiles none of it (§3 proves the
-types are zero-sized), and the release builds (the Dockerfile, the RPM and
-Arch packages) use default features. A build with the feature records nothing
-either until an environment variable names the directory to dump into
-(`SOZU_LATENCY_TRACE_DIR`, §6 M5). Unset, the recorder is never allocated and
-each hook costs one predictable branch. A `--all-features` build includes the
-feature, so the feature table in `CLAUDE.md` and `doc/configure.md` gets the
-same warning as `e2e-hooks` when the feature lands.
+**Opt-in, twice.**
+
+- **At build time.** The feature is a Cargo feature, `latency-trace`, in `lib`
+  and `bin`, off by default. A build without it compiles none of it (§3 proves
+  the types are zero-sized). The release builds (the Dockerfile, the RPM and
+  Arch packages) select their features explicitly
+  (`--no-default-features --features jemallocator,<provider>`) and don't name
+  it. A `--all-features` build does include it, so the feature tables in
+  `CLAUDE.md` and `doc/getting_started.md` get the same warning as
+  `e2e-hooks` when the feature lands.
+- **At run time.** A build with the feature records nothing until
+  `SOZU_LATENCY_TRACE_DIR` names the directory to dump into (§6 T4). Unset,
+  the recorder is never allocated and each hook costs one predictable branch.
+  `Stream` still carries its `Trace` field, which is only zero-sized in a
+  build without the feature.
+
+A build with the feature and the switch on is a diagnostic mode. The
+benchmark never publishes its numbers as the proxy's latency curve (§6 T8).
 
 ## 1. What exists today, and why it can't answer this
 
@@ -127,7 +136,7 @@ failure.
 **Where a trace starts.**
 
 - The first request on a connection starts at the arrival of its first byte.
-  Before kernel timestamps (M7) that is the `epoll_wait` return that reported
+  Before kernel timestamps (T7) that is the `epoll_wait` return that reported
   the read; after, the kernel's receive timestamp.
 - A pipelined request starts in the keep-alive recycle branch of
   `ConnectionH1::writable`, which parses the leftover bytes of the front
@@ -188,7 +197,7 @@ A stream applies these lazily, when one of its hooks fires (it is *touched*):
    - otherwise `Client` or `Backend`, depending on the side whose readiness the
      stream is waiting for.
 3. Close that wait at this pass's `epoll_wait` return (or at the kernel
-   timestamp, with M7).
+   timestamp, with T7).
 4. Open `Busy` from there to the dispatch, then `Work`.
 
 Every tick goes through the clamp of §2.1. A stream that no hook touches keeps
@@ -219,12 +228,15 @@ spent in the socket buffer before the `epoll_wait` return is not inside the
 trace at all, so the observed total is short. Under load that is exactly the
 queueing the benchmark points at. The trace can still bound it. An event
 reported at return N arrived after return N−1, and after the stream's previous
-activity on that socket. Each request therefore records
-`unseen_bound = return_N − max(return_{N−1}, previous activity)` in its own
-histogram, outside the sum. M7 replaces this bound, on the read paths, with
+activity on that socket. Every read event that advances a request (its first
+request bytes, the backend's first response bytes) therefore adds
+`return_N − max(return_{N−1}, previous activity)` to the request's
+`unseen_bound`, recorded in its own histogram, outside the sum. It is an upper
+bound on what kernel timestamps would add, and it is free: T6 uses it to
+decide whether T7 is needed early. T7 replaces it, on the read paths, with
 measured `Busy` and `Asleep` cells.
 
-What M7 can't see either: write edges, connect completions and timer-driven
+What T7 can't see either: write edges, connect completions and timer-driven
 passes have no kernel timestamp, so the `Busy` share of a `Client` wait for
 backpressure, or of a `Backend` wait for a connect, stays unseen and is bounded
 the same way.
@@ -268,37 +280,55 @@ It is useful for two reasons:
 ### 2.7 Mapping to HAProxy's timers
 
 HAProxy's logs split each request into timers ("Timing events" in its
-configuration manual) that are coarser versions of the phases above. Each one
-is a sum of Sōzu's cells, so the trace reports them too: one histogram each,
-computed from the same per-request cells, at the cost of about 1 MB and five
-histogram records per request. That lets the benchmark compare stages across
-proxies with the same names, not only totals.
+configuration manual). HAProxy 3.4.8 stamps one milestone per boundary and
+logs the differences between consecutive milestones (the `%T*` cases of its
+`src/log.c`), so the timers are contiguous and add up to `Ta`. Each one maps
+onto a run of Sōzu's phases:
 
-| HAProxy | Definition | Sōzu |
+| HAProxy | HAProxy's milestones | Sōzu |
 |---|---|---|
-| `Th` | accept and handshakes (TLS) | the connection trace (M9, M10) |
+| `Th` | accept to the end of the handshakes (TLS) | the connection trace (T9, T10) |
 | `Ti` | idle time before the request, on a kept-alive connection | `idle_before`: the origin minus the previous trace's end on the connection, outside the sum |
 | `TR` | first request byte to the end of the request headers | `Receive` |
-| `Tw` | waiting in a queue for a server connection slot | always 0: Sōzu has no server queue |
-| `Tc` | TCP connect to the server | `Connect` |
-| `Tr` | server connection established to the complete response headers | `Send + Upstream + ResponseHead` |
-| `Td` | the remainder, `Ta − (TR + Tw + Tc + Tr)` | `Route + Forward` |
+| `Tw` | request headers to a server being assigned (`t_queue`) | `Route` |
+| `Tc` | server assigned to the connection established (`t_connect`) | `Connect` |
+| `Tr` | connection established to the complete response headers (`t_data`) | `Send + Upstream + ResponseHead` |
+| `Td` | response headers to the end of the transfer | `Forward` |
 | `Ta` | first request byte to the last response byte | the total |
 
-`Td` is a remainder in HAProxy, so its processing time between the request
-headers and the connect lands there; Sōzu's `Route` is mapped to it for the
-same reason.
+The manual writes `Td = Ta − (TR + Tw + Tc + Tr)`, but that is a consequence
+of the timers being contiguous, not a remainder. Time between the request
+headers and the connect lands in `Tw` or `Tc`, never in `Td`.
 
-Two limits:
+**Quantized like HAProxy.** HAProxy refreshes its clock once per loop turn,
+right after `epoll_wait` returns, and stores each milestone in whole
+milliseconds. In S1 it will therefore log `TR`, `Tw` and `Tc` as 0 and almost
+everything in `Tr`. A sum of Sōzu's exact cells would show non-zero `TR` and
+`Td` for the same behaviour, so the two aren't comparable. The HAProxy view is
+built differently:
 
-- HAProxy logs these in milliseconds, as far as this design knows, which is
-  too coarse for S1's sub-millisecond totals. The comparison is useful in the
-  tails and in the scenarios with slower requests (S2, S4, S6). Turning on
-  HAProxy's timer logging also adds logging cost to HAProxy, so it belongs in
-  a separate diagnostic run, not in the measured steps.
-- The definitions above must be checked against the manual of the HAProxy
-  version the benchmark pins (3.4.8) before the benchmark relies on them,
-  including whether finer-grained timers exist.
+- each boundary is read from the `epoll_wait` return tick of the pass in which
+  it happened (the `Pass` carries it), as HAProxy's clock would read it;
+- the origin is the user-space one, never the kernel timestamp of T7, which
+  HAProxy doesn't see;
+- only means are compared. The per-band cell sums of §4 already give them, so
+  the view costs no histogram beyond `idle_before`.
+
+**What HAProxy can log finer.** The timers themselves are milliseconds only,
+in the `%T*` log aliases and in every `*.timer.*` sample fetch. Two finer
+sources exist, both for a diagnostic run only, because logging adds cost to
+HAProxy:
+
+- microsecond dates: `accept_date(us)`, `request_date(us)` and `date(0,us)`.
+  A microsecond `Ta` is `date(0,us) − request_date(us)`, and other milestones
+  can be captured with `set-var`;
+- with `profiling.tasks on`, per-request nanosecond counters of CPU time
+  (`cpu_ns_tot`, with `cpu_calls`) and of scheduling latency (`lat_ns_tot`).
+  These are the real counterparts of Sōzu's `Work` and `Busy`, and the best
+  cross-proxy comparison of Sōzu's own share.
+
+The benchmark's `configs/haproxy.cfg` has no `log` line today, so all of this
+needs a separate diagnostic configuration.
 
 ## 3. What the type system enforces
 
@@ -309,8 +339,12 @@ and only tests (§6) guard it.
 - **No stray durations.** `Tick` is a newtype that only the loop clock can
   create, and it has no public `Sub`. Durations can't be computed outside the
   module. The loop clock reads the CPU's timestamp counter (TSC), with a
-  fallback to `Instant` (§6 M2), and only the module converts its counts to
-  nanoseconds.
+  fallback to `Instant` (§6 T1). Each reading is converted to nanoseconds
+  once, when the `Tick` is made, with a monotone integer multiply-shift, so a
+  `Tick` holds nanoseconds and differences of ticks telescope exactly:
+  Σ cells == `end − origin` holds in nanoseconds, with no rounding. Converting
+  each cell's delta separately, as floating-point converters do, would break
+  that sum.
 - **No second open cell.** `Trace<P: PhaseSet>` holds a single cursor field.
   Its cells are private and change only through `advance_to`, `set_kind`,
   `note_retry` and `interim_response`.
@@ -368,7 +402,7 @@ the cells' p99s. The recorder keeps the following per worker.
 **For the main class:**
 
 1. **One HDR histogram per reachable cell**, in nanoseconds, from 1 ns to
-   60 s, 3 significant digits. Each phase allocates only the kinds it can
+   60 s, 3 significant digits, with `u32` counts. Each phase allocates only the kinds it can
    reach (about 28 cells, not 7 × 6 = 42). Every request records every
    reachable cell, zeros included, so all histograms share one count.
    `hdrhistogram` is already a dependency of `lib/`
@@ -381,10 +415,10 @@ the cells' p99s. The recorder keeps the following per worker.
    - `waiting_on_peers = Client + Backend`;
    - `head_of_line`;
    - `unseen_bound`;
-   - `idle_before`, and HAProxy's `TR`, `Tc`, `Tr` and `Td` (§2.7).
+   - `idle_before`.
 3. **An additive breakdown per total-latency band.** Buckets of the total
-   each keep `count`, `Σ total`, `Σ cell[i]` and, for each cell, how many
-   requests it dominated. At report time the buckets are grouped into bands of
+   each keep `count`, `Σ total`, `Σ cell[i]`, for each cell how many requests
+   it dominated, and the sums of the quantized HAProxy timers of §2.7. At report time the buckets are grouped into bands of
    the total: ≤ p50, p50–p90, p90–p99, p99–p99.9 and > p99.9. The cells add up
    exactly, so the per-cell means in each band add up to that band's mean
    total. The dominant-cell counts show whether a band is one mechanism or a
@@ -403,11 +437,16 @@ which are enough for means.
 (censored), and those discarded at a reset because their origin preceded it
 (they carry warm-up time).
 
-**Memory.** One histogram at that range and precision is about 220 KB, so the
-recorder is about 8 MB per worker. Deployments run a handful of workers in
-most cases (`worker_count` defaults to 2 and is usually set near the core
-count), and the benchmark runs one, so this stays as is for an opt-in feature.
-`u32` counts would halve it if a many-core run ever needs that.
+**Memory.** About 41 histograms per worker: the 28 cells and 7 aggregates of
+the main class, the 5 other classes' `total`, and the loop's per-turn
+histogram. One histogram at that range and precision is about 110 KB with
+`u32` counts, so the recorder is about 4.5 MB per worker. `u32` counts lose
+nothing: a 60 s step at 30k req/s records 1.8M requests, far below a bucket's
+limit, and hdrhistogram saturates instead of wrapping. The recorder is only
+allocated when `SOZU_LATENCY_TRACE_DIR` is set, so a build with the feature
+and the switch off pays none of it. Deployments run a handful of workers in
+most cases, and the benchmark runs one. Whether 3 significant digits costs
+latency through cache footprint is not measured; T8 can compare it with 2.
 
 Sketch of the text report:
 
@@ -442,8 +481,8 @@ decomposition. They are the starting point for this design.
 |---|---|---|
 | Independent start→end pairs per stage, named after their two ends (e.g. "journal-wait" and "SPSC wakeup") | Stages can overlap or leave gaps; nothing checks that they add up | One cursor per request; the cells add up to the observed total by construction |
 | One histogram per stage | Can't tell which stage makes the tail | Aggregate histograms, an additive breakdown per total-latency band, exemplars per band |
-| `recv_ts` taken in user space, after the receive completes | Time before the reader's receive is outside every stage | Kernel receive timestamps on the read paths (M7), and an explicit bound where none exists |
-| Timestamps from `Instant::elapsed` | — | The TSC, with an `Instant` fallback (M2) |
+| `recv_ts` taken in user space, after the receive completes | Time before the reader's receive is outside every stage | Kernel receive timestamps on the read paths (T7), and an explicit bound where none exists |
+| Timestamps from `Instant::elapsed` | — | The TSC on Linux x86_64, with an `Instant` fallback (T1) |
 | No reset | Warm-up is mixed into the results | Reset on `sozu metrics clear`, called after the benchmark's warm-up |
 | 1 ns–100 ms range; larger values saturate | Upstream times can be seconds | 1 ns–60 s |
 | `SyncHistogram`, with an idle-path flush so quiet threads hand over their samples | Complexity a single-threaded worker doesn't need | A plain `Histogram` per worker, dumped to a file per worker |
@@ -451,100 +490,123 @@ decomposition. They are the starting point for this design.
 
 ## 6. Milestones
 
-Each milestone is one pull request on the fork, except M1, which produces a
-findings note. S1 is carried end to end first (M3–M8). Each later piece lands
-just before the benchmark scenario that needs it.
+These are the trace's milestones, named `T0`–`T11` so they don't collide with
+the numbered milestones of the benchmark's `PLAN.md`. Each is one pull request
+on the fork, except T6, which produces a findings note. S1–S3 are carried end
+to end first (T0–T8). Each later piece lands just before the benchmark
+scenario that needs it.
 
 | Milestone | Needed by |
 |---|---|
-| M0–M8 | S1, S2, S3 (HTTP/1.1, kept-alive) |
-| M9, connection trace | S4 (no keep-alive) |
-| M10, TLS | S5, S6 (HTTPS) |
-| M11, HTTP/2 | the benchmark's phase 2 |
+| T0–T8 | S1, S2, S3 (HTTP/1.1, kept-alive) |
+| T9, connection trace | S4 (no keep-alive) |
+| T10, TLS | S5, S6 (HTTPS) |
+| T11, HTTP/2 | the benchmark's phase 2 |
 
-- **M0, this document.** Agree on the phases, kinds, outcomes and attribution
+The fork has no CI runs (`pierre-l/sozu`'s workflows target the upstream
+`sozu-general` runners), so every check named below is run locally before a
+milestone is pushed.
+
+- **T0, this document.** Agree on the phases, kinds, outcomes and attribution
   rules before any code. The kind set sizes `Cells`, so it is settled here.
-- **M1, the queueing check (a gate, no Sōzu code).** A bpftrace probe, run on
-  the benchmark host during S1 steps, measures how long a request's bytes sit
-  in a Sōzu socket before Sōzu reads them. That is the interval the trace
-  can't see before kernel timestamps (§2.5).
-  - Three points per socket, filtered to Sōzu's frontend and backend ports:
-    data queued to the socket (`sock_def_readable`, the default data-ready
-    callback), the worker's `epoll_wait` return
-    (`syscalls:sys_exit_epoll_wait`), and Sōzu's receive (`tcp_recvmsg`). The
-    first two intervals split socket-buffer time into "worker busy" and
-    "worker waking up", as `Busy` and `Asleep` will. Each probe point must be
-    confirmed on kernel 7.0: a static function can be inlined and then can't
-    be probed.
-  - The probe adds work to the CPUs it runs on, so each rate runs with and
-    without it, and the client's latency is compared.
-  - **Decision.** If socket-buffer time is a material share of Sōzu's added
-    latency near the knee (about 20 % of the p50 or p99 difference from the
-    baseline, or more), kernel timestamps (M7) stay before the benchmark
-    integration (M8). If it is negligible at every rate, M7 moves after M8 and
-    the `unseen_bound` histogram is enough for now.
-  - The result is also an independent reference for M7's numbers later.
-- **M2, clock source.** `Tick` is read from the TSC. The milestone decides
-  between a crate and a hand-rolled reader, and records the decision here.
-  - Candidates: `quanta`, `minstant` and its fork `fastant`, or
-    `core::arch::x86_64::_rdtsc` with our own calibration. A hand-rolled
-    reader that needs `unsafe` follows the repository's rule for `unsafe` in
-    hot paths: an invariant comment and a test.
-  - Requirements:
-    - an invariant TSC (`constant_tsc` and `nonstop_tsc`), and the kernel's
-      clock source set to `tsc`; otherwise the kernel judged the TSC
-      unreliable, and the reader falls back to `Instant`;
-    - conversion to nanoseconds by a calibration against `CLOCK_MONOTONIC` at
-      worker start;
-    - no fence around the read: a few tens of cycles of reordering are noise
-      at microsecond intervals;
-    - `CNTVCT_EL0` on aarch64, or the `Instant` fallback;
-    - the `Instant` fallback on every other target;
-    - no thread spawned in the worker; an MIT or Apache license.
-  - Measured on the benchmark host: the cost per read of `Instant::now`, of a
-    raw `rdtsc` and of each candidate; and the drift of the calibrated TSC
-    against `CLOCK_MONOTONIC` over a 70 s step.
-  - Kernel receive timestamps (M7) stay in the realtime domain: the delay is
-    computed against a realtime read at the `epoll_wait` return, then
-    subtracted from that return's `Tick`.
-- **M3, core module** (`lib/src/latency/`, feature `latency-trace` in `lib`
+- **T1, clock source: a hand-rolled TSC reader.** It lands inside the module
+  T2 creates, as its first commit, with its own tests.
+  - **Scope.** The TSC path is compiled only for
+    `cfg(all(target_os = "linux", target_arch = "x86_64"))`. Every other
+    target, aarch64 included, uses `Instant`: on arm64 the vDSO already reads
+    the same counter, its tick can be coarse, and some chips trap the read.
+  - **Gate, at worker start, when the switch is on.** CPUID reports an
+    invariant TSC (`constant_tsc` and `nonstop_tsc`), and
+    `/sys/devices/system/clocksource/clocksource0/current_clocksource` reads
+    `tsc`. Otherwise the kernel judged the TSC unreliable, and the reader uses
+    `Instant`.
+  - **The read.** `core::arch::x86_64::_rdtsc` is `unsafe` on Rust 1.95, so the
+    reader is one `unsafe` block with an invariant comment (the gate proved the
+    instruction exists and the counter is invariant) and a test, as the
+    repository requires for `unsafe` in hot paths. No fence around it: a few
+    tens of cycles of reordering are noise at microsecond intervals.
+  - **Calibration.** Bracketed pairs (TSC, `CLOCK_MONOTONIC`, TSC), keeping the
+    narrowest bracket, taken twice about 10 ms apart. Bracketing also covers
+    the benchmark, whose worker starts on the OS CPUs and is pinned
+    afterwards. The result is a multiply-shift factor, applied once per
+    reading (§3), so ticks are nanoseconds and differences telescope.
+  - **Checks at each dump.** Read `current_clocksource` again (the kernel's
+    watchdog can demote the TSC mid-run), and take a fresh pair. The dump is
+    flagged if the clock source changed or the measured ratio differs from the
+    calibrated one by more than 1e-4 (100 ns over 1 ms).
+  - **Measured on the benchmark host,** with a rule. The cost per read of
+    `Instant::now` and of the TSC reader. On a Zen 3 desktop (a 5800X3D, the
+    EPYC's family) a review measured 28.2 ns against 11.1 ns. If the TSC
+    saves less than 5 ns per read on the benchmark host, the TSC path is
+    dropped and `Instant` is used everywhere.
+  - **Tests use `Instant`.** The e2e lower-bound assertions (T5) then don't
+    depend on calibration error.
+  - **Why not a crate.** None meets the requirements above:
+
+    | Crate | Uses the TSC when | Falls back to | Problem |
+    |---|---|---|---|
+    | `quanta` | CPUID reports an invariant TSC; no clock-source check | `CLOCK_MONOTONIC` | needs our own clock-source gate, after which it saves about 40 lines and adds `raw-cpuid` |
+    | `minstant` | the available clock sources include `tsc`; no CPUID | `SystemTime::now()` | wall-clock fallback; calibrates for at least 20 ms before `main` in every process |
+    | `fastant` | CPUID reports invariant **or** the clock source is `tsc` | `SystemTime::now()` | the same, and keeps the TSC after the kernel demoted it |
+
+    The pre-`main` calibration of `minstant` and `fastant` would run in every
+    `sozu` process (master, CLI, upgrade), whatever the switch says.
+  - **Kernel receive timestamps (T7)** stay in the realtime domain: the delay
+    is computed against a realtime read at the `epoll_wait` return, in
+    nanoseconds, then subtracted from that return's `Tick`, which is also in
+    nanoseconds.
+- **T2, core module** (`lib/src/latency/`, feature `latency-trace` in `lib`
   and `bin`, off by default): `Tick`, `Pass`, `Trace`, `PhaseSet`, `Kind`,
   `Completed`, outcomes and flags, and the recorder (histograms, aggregates,
-  the HAProxy view, bands, exemplars). No hooks yet. The feature tables in
-  `CLAUDE.md` and `doc/configure.md` gain the feature, with the
-  `--all-features` warning. Tests:
+  bands with the quantized HAProxy sums, exemplars). No hooks yet. The feature
+  tables in `CLAUDE.md` and `doc/getting_started.md` gain the feature, with
+  the `--all-features` warning. Tests:
   - property test: random sequences of transitions with arbitrary ticks,
     *decreasing ones included*, always add up to the total, never produce a
     negative cell, and count every clamp;
+  - property test: converted ticks are monotone, and their differences add up
+    exactly;
   - an earlier-phase `advance_to` is a no-op; `interim_response` is the only
     backward edge, and any other trips the `debug_assert!`;
   - the zero-size and alignment checks in a build without the feature;
   - band means add up to the band's mean total;
-  - the HAProxy timers add up to the total.
-- **M4, worker-loop accounting** in `Server::run` (`lib/src/server.rs`). The
+  - the HAProxy timers add up to the quantized total.
+- **T3, worker-loop accounting** in `Server::run` (`lib/src/server.rs`). The
   `Idle` interval is bounded by the clock read
   `Server::reset_loop_time_and_get_timeout` already makes before `epoll_wait`
   and the existing `after_epoll` read after it. It is cheap, and it shows right
   away where the CPU per request goes.
-- **M5, switch, dump and reset.** No new command, protobuf message or
+- **T4, switch, dump and reset.** No new command, protobuf message or
   configuration key:
-  - `SOZU_LATENCY_TRACE_DIR`, read at worker start, turns recording on and
-    names the dump directory. The milestone checks that workers inherit it from
-    the master, including across a hot upgrade;
+  - `SOZU_LATENCY_TRACE_DIR` is read once, in `begin_worker_process`
+    (`bin/src/worker.rs`), and the directory is passed into `Server`. `lib`
+    never reads the environment. That is what makes e2e tests work: their
+    workers are threads of the test process (`Worker::start_new_worker`,
+    `e2e/src/sozu/worker.rs`), and `set_var` is `unsafe` in edition 2024 and
+    process-wide, so each test passes its own temporary directory instead;
+  - workers inherit the variable: `fork_main_into_worker` and
+    `fork_main_into_new_main` (`bin/src/upgrade.rs`) exec without clearing the
+    environment. A hot upgrade keeps the old master's environment, so
+    changing the switch takes a master restart;
   - a worker built with the feature handles `sozu metrics clear`
     (`MetricsConfiguration::Clear`, which `LocalDrain::configure` already
     handles in `lib/src/metrics/local_drain.rs`) by writing its recorder to a
     file, then resetting it;
   - a worker also writes the file when it shuts down;
+  - the file is `latency-<pid>-<worker id>-<sequence>.json`, with a sequence
+    number per worker that each dump increments, written under a temporary
+    name and renamed. One proxy start serves several benchmark steps, so dumps
+    must never overwrite each other;
   - the file is JSON with the histograms in hdrhistogram's V2 format, one file
-    per worker; a Python reader in the benchmark merges workers (S1 runs one);
+    per worker and dump; a Python reader in the benchmark merges workers (S1
+    runs one);
   - writing a few MB blocks the worker once per call, between benchmark steps.
 
-  Doing this before the hooks gives M6's tests a way to read the recorder. It
+  Doing this before the hooks gives T5's tests a way to read the recorder. It
   keeps `sozu-command-lib`'s public API and the master unchanged.
   `hdrhistogram` is a dependency of `lib/` only, which is where the dump
   happens.
-- **M6, HTTP/1.1 request hooks**, enough for S1–S3:
+- **T5, HTTP/1.1 request hooks**, enough for S1–S3:
   - request start: `ConnectionH1::readable` (`lib/src/protocol/mux/h1.rs`),
     and the keep-alive recycle branch of `ConnectionH1::writable` for
     pipelined requests;
@@ -563,9 +625,10 @@ just before the benchmark scenario that needs it.
 
   End-to-end tests: `sozu-e2e` gets an opt-in `latency-trace` feature that
   forwards to `sozu-lib`, so a plain `cargo test --workspace` keeps compiling
-  the zero-size path. A CI cell runs `cargo test -p sozu-e2e --features
-  latency-trace`, plus clippy with the feature on. The tests read the M5 dump
-  and assert lower bounds and the exact sum, not approximate values:
+  the zero-size path. Run locally: `cargo test -p sozu-e2e --features
+  latency-trace`, plus clippy with the feature on. The tests use the
+  `Instant` clock, read the T4 dump, and assert lower bounds and the exact
+  sum, not approximate values:
   - a backend that sleeps 50 ms puts at least 50 ms in `Upstream/Backend`;
   - a request sent in two segments 30 ms apart puts at least 30 ms in
     `Receive/Client`;
@@ -578,8 +641,65 @@ just before the benchmark scenario that needs it.
   - every outcome of §2.5 is produced once;
   - one trace record per access-log line, and Σ cells equals the total for
     every exemplar.
-- **M7, kernel receive timestamps on plain sockets.** Before or after M8
-  depending on M1's result.
+- **T6, the queueing gate.** It decides whether kernel timestamps (T7) come
+  before the benchmark integration (T8). It blocks nothing before it. It runs
+  at fixed rates below the knee (5k, 10k and 20k req/s), with 3 repetitions,
+  because near the knee latency is not monotonic (Sōzu's p50 is 1.11 ms at 25k
+  and 0.82 ms at 28k in the S1 findings) and any added CPU moves the knee. It
+  compares means, never percentiles.
+
+  The quantity that matters is what T7 would add: the time from data being
+  queued to the `epoll_wait` return that reports it. The time from that return
+  to Sōzu's read is already in the trace (`Busy`, then `Work`). The share is
+
+  ```text
+  mean(unseen per request) / (mean(client latency through Sōzu) − mean(baseline client latency))
+  ```
+
+  - **Step 1, free.** Compute the share from T5's `unseen_bound`, which is an
+    upper bound. If it is below 20 % at every rate, T7 moves after T8, and
+    step 2 is not needed.
+  - **Step 2, a bpftrace probe**, only if step 1's bound is 20 % or more. It
+    measures the interval itself:
+    - **Data queued:** `tracepoint:sock:sk_data_ready` (inside
+      `sock_def_readable`, stable since kernel 6.3), or `fentry` on
+      `sock_def_readable`. Keep the first unread arrival per socket. Never
+      filter this probe by pid: on loopback the receive path runs inside the
+      sender's `sendmsg`, so it fires in oha's or the backend's context.
+    - **The worker's wait:** `fentry` and `fexit` on `do_epoll_wait`, filtered
+      by Sōzu's tgid. The entry gives the `epoll_wait` call's start, which the
+      `Busy`/`Asleep` split needs (arrived before the call: `Busy`; during it:
+      `Asleep`). Not `syscalls:sys_exit_epoll_wait`: a syscall tracepoint
+      slows every syscall on the host, and a musl build (the Alpine image)
+      calls `epoll_pwait`.
+    - **Sōzu's read:** `tcp_recvmsg` entry, filtered by Sōzu's tgid; it deletes
+      the socket's pending arrival.
+    - **Filters, direction-aware.** On loopback both ends of every connection
+      are local. Sōzu's frontend sockets match on their local port
+      (`skc_num`, host order) equal to the listener's port; its backend
+      sockets match on their remote port (`skc_dport`, network order) equal
+      to the backend's port. Both ports change per proxy start (`run.py`
+      allocates them), so they are script parameters. Listening sockets and
+      non-TCP sockets are excluded: `sock_def_readable` also serves the
+      listener (once per new connection), unix and UDP sockets.
+    - **Perturbation, with a criterion.** Each rate runs with and without the
+      probe. The run is valid if the client's p50 and p99 stay within the
+      benchmark's repetition spread (10 %) and Sōzu's CPU per request within
+      3 %.
+    - **Decision.** If the measured share is 20 % or more at any rate, T7 comes
+      before T8. Otherwise T7 moves after T8.
+  - **Load shape.** The share depends on how bursty the load is, which the S1
+    findings' method review questions (oha's 1 ms bursts). T6 runs after that
+    review is settled, or on both load shapes.
+  - **Not the same interval as T7.** T7's kernel timestamp is taken earlier in
+    the receive path and reports the last coalesced segment. The two agree
+    for single-segment messages, within a few microseconds; step 2's result is
+    an independent check of T7's numbers, not an identical one.
+  - **A bonus.** The probe needs no change to run against HAProxy and nginx,
+    which gives a microsecond-level comparison of socket-buffer time across
+    proxies that §2.7 cannot.
+- **T7, kernel receive timestamps on plain sockets.** Before or after T8,
+  depending on T6.
   - `SO_TIMESTAMPING` with `SOF_TIMESTAMPING_RX_SOFTWARE |
     SOF_TIMESTAMPING_SOFTWARE`: the receive flag alone produces no control
     message (`SO_TIMESTAMPNS` also works).
@@ -595,9 +715,11 @@ just before the benchmark scenario that needs it.
   - The kernel reports the timestamp of the last segment coalesced into the
     data read, not the first. A review test on kernel 7.0 loopback read 100
     bytes of the first of two segments and got the second segment's
-    timestamp, 50 ms later. For a request spread over several segments, the
-    origin is therefore an upper bound on the first byte's arrival. S1's
-    requests are one segment each.
+    timestamp, 50 ms later. Consequences:
+    - for a request spread over several segments, the origin is an upper
+      bound on the first byte's arrival; S1's requests are one segment each;
+    - for S3's large responses, read over several segments, the `Busy` share
+      measured on backend reads is a lower bound.
   - Comparing each timestamp with the `epoll_wait` call's entry splits the
     wait into `Busy` (it arrived while the worker was running) and `Asleep`
     (it arrived while the worker slept).
@@ -605,13 +727,17 @@ just before the benchmark scenario that needs it.
     it on for the host's whole network stack, and whether data queued before
     the `setsockopt` is stamped (the listener route avoids the question for
     frontends).
-- **M8, benchmark integration** (branch `bench/http-latency`), for S1–S3:
-  - `run.py` sets `SOZU_LATENCY_TRACE_DIR` for Sōzu runs, and calls `sozu
-    metrics clear` after the warm-up (discarding that dump) and again at the
-    end of each step (keeping it);
+- **T8, benchmark integration** (branch `bench/http-latency`), for S1–S3:
+  - **Traced runs are diagnostic runs.** Like HAProxy's timer logging (§2.7),
+    a Sōzu build with the feature and the switch on runs in separate steps,
+    never in the steps that produce the published latency curves. Those come
+    from a build without the feature;
+  - in those diagnostic steps, `run.py` sets `SOZU_LATENCY_TRACE_DIR` and
+    calls `sozu metrics clear` after the warm-up (discarding that dump) and
+    again at the end of each step (keeping it);
   - `analyze.py` draws the band breakdown as stacked bars per rate, with
-    every cell, `Connect` included, and kinds not collapsed, plus the HAProxy
-    view;
+    every cell, `Connect` included, and kinds not collapsed, plus the
+    quantized HAProxy view;
   - validity check, on means because percentiles don't subtract:
     `mean(client latency through Sōzu) − mean(baseline client latency)`
     against `mean(total − Upstream/Backend)`. The residual is what the trace
@@ -619,58 +745,72 @@ just before the benchmark scenario that needs it.
     windows) and is reported, not hidden;
   - overhead: S1 with the feature built in but switched off, switched on, and
     not built in, at three rates, comparing the client's latency and Sōzu's
-    CPU per request, next to the `Recorder` activity's in-band figure.
-- **M9, the connection trace**, before S4: a `Trace<ConnPhase>` for accept
+    CPU per request, next to the `Recorder` activity's in-band figure;
+  - precision: one diagnostic step with 2 significant digits instead of 3, to
+    see whether the histograms' cache footprint shows up in the overhead.
+- **T9, the connection trace**, before S4: a `Trace<ConnPhase>` for accept
   (including the accept-queue wait `accept_queue.wait_time` already
   measures), the TCP handshake as far as the kernel lets user space see it, and
   the first request's start. It provides HAProxy's `Th` for plain
-  connections.
-- **M10, TLS**, before S5 and S6: kernel timestamps on the TLS read path
+  connections. A first request byte can arrive before `accept()` returns: with
+  T7, the interval from its kernel timestamp to the accept belongs to the
+  connection trace, and the request's origin is clamped to the accept.
+- **T10, TLS**, before S5 and S6: kernel timestamps on the TLS read path
   (`rustls_socket_read`, `lib/src/socket.rs`), the handshake in the connection
   trace next to `TlsHandshake::record_handshake_duration_ms`
   (`lib/src/protocol/rustls.rs`), and `Forward` ending when the last record is
   flushed to the socket.
-- **M11, HTTP/2**, with the benchmark's phase 2: stream hooks (each stream has
+- **T11, HTTP/2**, with the benchmark's phase 2: stream hooks (each stream has
   its own trace; `Work` means "inside the session's pass", not CPU used by
   that stream alone) and the H2 preface in the connection trace. Then possibly
   the TCP pipe.
 
 ## 7. Overhead
 
-These are estimates; M8 replaces them with measurements.
+These are estimates; T8 replaces them with measurements.
 
-- About 12 clock reads per request. A TSC read costs a few nanoseconds,
-  against about 20 ns for `Instant::now` through the vDSO; M2 measures both.
-- About 8 reads per loop turn for the worker-loop accounting, plus, with M7,
-  one realtime read per turn.
-- About 39 histogram records per request (the reachable cells, the
-  aggregates and the HAProxy view), plus the band and exemplar updates.
-- With M7, `recvmsg` and a control-message parse instead of `recv`.
+- About 12 clock reads per request: about 0.15 µs with the TSC reader
+  (11.1 ns per read plus the conversion), against about 0.34 µs with
+  `Instant::now` (28.2 ns), from the review's measurements on a Zen 3 desktop.
+- About 8 reads per loop turn for the worker-loop accounting.
+- About 35 histogram records per request (28 cells and 7 aggregates), plus the
+  band update (with the quantized HAProxy sums) and the exemplar sampling.
 
-That makes roughly 0.6–0.9 µs per request at low rates, about 2 % of Sōzu's
-34–38 µs per request in S1. Loop-turn costs are shared by more requests per
-turn as the rate rises. The `Recorder` activity (§2.6) measures the
-bookkeeping in band. If the cost is too high, boundaries that coincide with a
-pass boundary can reuse the pass's tick, and the histogram counts can drop to
-`u32`. A build with the feature but no `SOZU_LATENCY_TRACE_DIR` costs one
-branch per hook.
+That makes roughly 0.5–0.8 µs per request at low rates, about 2 % of Sōzu's
+34–38 µs per request in S1. Two things are left out:
+
+- T7's costs: `recvmsg` and a control-message parse instead of `recv`, and one
+  realtime read per turn;
+- cache misses. The estimate assumes the histograms stay hot, and 4.5 MB of
+  them may not, which is one reason T8 measures instead of trusting this.
+
+Loop-turn costs are shared by more requests per turn as the rate rises. The
+`Recorder` activity (§2.6) measures the bookkeeping in band. If the cost is too
+high, boundaries that coincide with a pass boundary can reuse the pass's tick.
+A build with the feature but no `SOZU_LATENCY_TRACE_DIR` costs one branch per
+hook.
 
 ## 8. Decisions
 
 - **Opt-in twice**: the `latency-trace` Cargo feature, off by default, and
-  `SOZU_LATENCY_TRACE_DIR` at run time (§1 and M5).
+  `SOZU_LATENCY_TRACE_DIR` at run time, read once per worker (the
+  introduction, T4).
+- **Traced runs are diagnostic.** The benchmark never publishes them as the
+  proxy's latency curve (T8).
 - **Fork-only for now.** Upstreaming (CODEOWNERS review, the CLA, the
   changelog) is decided at the end.
-- **The clock is the TSC**, with an `Instant` fallback; crate or hand-rolled
-  is decided in M2.
-- **Aligned with HAProxy's timers** where that is cheap (§2.7).
-- **The queueing check gates the kernel timestamps** (M1 decides whether M7
-  comes before M8).
-- **S1 first, then each piece before the scenario that needs it** (§6).
-- **Histogram precision stays** at 3 significant digits with `u64` counts
-  (§4).
+- **The clock is a hand-rolled TSC reader** on Linux x86_64, behind a CPUID
+  and clock-source gate, with `Instant` everywhere else, in tests, and if the
+  TSC saves less than 5 ns per read (T1).
+- **Aligned with HAProxy's timers**, quantized as HAProxy's clock is and
+  compared on means (§2.7).
+- **The queueing gate** decides whether kernel timestamps come before the
+  benchmark: first the free `unseen_bound`, then a bpftrace probe only if that
+  bound is large (T6). It blocks nothing before it.
+- **S1–S3 first, then each piece before the scenario that needs it** (§6).
+- **Histograms keep 3 significant digits, with `u32` counts** (§4).
 - **Export is a per-worker file** written on `sozu metrics clear` and at
-  shutdown (M5), merged by the benchmark's Python. There is no new command,
+  shutdown (T4), merged by the benchmark's Python. There is no new command,
   protobuf message or master-side merge.
 
 ## 9. Open questions
@@ -678,7 +818,8 @@ branch per hook.
 1. **Bench-only, or the source of the access log's timings?** Once the trace
    exists, the access log's `service_time`, `response_time` and
    `request_time` could be derived from it so the two can't drift. That would
-   make the trace a production feature, with its overhead always paid.
+   make the trace a production feature, with its overhead always paid, which
+   would reverse the opt-in decision of §8.
 2. **Does `Asleep` count as Sōzu's?** It is the operating system waking an
    idle worker, not Sōzu's code, but a proxy that never sleeps (busy-polling)
    would remove it. The design reports it apart from `sozu_own`; whether the
@@ -708,9 +849,31 @@ branch per hook.
     the benchmark), and the export goes through a file instead of new
     protobuf messages.
 - **2026-11-26, open questions decided.**
-  - Opt-in twice: the Cargo feature and a run-time environment variable (§1).
-  - The HAProxy-compatible view (§2.7).
-  - The TSC as the clock source, with its own milestone (M2).
-  - The bpftrace queueing check as a gate (M1).
-  - Milestones renumbered M0–M11, mapped to the benchmark's scenarios (§6).
-  - Fork-only status, and the memory note on worker counts (§4).
+  - Opt-in twice: the Cargo feature and a run-time environment variable.
+  - A view aligned with HAProxy's timers.
+  - The TSC as the clock source, with its own milestone.
+  - A bpftrace queueing check as a gate.
+  - Milestones renumbered M0–M11 and mapped to the benchmark's scenarios.
+  - Fork-only status, and the memory note on worker counts.
+- **2026-11-26, revised after a second independent review.**
+  - Milestones renamed `T0`–`T11`, to avoid colliding with `PLAN.md`'s, and
+    reordered: the clock (T1) first, the queueing gate (T6) after the H1
+    hooks, blocking nothing before it.
+  - The HAProxy mapping is corrected (`Tw = Route`, `Td = Forward`: HAProxy's
+    timers are contiguous, not a remainder), quantized to HAProxy's per-turn
+    clock and compared on means; its microsecond dates and nanosecond
+    profiling counters are noted (§2.7).
+  - The gate measures what T7 would add, on means, at fixed rates below the
+    knee, with a perturbation criterion; the free `unseen_bound` goes first;
+    the probe's points and direction-aware filters are corrected (T6).
+  - The clock is a hand-rolled TSC reader, after a comparison of `quanta`,
+    `minstant` and `fastant` (T1). Ticks are converted to nanoseconds once per
+    reading, so the exact sum survives the conversion (§3).
+  - The switch is read once per worker and passed into `Server`, which makes
+    e2e tests work; dump files are named per pid, worker and sequence, and
+    written then renamed (T4).
+  - Traced benchmark runs are diagnostic runs (the introduction, T8).
+  - Histograms use `u32` counts (§4); the overhead estimate uses measured
+    clock costs and states what it leaves out (§7).
+  - Smaller corrections: the release-build wording, the feature tables'
+    location, the fork's lack of CI, the S3 and pre-accept caveats.
