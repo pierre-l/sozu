@@ -62,6 +62,8 @@ Sōzu is a reverse proxy for load balancing, written in Rust. Its main job is to
 
 * [Hot-path zero-copy and syscall reduction][hp] — what a request costs in system calls and allocations, what was cut from 2026-09-26 to 2026-09-28, how it was measured, and the invariants that keep it
 
+* [Latency trace][lt] — proposal: a per-stage breakdown of request latency whose stages add up to the total, with percentiles per stage and per total-latency band
+
 ## Testing
 
 * [Testing guide][tst] — the testing doctrine: assertion-first + deterministic simulation, categories, and what every change must land with
@@ -633,6 +635,7 @@ every rule here, unchanged.
 [hc]: ./health_checks.md
 [li]: ./lifetime_of_a_session.md
 [hp]: ./hot_path_zero_copy.md
+[lt]: ./latency_trace.md
 [tst]: ./testing.md
 [ue]: ./upgrade_e2e_tests.md
 [uds]: ./udp_simulation.md
