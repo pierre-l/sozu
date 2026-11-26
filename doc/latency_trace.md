@@ -411,15 +411,19 @@ the cells' p99s. The recorder keeps the following per worker.
    question directly:
    - `total`;
    - `sozu_own = Work + Busy`;
-   - `os_wakeup = Asleep`;
+   - `os_wakeup = Asleep`, shown on its own line in every view of the
+     breakdown (the aggregates, the cells, the bands, the benchmark's charts)
+     and never folded into `sozu_own`. It is zero until kernel timestamps
+     (T7) exist; before that, the wake-up is inside `unseen_bound`;
    - `waiting_on_peers = Client + Backend`;
    - `head_of_line`;
    - `unseen_bound`;
    - `idle_before`.
 3. **An additive breakdown per total-latency band.** Buckets of the total
    each keep `count`, `Σ total`, `Σ cell[i]`, for each cell how many requests
-   it dominated, and the sums of the quantized HAProxy timers of §2.7. At report time the buckets are grouped into bands of
-   the total: ≤ p50, p50–p90, p90–p99, p99–p99.9 and > p99.9. The cells add up
+   it dominated, and the sums of the quantized HAProxy timers of §2.7. At
+   report time the buckets are grouped into bands of the total: ≤ p50,
+   p50–p90, p90–p99, p99–p99.9 and > p99.9. The cells add up
    exactly, so the per-cell means in each band add up to that band's mean
    total. The dominant-cell counts show whether a band is one mechanism or a
    mixture, which a mean hides. Band edges fall on bucket edges, and the
@@ -456,17 +460,20 @@ latency-trace  worker=0  class=proxied  requests=1 800 000  window=60.0 s
 aggregate                p50      p90      p99    p99.9      max
 total                    …
 sozu_own                 …
+os_wakeup                …
 waiting_on_peers         …
 unseen_bound             …
 
 cell                     p50      p90      p99    p99.9      max
 receive/work             …
+receive/asleep           …
 upstream/busy            …
+upstream/asleep          …
 upstream/backend         …
 forward/work             …
 
-band (total)       n      mean   receive/work  connect/backend  upstream/busy  upstream/backend  …  dominant
-≤ p50          900 000     …     ·%            ·%               ·%             ·%                   upstream/backend
+band (total)       n      mean   receive/work  receive/asleep  upstream/busy  upstream/asleep  upstream/backend  …  dominant
+≤ p50          900 000     …     ·%            ·%              ·%             ·%               ·%                    upstream/backend
 p99–p99.9       16 200     …
 ```
 
@@ -558,7 +565,12 @@ milestone is pushed.
 - **T2, core module** (`lib/src/latency/`, feature `latency-trace` in `lib`
   and `bin`, off by default): `Tick`, `Pass`, `Trace`, `PhaseSet`, `Kind`,
   `Completed`, outcomes and flags, and the recorder (histograms, aggregates,
-  bands with the quantized HAProxy sums, exemplars). No hooks yet. The feature
+  bands with the quantized HAProxy sums, exemplars). No hooks yet. `Trace`
+  (the cursor and its cells) depends on neither the recorder nor the TSC
+  reader: it takes ticks from any clock and hands a `Completed` to whoever
+  asks. The trace doesn't feed the access log (§8), and this keeps that
+  reversible: feeding it later would be the cursor alone with an `Instant`
+  clock, an addition rather than a redesign. The feature
   tables in `CLAUDE.md` and `doc/getting_started.md` gain the feature, with
   the `--all-features` warning. Tests:
   - property test: random sequences of transitions with arbitrary ticks,
@@ -736,8 +748,10 @@ milestone is pushed.
     calls `sozu metrics clear` after the warm-up (discarding that dump) and
     again at the end of each step (keeping it);
   - `analyze.py` draws the band breakdown as stacked bars per rate, with
-    every cell, `Connect` included, and kinds not collapsed, plus the
-    quantized HAProxy view;
+    every cell, `Connect` included, and kinds not collapsed (`Asleep` is its
+    own segment, apart from `Work` and `Busy`), plus the quantized HAProxy
+    view. If T6 puts T7 after T8, the first charts have no `Asleep` segment,
+    and the charts are redrawn once T7 lands;
   - validity check, on means because percentiles don't subtract:
     `mean(client latency through Sōzu) − mean(baseline client latency)`
     against `mean(total − Upstream/Backend)`. The residual is what the trace
@@ -812,18 +826,19 @@ hook.
 - **Export is a per-worker file** written on `sozu metrics clear` and at
   shutdown (T4), merged by the benchmark's Python. There is no new command,
   protobuf message or master-side merge.
+- **The trace doesn't feed the access log.** The access log's
+  `request_time`, `service_time` and `response_time` keep coming from
+  `SessionMetrics`. The decision is easy to revisit: T2 keeps the cursor
+  separate from the recorder and the clock, so feeding the log later would be
+  an addition.
+- **`Asleep` has its own line in the breakdown**, apart from `sozu_own`
+  (`Work + Busy`), in every view (§4, T8). `sozu_own` is what changes to
+  Sōzu's code can reduce; `os_wakeup` is what host tuning, or a busy-polling
+  mode, can reduce. It appears once kernel timestamps exist (T7).
 
 ## 9. Open questions
 
-1. **Bench-only, or the source of the access log's timings?** Once the trace
-   exists, the access log's `service_time`, `response_time` and
-   `request_time` could be derived from it so the two can't drift. That would
-   make the trace a production feature, with its overhead always paid, which
-   would reverse the opt-in decision of §8.
-2. **Does `Asleep` count as Sōzu's?** It is the operating system waking an
-   idle worker, not Sōzu's code, but a proxy that never sleeps (busy-polling)
-   would remove it. The design reports it apart from `sozu_own`; whether the
-   benchmark's comparison should include it is a method question.
+None at the moment.
 
 ## 10. Revision history
 
@@ -877,3 +892,7 @@ hook.
     clock costs and states what it leaves out (§7).
   - Smaller corrections: the release-build wording, the feature tables'
     location, the fork's lack of CI, the S3 and pre-accept caveats.
+- **2026-11-26, the last two open questions decided.**
+  - The trace doesn't feed the access log; T2 keeps the cursor separate
+    from the recorder and the clock so that can change later (§8, T2).
+  - `Asleep` is shown on its own in every view of the breakdown (§4, §8, T8).
