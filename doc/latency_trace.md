@@ -1,47 +1,54 @@
 # Latency trace: a per-stage breakdown of request latency
 
-**Status:** proposal, not implemented. Written 2026-11-26.
+**Status:** proposal, not implemented. Written 2026-11-26, revised the same day
+after review (§10).
 
 This document is the design for a `latency-trace` build feature. The feature
-breaks each request's time inside a Sōzu worker into stages that add up exactly
-to the request's total, and reports percentiles for each stage. It exists to
-answer one question: **which stage does Sōzu's latency come from, at the
-median and in the tail?**
+breaks each request's time inside a Sōzu worker into cells that add up exactly
+to the request's observed total, and reports percentiles for each cell. It
+exists to answer one question: **which stage does Sōzu's latency come from, at
+the median and in the tail?**
 
 The latency benchmark (branch `bench/http-latency`, scenario S1: HTTP/1.1
-keep-alive, 64 connections, 1 KiB bodies) measures Sōzu from the outside. It
-shows a p50 of 0.205 ms at 5k req/s against 0.066 ms for the direct-to-backend
-baseline, and a knee near 30k req/s that matches Sōzu's 34–38 µs of CPU per
-request. That measurement can't say where inside Sōzu the added time goes.
-This feature is meant to.
+keep-alive, 64 connections, 1 KiB bodies, one worker) measures Sōzu from the
+outside. It shows a p50 of 0.205 ms at 5k req/s against 0.066 ms for the
+direct-to-backend baseline, and a knee near 30k req/s that matches Sōzu's
+34–38 µs of CPU per request. Its findings attribute most of the added latency
+to requests queueing on one busy core. That measurement can't say where inside
+Sōzu the added time goes. This feature is meant to.
 
 ## 1. What exists today, and why it can't answer this
 
-- **`SessionMetrics` (`lib/src/lib.rs`)** stamps `Instant::now()` at about 40
-  call sites across the mux (`mark_request_start`, `backend_start`,
-  `backend_connected`, `backend_headers_received`, `backend_stop`,
-  `service_start`, `service_stop`). Its intervals overlap:
+- **`SessionMetrics` (`lib/src/lib.rs`)** is stamped with `Instant::now()` at
+  about 24 call sites in production mux code (`mark_request_start`,
+  `backend_start`, `backend_connected`, `backend_headers_received`,
+  `backend_stop`, `service_start`, `service_stop`). Its intervals overlap:
   `SessionMetrics::backend_response_time` runs from `backend_connected` to
   `backend_stop`, so it covers sending the request, the backend's think time
   and reading the response. The intervals also leave gaps, and nothing checks
   that they cover the request.
 - **The `time!` macro (`lib/src/metrics/mod.rs`)** records milliseconds. S1
   totals are 0.2–2 ms, so millisecond resolution can't split them.
-- **`epoll_time` and `event_loop_time`** (recorded in `Server::run`,
-  `lib/src/server.rs`) describe the loop, not a request, also in milliseconds.
+- **`epoll_time` and `event_loop_time`** describe the loop, not a request,
+  also in milliseconds. `epoll_time` is recorded in `Server::run` and
+  `event_loop_time` in `Server::reset_loop_time_and_get_timeout`
+  (`lib/src/server.rs`).
 - **Cross-worker percentiles.** The `Percentiles` message in
   `command/src/command.proto` carries values that are already quantiles, and
-  quantiles from several workers can't be merged into a correct quantile.
+  `AggregatedMetrics::merge_metrics` (`command/src/proto/mod.rs`) can only
+  combine them element-wise. Quantiles from several workers can't be merged
+  into a correct quantile.
 
 ## 2. The model
 
 ### 2.1 One cursor per request
 
 A worker is single-threaded, so a request's life inside it is one timeline.
-The design gives the request exactly one current stage at every instant. Each
+The design gives the request exactly one current cell at every instant. Each
 request carries a `Trace` cursor `(phase, kind, since)`. A transition closes
-the current cell at `now` and opens the next cell at the same `now`. The cells
-therefore cover the request's lifetime with no gap and no overlap, and
+the current cell at `t` and opens the next cell at the same `t`. The cells
+therefore cover the request's observed lifetime with no gap and no overlap,
+and
 
 ```text
 Σ cells == end − origin
@@ -52,269 +59,520 @@ holds by construction, not by convention.
 A cell is a (phase, kind) pair. The phase says *where* in the request the time
 is spent; the kind says *why* time passes.
 
+**Retroactive ticks are clamped.** Several transitions are stamped with a time
+from the past: the `epoll_wait` return that reported an event, a pass's exit,
+a kernel receive timestamp. Such a tick can be older than the cursor's `since`:
+
+- one session is dispatched twice in the same turn, once for its frontend token
+  and once for a backend token (each sits in the slab, see `Server::ready`), so
+  the second pass's `epoll_wait` return precedes the first pass's exit;
+- a pass that no epoll event of this turn started: `Server::resume_yielded_sessions`,
+  or `Server::timeout` running `ready` because of `ProxySession::needs_ready_pass`;
+- a keep-alive request read in the pass that finished the previous one, whose
+  origin would precede the previous trace's end;
+- a kernel timestamp older than the transition that opened the current cell
+  (the backend answered while Sōzu was still in the pass that sent the
+  request).
+
+Every retroactive tick is therefore clamped to `max(tick, since)`, and a new
+request's origin to at least the previous trace's end on the same connection.
+Each clamp is counted. Clamping keeps every cell non-negative; it moves the
+clamped interval into the cell that was open, which is where it belongs in the
+first three cases above.
+
 ### 2.2 Phases
 
-Declaration order is the request's order. The phase only moves forward.
+Declaration order is the request's order.
 
 | # | Phase | Ends when |
 |---|---|---|
 | 1 | `Receive` | the request headers are parsed (H1: kawa reaches the body or the end; H2: HEADERS and CONTINUATION decoded) |
-| 2 | `Route` | a backend is chosen: routing, Basic auth, the IP gate, header edits (`Router::plan_connect`, `lib/src/protocol/mux/router.rs`) |
-| 3 | `Connect` | the backend connection is usable (zero on a reused keep-alive connection) |
+| 2 | `Route` | a backend is chosen: routing, Basic auth, the IP gate, header edits. Spans `Router::plan_connect` and `Router::plan_connect_resume` (`lib/src/protocol/mux/router.rs`) and `Mux::consult_ip_gate` (`lib/src/protocol/mux/mod.rs`) |
+| 3 | `Connect` | the backend connection is usable. A reused connection, S1's path, is decided in `Router::decide_after_gate` and this phase is zero. A fresh dial completes in the `BackendStatus::Connecting` writable arm of `Mux::ready_inner` |
 | 4 | `Send` | the request is fully written to the backend socket |
-| 5 | `Upstream` | the first response byte is read from the backend |
-| 6 | `ResponseHead` | the response headers are parsed |
-| 7 | `Forward` | the last response byte is accepted by the client socket |
+| 5 | `Upstream` | the first byte of the *final* response is read from the backend |
+| 6 | `ResponseHead` | the final response's headers are parsed |
+| 7 | `Forward` | the last response byte is written to the client socket. On TLS, that is the last record flushed to the socket, not the plaintext accepted by rustls |
 
-The request's origin is the arrival of its first byte. In the first version
-that is the `epoll_wait` return that reported it; with kernel timestamps
-(§6, M6) it is the kernel's receive timestamp.
+**Hooks mean "at least this phase".** `advance_to(t, phase)` moves the cursor
+to `max(current, phase)`. A hook that fires again for an earlier phase is a
+no-op, not an error. That is what connect retries and `ReplayOnFreshBackend`
+do: they run the connect and send hooks again while the cursor is already
+further on. Those paths call `note_retry()`, which increments a counter and
+sets the `retried` flag; the time stays in the phase already reached.
 
-The trace ends when the last response byte is written, before
-`Stream::generate_access_log` (`lib/src/protocol/mux/stream.rs`). The access
-log is CPU cost, and it delays other sessions, but the client doesn't wait for
-it. The worker-loop split (§2.5) accounts for it.
+**Interim responses have one sanctioned backward edge.** A 1xx response is
+read and forwarded, then the back buffer is cleared and the final response
+re-enters header parsing (the 100-Continue and interim arms of
+`ConnectionH1::writable`, `lib/src/protocol/mux/h1.rs`; the doc comment on
+`SessionMetrics::backend_headers_received` describes the same path). When that
+happens, `interim_response(t)` moves the cursor from `ResponseHead` or
+`Forward` back to `Upstream` and sets the `interim` flag, so the backend's
+think time for the final response lands in `Upstream/Backend`, not in
+`Forward`. It is the only backward edge; any other is a `debug_assert!`
+failure.
+
+**Where a trace starts.**
+
+- The first request on a connection starts at the arrival of its first byte.
+  Before kernel timestamps (M5) that is the `epoll_wait` return that reported
+  the read; after, the kernel's receive timestamp.
+- A pipelined request starts in the keep-alive recycle branch of
+  `ConnectionH1::writable`, which parses the leftover bytes of the front
+  buffer, not in `ConnectionH1::readable`. Its origin is the read that first
+  left bytes beyond the previous request (`ConnectionH1` keeps that tick), and
+  the interval up to the previous request's end is `Receive/HeadOfLine`.
+
+**Where a trace ends.** The end is stamped when `Forward` completes. The trace
+is *finished* (recorded) in `Stream::generate_access_log`
+(`lib/src/protocol/mux/stream.rs`), which every way a request ends already
+reaches:
+
+- normal completion;
+- the timeouts set by `Mux::timeout_inner` (408, 503, 504);
+- `Mux::close`, through `Mux::log_and_recycle_open_streams`;
+- every early `Close` or `Upgrade` return of `Mux::ready_inner`.
+
+If no end was stamped (an abort), the end is the finishing tick. This gives a
+testable invariant: **one trace record per access-log line.** The interval
+between the end and the access log is not request latency; the worker-loop
+accounting (§2.6) counts it.
 
 ### 2.3 Kinds
 
 | Kind | Meaning |
 |---|---|
-| `Work` | inside this session's `ready` pass |
-| `Queued` | the data is ready but the worker is busy elsewhere: from the `epoll_wait` return (or the kernel receive timestamp) to the moment this session is dispatched |
-| `Peer` | waiting on the network: the backend's think time, a connect, client backpressure |
+| `Work` | inside a pass of this session |
+| `Busy` | the request could progress, but the worker is running something else: from the `epoll_wait` return to this session's dispatch, a session that yielded on the loop budget (`loop_budget_yielded` in `lib/src/protocol/mux/mod.rs`), and with kernel timestamps the time from arrival to the `epoll_wait` call |
+| `Asleep` | the request could progress, but the worker is still waking up: from a kernel receive timestamp taken while the worker sat in `epoll_wait` to that call's return (softirq, scheduler wake-up). Only with kernel timestamps |
+| `Client` | waiting on the client: more request bytes, or client backpressure on the response |
+| `Backend` | waiting on the backend: connect, backend backpressure on the request, think time, more response bytes |
+| `HeadOfLine` | a pipelined request waiting for the previous request on its connection to finish |
 
-A pass applies the kinds lazily, and only to the streams it touches. When a
-pass first touches a stream, the stream's open `Peer` interval is closed at the
-`epoll_wait` return, a `Queued` interval runs to the session's dispatch, and
-`Work` starts. When the pass ends, every stream it touched goes back to `Peer`.
-A stream the pass did not touch keeps waiting, which is correct.
+`Client` and `Backend` replace a single `Peer` kind, because `Forward` and
+`Send` can wait on either side. `Mux::response_waits_on_client` already tells
+the two apart on the response path.
 
-**Known bias before kernel timestamps.** Without them, the time a response
-sits in the backend socket buffer while the loop is busy is counted as `Peer`
-(the backend's fault) instead of `Queued` (Sōzu's). That error is largest at
-high load, which is the regime the benchmark cares about. §6 (M6) removes it.
+### 2.4 How kinds are applied
 
-### 2.4 Where real concurrency exists
+The session-level pass state lives in the mux `Context`:
 
-The partition is per request. Concurrency that really exists is handled by
-these rules, not hidden:
+- the current pass id;
+- the `epoll_wait` return tick that started the pass (none for a timer pass);
+- the previous pass's exit tick.
 
-| Situation | Rule |
+The exit tick is stamped by the outer wrappers (`Mux::ready`, `Mux::timeout`,
+`Mux::close`) after the inner call returns, so every early return of
+`Mux::ready_inner` is covered without a hook at each one.
+
+A stream applies these lazily, when one of its hooks fires (it is *touched*):
+
+1. If the stream was last touched in an earlier pass, close its open `Work`
+   cell at that pass's exit tick.
+2. Pick the wait kind from the stream's state, which has not changed while it
+   waited:
+   - `Busy` if the session yielded on the loop budget;
+   - `HeadOfLine` for a pipelined request in `Receive`;
+   - otherwise `Client` or `Backend`, depending on the side whose readiness the
+     stream is waiting for.
+3. Close that wait at this pass's `epoll_wait` return (or at the kernel
+   timestamp, with M5).
+4. Open `Busy` from there to the dispatch, then `Work`.
+
+Every tick goes through the clamp of §2.1. A stream that no hook touches keeps
+waiting, which is correct. On H2, touched means that a hook fired for that
+stream. Being visited by `write_streams` while flow-blocked doesn't count.
+
+### 2.5 Outcomes, flags and the unseen window
+
+Every finished trace carries one **outcome**:
+
+| Outcome | Meaning |
 |---|---|
-| The response starts while the request body is still uploading | The phase follows the furthest milestone reached (it jumps to `Upstream` or later). The trace sets an `overlapped_body` flag. |
-| H2 streams sharing one pass and one `writev` | Each stream has its own complete trace. `Work` means "inside the session's pass", not CPU time used by that stream alone. Overlap across streams is real concurrency, not a measurement artifact. |
-| Connect retries, `ReplayOnFreshBackend` | The time stays in the phase already reached, and a `retries` counter is incremented. The phase never moves back. |
-| Accept, TLS handshake, H2 preface | These belong to the connection, not to a request. They go in a separate `Trace<ConnPhase>`. |
-| A pipelined H1 request waiting behind the previous one | That wait is `Receive/Queued`. |
-| An answer Sōzu generates itself (400, 404, 503) | Recorded under its outcome, outside the proxied-request histograms. |
+| `Proxied` | a complete backend response was delivered |
+| `Answered` | Sōzu answered itself (400, 401, 404, 408, 413, 421, 429, 502, 503, 504, …); phases after `Route` are skipped |
+| `ClientAborted` | the client closed, reset or sent RST_STREAM before the response was delivered |
+| `BackendFailed` | the backend closed or broke the protocol after the response started |
+| `Upgraded` | a 101; the trace ends when the 101 is written |
+| `Shutdown` | the session was closed by a soft or hard stop, or an eviction, with the request in flight |
 
-### 2.5 The worker-loop split
+It also carries **flags**, independent of the outcome: `retried`,
+`overlapped_body` (the response started while the request body was still
+uploading), `interim`, `pipelined` and `clamped`. The *main class* is
+`Proxied` with no flag other than `clamped`. It is the class the S1 benchmark
+produces. The recorder's shape follows from this (§4).
 
-A second `Trace<LoopActivity>` covers the worker thread's wall time:
+**The unseen window.** Before kernel timestamps, the time a request's bytes
+spent in the socket buffer before the `epoll_wait` return is not inside the
+trace at all, so the observed total is short. Under load that is exactly the
+queueing the benchmark points at. The trace can still bound it. An event
+reported at return N arrived after return N−1, and after the stream's previous
+activity on that socket. Each request therefore records
+`unseen_bound = return_N − max(return_{N−1}, previous activity)` in its own
+histogram, outside the sum. M5 replaces this bound, on the read paths, with
+measured `Busy` and `Asleep` cells.
+
+What M5 can't see either: write edges, connect completions and timer-driven
+passes have no kernel timestamp, so the `Busy` share of a `Client` wait for
+backpressure, or of a `Backend` wait for a connect, stays unseen and is bounded
+the same way.
+
+### 2.6 The worker-loop accounting
+
+The worker thread's wall time is split by a separate type, `LoopAccounting`,
+which shares `Tick` with the request trace but not its structure:
+
+- its activities recur every turn;
+- they nest (an access-log write inside `Dispatch`);
+- it has no kinds and never finishes.
 
 | Activity | Covers |
 |---|---|
 | `Idle` | blocked in `epoll_wait` |
-| `Dispatch` | sessions' `ready` passes |
-| `Accept` | the accept queue (`create_sessions`) |
+| `Dispatch` | sessions' passes |
+| `Accept` | the accept queue (`Server::create_sessions`) |
 | `Timers` | the timer wheel |
 | `AccessLog` | rendering and writing access-log records |
 | `Metrics` | gauges and the metrics flush |
 | `Command` | the command channel |
 | `Housekeeping` | zombie check, health checkers, UDP health poll |
+| `Recorder` | the latency trace's own bookkeeping, so its overhead is measured in band |
+
+The current activity is a thread-local stack; nesting uses an RAII guard whose
+`Drop` restores the outer activity. It has to be thread-local because the
+access log is rendered deep inside the mux, far from `Server`. It records
+cumulative nanoseconds and a count per activity, plus a histogram of each
+turn's non-idle time.
 
 It is useful for two reasons:
 
-- It explains `Queued`: what the loop was doing while a ready request waited.
-- `1 − Idle` share, divided by the request count, is the CPU per request, and
-  the split shows where those 34–38 µs go.
-
-`AccessLog` runs inside `Dispatch`. Nested activities use an RAII guard whose
-`Drop` restores the outer activity, so a nested push can't be left unmatched.
+- It explains `Busy`: what the worker was doing while a ready request waited.
+- Wall time outside `Idle`, divided by the request count, approximates the
+  CPU per request, and the split shows where the 34–38 µs go. Wall time is not
+  CPU time: the dump also reads the thread's CPU time
+  (`CLOCK_THREAD_CPUTIME_ID`) so the two can be compared, which shows
+  preemption.
 
 ## 3. What the type system enforces
+
+The types guarantee that the cells add up. They don't guarantee that each
+interval lands in the right cell: attribution rests on about 20 hook sites,
+and only tests (§6) guard it.
 
 - **No stray durations.** `Tick` is a newtype that only the loop clock can
   create, and it has no public `Sub`. Durations can't be computed outside the
   module.
-- **No second open stage.** `Trace<P: PhaseSet>` holds a single cursor field.
-  Its cells are private and change only through `advance(now, phase)` and
-  `set_kind(now, kind)`. A second open stage can't be written.
-- **Nothing after completion.** `finish(self) -> Completed<P>` consumes the
-  trace. The recorder accepts only `Completed<P>`, so an unfinished trace can't
-  be recorded, and a `Trace<HttpPhase>` can't be fed to the loop's recorder.
-- **Phase order.** The order comes from `#[derive(Ord)]` on the phase enum. A
-  backward `advance` is a `debug_assert!` failure in test and debug builds; in
-  release it is ignored and counted.
-- **Invariants.** A private `check_invariants()` (Σ cells == `end − origin`,
-  exactly one open cell, `since` not before `origin`) runs as the post-condition
-  of every public entry point, as `doc/testing.md` requires for state machines.
-- **Zero cost when off.** Without the feature, `Tick` and `Trace` are
-  zero-sized types and the clock is never read. A compile-time check keeps it
-  that way:
+- **No second open cell.** `Trace<P: PhaseSet>` holds a single cursor field.
+  Its cells are private and change only through `advance_to`, `set_kind`,
+  `note_retry` and `interim_response`.
+- **Mutations need a pass.** Every mutation takes a `&Pass`, which only the
+  outer wrappers of §2.4 create and which carries the pass's ticks. That makes
+  "a transition outside any pass" and "a stale tick" unrepresentable, and it
+  is where the lazy touch of §2.4 happens. Hooks reach it through the mux
+  `Context`; reaching it with no pass active is a `debug_assert!` failure.
+- **Recording takes a finished trace.** `finish(t) -> Completed<P>` is the
+  only way to get a `Completed<P>`, and the recorder accepts nothing else, so
+  an unfinished trace can't be recorded and a request trace can't be fed to a
+  connection recorder. `Completed` is `#[must_use]`.
+- **Recycled slots are explicit.** The trace lives in a recycled `Stream`
+  slot, so finishing is `mem::replace` with an idle trace, and an idle state
+  exists at run time. A hook on an idle trace is a `debug_assert!` failure in
+  test and debug builds. A debug-build generation counter, checked by each
+  hook, catches a late hook landing on the next request's trace. A debug
+  `Drop` check catches a trace dropped unfinished.
+- **Phase order.** The order comes from `#[derive(Ord)]` on the phase enum;
+  `advance_to` takes the maximum, and `interim_response` is the only backward
+  edge.
+- **Invariants.** A private `check_invariants()` runs as the post-condition of
+  every public entry point, as `doc/testing.md` requires for state machines:
+  Σ cells == `end − origin`, exactly one open cell, `since` not before
+  `origin`, no cell outside the phase's reachable kinds.
+- **Cell storage.** `PhaseSet` has an associated `type Cells` and a
+  `const ZERO: Self::Cells`, not `Default`, because `Default` for arrays stops
+  at 32 elements. A const assert ties the length of `Cells` to the number of
+  phases times the number of kinds, so a mismatch fails to compile instead of
+  panicking on a network path. This avoids the unstable `generic_const_exprs`
+  that `[u64; P::COUNT]` would need.
+- **Zero cost when off.** Without the feature, `Tick`, `Pass` and `Trace` are
+  zero-sized types and the clock is never read:
 
   ```rust
   #[cfg(not(feature = "latency-trace"))]
-  const _: () = assert!(size_of::<Trace<HttpPhase>>() == 0);
+  const _: () = {
+      assert!(size_of::<Trace<HttpPhase>>() == 0);
+      assert!(align_of::<Trace<HttpPhase>>() == 1);
+  };
   ```
+
+  The alignment check matters: `[u64; 0]` is zero-sized but 8-aligned, and
+  would add padding to `Stream`.
 
 What it can't enforce: the transition graph at compile time. A stream's state
 lives in the `Vec<Stream>` of the mux `Context` across event-loop passes, so
-the current phase is a runtime value and typestate doesn't apply. Monotonic
-order is the runtime check that replaces it.
-
-One implementation note: cells sized `[u64; P::COUNT]` would need the unstable
-`generic_const_exprs`. An associated `type Cells: Default + AsMut<[u64]>` on
-`PhaseSet` avoids it.
+the current phase is a runtime value and typestate doesn't apply.
 
 ## 4. Percentiles and the report
 
-Percentiles of the stages don't add up: the p99 of the total is not the sum of
-the stages' p99s. The recorder keeps three things per worker so the report can
-still say what the tail is made of.
+Percentiles of the cells don't add up: the p99 of the total is not the sum of
+the cells' p99s. The recorder keeps the following per worker.
 
-1. **One HDR histogram per cell, plus one for the total**, in nanoseconds,
-   from 1 ns to 60 s, 3 significant digits. Every request records every cell,
-   zeros included, so all histograms share one count. Reported: p50, p90, p99,
-   p99.9, p99.99 and max. `hdrhistogram` is already a dependency of `lib/`
+**For the main class:**
+
+1. **One HDR histogram per reachable cell**, in nanoseconds, from 1 ns to
+   60 s, 3 significant digits. Each phase allocates only the kinds it can
+   reach (about 28 cells, not 7 × 6 = 42). Every request records every
+   reachable cell, zeros included, so all histograms share one count.
+   `hdrhistogram` is already a dependency of `lib/`
    (`histogram_to_percentiles`, `lib/src/metrics/local_drain.rs`).
-2. **An additive breakdown per total-latency band.** Buckets of the *total*
-   latency each keep `count`, `Σ total` and `Σ cell[i]`. At report time the
-   buckets are grouped into bands of the total: ≤ p50, p50–p90, p90–p99,
-   p99–p99.9 and > p99.9. Because the cells add up exactly, the per-cell means
-   in each band add up to that band's mean total. This answers "what is the
-   p99 made of". Band edges fall on bucket edges, and the report prints the
-   edges it actually used.
-3. **Exemplars**: the 64 slowest full traces, each with the request id the
-   access log already prints (`Context::next_request_id`,
-   `lib/src/protocol/mux/mod.rs`), so a slow trace can be matched to its log
-   line.
+2. **Histograms of per-request aggregates.** These answer the headline
+   question directly:
+   - `total`;
+   - `sozu_own = Work + Busy`;
+   - `os_wakeup = Asleep`;
+   - `waiting_on_peers = Client + Backend`;
+   - `head_of_line`;
+   - `unseen_bound`.
+3. **An additive breakdown per total-latency band.** Buckets of the total
+   each keep `count`, `Σ total`, `Σ cell[i]` and, for each cell, how many
+   requests it dominated. At report time the buckets are grouped into bands of
+   the total: ≤ p50, p50–p90, p90–p99, p99–p99.9 and > p99.9. The cells add up
+   exactly, so the per-cell means in each band add up to that band's mean
+   total. The dominant-cell counts show whether a band is one mechanism or a
+   mixture, which a mean hides. Band edges fall on bucket edges, and the
+   report prints the edges it used.
+4. **Exemplars**: 8 full traces sampled per band, plus the 16 slowest overall.
+   Each carries the request id the access log prints
+   (`Context::next_request_id`, `lib/src/protocol/mux/mod.rs`), so it can be
+   matched to its log line. Sampling per band matters: with 64 connections,
+   the 64 slowest requests are likely one stall.
 
-An optional fourth: a sampled raw dump (1 in N full traces, in a ring
-preallocated at startup) for offline analysis.
+**For the other classes:** the count, a `total` histogram and per-cell sums,
+which are enough for means.
 
-**Merging workers.** Workers send their histograms serialized with
-hdrhistogram's V2 format, and the master merges them, so percentiles across
-workers are correct. Band accumulators and exemplars merge by element-wise sum
-and by keeping the top 64.
+**Also:** the clamp counters, the requests still in flight at the dump
+(censored), and those discarded at a reset because their origin preceded it
+(they carry warm-up time).
+
+**Memory.** One histogram at that range and precision is about 220 KB, so the
+recorder is about 7 MB per worker. That is acceptable for a bench-only
+feature; `u32` counts would halve it.
 
 Sketch of the text report:
 
 ```text
-latency-trace  worker=all  requests=1 800 000  window=60.0 s
+latency-trace  worker=0  class=proxied  requests=1 800 000  window=60.0 s
 
-cell                    p50      p90      p99    p99.9      max
-receive/work            …
-receive/queued          …
-upstream/peer           …
-forward/work            …
-total                   …
+aggregate                p50      p90      p99    p99.9      max
+total                    …
+sozu_own                 …
+waiting_on_peers         …
+unseen_bound             …
 
-band (total)       n      mean   receive  route  send  upstream  resp  forward
-≤ p50          900 000     …     ·%       ·%     ·%    ·%        ·%    ·%
+cell                     p50      p90      p99    p99.9      max
+receive/work             …
+upstream/busy            …
+upstream/backend         …
+forward/work             …
+
+band (total)       n      mean   receive/work  connect/backend  upstream/busy  upstream/backend  …  dominant
+≤ p50          900 000     …     ·%            ·%               ·%             ·%                   upstream/backend
 p99–p99.9       16 200     …
 ```
 
-## 5. Comparison with Melin's `latency-trace`
+## 5. Comparison with Melin's latency tracing
 
-Melin (a separate project) has a `latency-trace` feature in its
-`transport-core` crate. It is the starting point for this design.
+Melin (a separate project) traces latency with two features of its
+`transport-core` and `server-runtime` crates: `latency-trace` for the
+pipeline's stages and `tick-to-trade`, which implies it, for the full
+decomposition. They are the starting point for this design.
 
 | Melin | Gap | This design |
 |---|---|---|
-| Independent start→end pairs per stage, named after their two ends (e.g. "journal-wait" and "SPSC wakeup") | Stages can overlap or leave gaps; nothing checks that they add up | One cursor per request; the cells add up to the total by construction |
-| One histogram per stage | Can't tell which stage makes the tail | Additive breakdown per total-latency band, plus exemplars |
-| `recv_ts` taken in user space, after `recv` | Time spent in the socket buffer while the loop is busy is invisible, and that is the main cost under load | Kernel receive timestamps (M6) |
-| No reset | Warm-up is mixed into the results | `sozu latency reset`, called after the benchmark's warm-up |
+| Independent start→end pairs per stage, named after their two ends (e.g. "journal-wait" and "SPSC wakeup") | Stages can overlap or leave gaps; nothing checks that they add up | One cursor per request; the cells add up to the observed total by construction |
+| One histogram per stage | Can't tell which stage makes the tail | Aggregate histograms, an additive breakdown per total-latency band, exemplars per band |
+| `recv_ts` taken in user space, after the receive completes | Time before the reader's receive is outside every stage | Kernel receive timestamps on the read paths (M5), and an explicit bound where none exists |
+| No reset | Warm-up is mixed into the results | Reset on `sozu metrics clear`, called after the benchmark's warm-up |
 | 1 ns–100 ms range; larger values saturate | Upstream times can be seconds | 1 ns–60 s |
-| `SyncHistogram`, with an idle-path flush so quiet threads hand over their samples | Complexity a single-threaded worker doesn't need | A plain `Histogram` per worker; the master merges serialized histograms |
-| Zero-sized types when the feature is off | — | Kept, plus the compile-time `size_of == 0` check |
+| `SyncHistogram`, with an idle-path flush so quiet threads hand over their samples | Complexity a single-threaded worker doesn't need | A plain `Histogram` per worker, dumped to a file per worker |
+| Zero-sized types when the feature is off | — | Kept, plus compile-time `size_of == 0` and `align_of == 1` checks |
 
 ## 6. Milestones
 
 Each milestone is one pull request.
 
-- **M0, this document.** Agree on the phases, kinds and attribution rules
-  before any code.
+- **M0, this document.** Agree on the phases, kinds, outcomes and attribution
+  rules before any code. The kind set sizes `Cells`, so it is settled here.
 - **M1, core module** (`lib/src/latency/`, feature `latency-trace` in `lib`
-  and `bin`, off by default): `Tick`, `Trace`, `PhaseSet`, `Kind`, `Completed`,
-  the recorder (histograms, bands, exemplars). No hooks yet. Tests:
-  - property test: random transition sequences with non-decreasing ticks
-    always add up to the total and never produce a negative cell;
-  - a backward `advance` trips the `debug_assert!`;
-  - the zero-size check in a build without the feature;
-  - band shares add up to 100 % within each band.
-- **M2, worker-loop split** in `Server::run` (`lib/src/server.rs`), stamped at
-  the existing `after_epoll` read. It is cheap and shows right away where the
-  CPU per request goes.
-- **M3, HTTP/1.1 request hooks**, enough for S1. Most sit next to the existing
-  `SessionMetrics` stamps:
-  - `ConnectionH1::readable` (`lib/src/protocol/mux/h1.rs`): request start,
-    request headers parsed, first response byte, response headers parsed;
-  - `Router::plan_connect` (`lib/src/protocol/mux/router.rs`): routed;
-  - `Mux::dial_backend` and `Mux::attach_dialed`
-    (`lib/src/protocol/mux/mod.rs`): connect start and connected;
-  - `ConnectionH1::writable` (`lib/src/protocol/mux/h1.rs`): request fully
-    sent, response fully forwarded;
-  - pass entry and exit in `Mux::ready_inner` (`lib/src/protocol/mux/mod.rs`),
-    applied lazily to the streams the pass touches.
+  and `bin`, off by default): `Tick`, `Pass`, `Trace`, `PhaseSet`, `Kind`,
+  `Completed`, outcomes and flags, and the recorder (histograms, aggregates,
+  bands, exemplars). No hooks yet. Tests:
+  - property test: random sequences of transitions with arbitrary ticks,
+    *decreasing ones included*, always add up to the total, never produce a
+    negative cell, and count every clamp;
+  - an earlier-phase `advance_to` is a no-op; `interim_response` is the only
+    backward edge, and any other trips the `debug_assert!`;
+  - the zero-size and alignment checks in a build without the feature;
+  - band means add up to the band's mean total.
+- **M2, worker-loop accounting** in `Server::run` (`lib/src/server.rs`). The
+  `Idle` interval is bounded by the clock read
+  `Server::reset_loop_time_and_get_timeout` already makes before `epoll_wait`
+  and the existing `after_epoll` read after it. It is cheap, and it shows right
+  away where the CPU per request goes.
+- **M3, dump and reset.** No new command, protobuf message or configuration
+  key:
+  - a worker built with the feature handles `sozu metrics clear`
+    (`MetricsConfiguration::Clear`, which `LocalDrain::configure` already
+    handles in `lib/src/metrics/local_drain.rs`) by writing its recorder to a
+    file, then resetting it;
+  - the directory comes from an environment variable read at worker start;
+  - a worker also writes the file when it shuts down;
+  - the file is JSON with the histograms in hdrhistogram's V2 format, one file
+    per worker; a Python reader in the benchmark merges workers (S1 runs one);
+  - writing a few MB blocks the worker once per call, between benchmark steps.
 
-  The `epoll_wait` return reaches the mux through a thread-local tick set by
-  `Server::run`, so the `ProxySession::ready` signature doesn't change.
-  End-to-end tests (`e2e/`, built with the feature) check attribution, not
-  only plumbing:
-  - a backend that sleeps 50 ms puts about 50 ms in `Upstream/Peer`;
-  - a request sent in two segments 30 ms apart puts about 30 ms in
-    `Receive/Peer`;
-  - a client that reads a large response slowly puts the time in
-    `Forward/Peer`;
-  - for every request, Σ cells equals the total.
-- **M4, control and export.**
-  - New request and response messages in `command/src/command.proto` and a
-    `sozu latency reset` / `sozu latency dump [--json]` command.
-  - Workers send serialized histograms; the master merges them, next to
-    `AggregatedMetrics::merge_metrics` (`command/src/proto/mod.rs`).
-  - The report is also printed when a worker shuts down.
-  - A worker built without the feature answers "not compiled in".
-- **M5, benchmark integration** (branch `bench/http-latency`):
-  - `run.py` resets the trace after the warm-up and dumps it at the end of
-    each step;
-  - `analyze.py` draws the band breakdown as stacked bars per rate;
-  - validity checks: the cells add up to the total; Sōzu's total is
-    consistent with the client's p50 minus the baseline's p50;
+  Doing this before the hooks gives M4's tests a way to read the recorder. It
+  keeps `sozu-command-lib`'s public API and the master unchanged.
+  `hdrhistogram` is a dependency of `lib/` only, which is where the dump
+  happens.
+- **M4, HTTP/1.1 request hooks**, enough for S1:
+  - request start: `ConnectionH1::readable` (`lib/src/protocol/mux/h1.rs`),
+    and the keep-alive recycle branch of `ConnectionH1::writable` for
+    pipelined requests;
+  - routed: `Router::plan_connect`, `Router::plan_connect_resume`,
+    `Mux::consult_ip_gate`;
+  - connected: `Router::decide_after_gate` (reuse) and the
+    `BackendStatus::Connecting` arm of `Mux::ready_inner` (fresh dial);
+  - request sent, first final-response byte, response headers parsed,
+    response forwarded: `ConnectionH1::writable` and
+    `ConnectionH1::readable`, with `interim_response` in the 1xx arms;
+  - retries: `note_retry` where `ReplayOnFreshBackend` and the connect retry
+    relink the stream;
+  - finish: `Stream::generate_access_log`;
+  - pass state: the outer wrappers `Mux::ready`, `Mux::timeout` and
+    `Mux::close`.
+
+  End-to-end tests: `sozu-e2e` gets an opt-in `latency-trace` feature that
+  forwards to `sozu-lib`, so a plain `cargo test --workspace` keeps compiling
+  the zero-size path. A CI cell runs `cargo test -p sozu-e2e --features
+  latency-trace`, plus clippy with the feature on. The tests read the M3 dump
+  and assert lower bounds and the exact sum, not approximate values:
+  - a backend that sleeps 50 ms puts at least 50 ms in `Upstream/Backend`;
+  - a request sent in two segments 30 ms apart puts at least 30 ms in
+    `Receive/Client`;
+  - a client that reads a large response slowly puts the wait in
+    `Forward/Client`, and a backend that sends its body slowly puts it in
+    `Forward/Backend`;
+  - a `100-continue` exchange is flagged `interim`, and the final response's
+    think time is in `Upstream`;
+  - a replayed request is flagged `retried`;
+  - every outcome of §2.5 is produced once;
+  - one trace record per access-log line, and Σ cells equals the total for
+    every exemplar.
+- **M5, kernel receive timestamps on plain sockets.** This comes before the
+  benchmark because without it the observed total misses the queueing the
+  benchmark is about.
+  - `SO_TIMESTAMPING` with `SOF_TIMESTAMPING_RX_SOFTWARE |
+    SOF_TIMESTAMPING_SOFTWARE`: the receive flag alone produces no control
+    message (`SO_TIMESTAMPNS` also works).
+  - Set on the listener, which accepted sockets inherit, and on each backend
+    socket.
+  - Read through `recvmsg`: `plain_socket_read` (`lib/src/socket.rs`) is
+    generic over `R: Read`, so it needs a `recvmsg` adapter that captures the
+    control message. Linux only.
+  - The timestamps are `CLOCK_REALTIME`. The delay is computed against a
+    realtime read taken at the `epoll_wait` return (one extra vDSO read per
+    turn). It is clamped to be non-negative and no larger than the interval
+    since the previous return, to survive a clock step. Clamps are counted.
+  - The kernel reports the timestamp of the last segment coalesced into the
+    data read, not the first. A review test on kernel 7.0 loopback read 100
+    bytes of the first of two segments and got the second segment's
+    timestamp, 50 ms later. For a request spread over several segments, the
+    origin is therefore an upper bound on the first byte's arrival. S1's
+    requests are one segment each.
+  - Comparing each timestamp with the `epoll_wait` call's entry splits the
+    wait into `Busy` (it arrived while the worker was running) and `Asleep`
+    (it arrived while the worker slept).
+  - Not yet verified: the cost of enabling receive timestamping, which turns
+    it on for the host's whole network stack, and whether data queued before
+    the `setsockopt` is stamped (the listener route avoids the question for
+    frontends).
+- **M6, benchmark integration** (branch `bench/http-latency`):
+  - `run.py` calls `sozu metrics clear` after the warm-up (discarding that
+    dump) and again at the end of each step (keeping it);
+  - `analyze.py` draws the band breakdown as stacked bars per rate, with
+    every cell, `Connect` included, and kinds not collapsed;
+  - validity check, on means because percentiles don't subtract:
+    `mean(client latency through Sōzu) − mean(baseline client latency)`
+    against `mean(total − Upstream/Backend)`. The residual is what the trace
+    can't see (the client–proxy network and kernel path, the remaining unseen
+    windows) and is reported, not hidden;
   - overhead: S1 with the feature on and off at three rates, comparing the
-    client's latency and Sōzu's CPU per request.
-- **M6, kernel receive timestamps.** `SO_TIMESTAMPING` with
-  `SOF_TIMESTAMPING_RX_SOFTWARE` on frontend and backend sockets (one
-  `setsockopt` per connection), read through `recvmsg` in `plain_socket_read`
-  (`lib/src/socket.rs`), then on the TLS read path (`rustls_socket_read`). This
-  splits `Queued` from `Peer` on both sockets. Caveats:
-  - software timestamps are `CLOCK_REALTIME`, so the delay is computed against
-    a realtime read taken at the `epoll_wait` return, not against `Instant`;
-  - on TCP the kernel reports the timestamp of the last segment read, which is
-    exact for single-segment requests such as S1's;
-  - enabling timestamps on any socket turns on receive timestamping for the
-    whole host's network stack (a small cost, bench builds only).
-- **M7, the rest.** H2 stream hooks, the connection trace (accept, TLS
-  handshake next to `TlsHandshake::record_handshake_duration_ms`
-  in `lib/src/protocol/rustls.rs`, H2 preface), then possibly the TCP pipe.
+    client's latency and Sōzu's CPU per request, next to the `Recorder`
+    activity's in-band figure.
+- **M7, the rest.** Kernel timestamps on the TLS read path
+  (`rustls_socket_read`, `lib/src/socket.rs`). H2 stream hooks (each stream
+  has its own trace; `Work` means "inside the session's pass", not CPU used by
+  that stream alone). The connection trace (accept, TLS handshake next to
+  `TlsHandshake::record_handshake_duration_ms` in `lib/src/protocol/rustls.rs`,
+  H2 preface). Then possibly the TCP pipe.
 
 ## 7. Overhead
 
-An estimate, to be replaced by M5's measurement: about 12 clock reads per
-request (about 20 ns each through the vDSO) and about 22 histogram records
-(one per cell plus the total). That is roughly 0.3–0.5 µs per request, about
-1 % of Sōzu's 34–38 µs of CPU per request in S1. If that turns out higher,
-boundaries that coincide with a pass boundary can reuse the pass's clock
-snapshot (`Context::now`) instead of reading the clock again.
+These are estimates; M6 replaces them with measurements.
 
-## 8. Open questions
+- About 12 clock reads per request, about 20 ns each through the vDSO.
+- About 8 reads per loop turn for the worker-loop accounting, plus, with M5,
+  one realtime read per turn.
+- About 34 histogram records per request (the reachable cells and the
+  aggregates), plus the band and exemplar updates.
+- With M5, `recvmsg` and a control-message parse instead of `recv`.
 
-1. **M6 before M5?** Without kernel timestamps, `Queued` is understated at
-   exactly the load levels the benchmark sweeps.
-2. **Bench-only, or the source of the access log's timings?** Once the trace
+That makes roughly 0.7–1.0 µs per request at low rates, about 2–3 % of Sōzu's
+34–38 µs per request in S1. Loop-turn costs are shared by more requests per
+turn as the rate rises. The `Recorder` activity (§2.6) measures the
+bookkeeping in band. If the cost is too high, boundaries that coincide with a
+pass boundary can reuse the pass's tick, and the histogram counts can drop to
+`u32`.
+
+## 8. Settled by the review
+
+- **Kernel timestamps come before the benchmark** (M5 before M6), for plain
+  sockets; TLS follows in M7.
+- **Export is a per-worker file** written on `sozu metrics clear` and at
+  shutdown (M3), merged by the benchmark's Python. There is no new command,
+  protobuf message or master-side merge.
+
+## 9. Open questions
+
+1. **Bench-only, or the source of the access log's timings?** Once the trace
    exists, the access log's `service_time`, `response_time` and
    `request_time` could be derived from it so the two can't drift. That would
    make the trace a production feature, with its overhead always paid.
-3. **Export channel.** The command channel (proposed, it fits `run.py`) or a
-   file written on a signal?
+2. **Does `Asleep` count as Sōzu's?** It is the operating system waking an
+   idle worker, not Sōzu's code, but a proxy that never sleeps (busy-polling)
+   would remove it. The design reports it apart from `sozu_own`; whether the
+   benchmark's comparison should include it is a method question.
+
+## 10. Revision history
+
+- **2026-11-26, first draft.**
+- **2026-11-26, revised after an independent review.**
+  - Retroactive ticks are clamped and counted (§2.1).
+  - Hooks mean "at least this phase", with `note_retry` and one sanctioned
+    backward edge for 1xx responses (§2.2).
+  - Traces finish in `Stream::generate_access_log`, so every termination path
+    is covered, and pass state is stamped by the outer wrappers (§2.2, §2.4).
+  - `Peer` is split into `Client` and `Backend`; `Busy`, `Asleep` and
+    `HeadOfLine` are added (§2.3).
+  - Outcomes, flags and the unseen window are defined (§2.5).
+  - The worker loop has its own `LoopAccounting` type (§2.6).
+  - Added: the `Pass` token, the recycled-slot checks, `const ZERO` instead of
+    `Default`, and the alignment check (§3).
+  - Added: aggregate histograms, dominant-cell counts and per-band exemplars
+    (§4).
+  - Corrected: the "connected" and routing hook sites, the kernel-timestamp
+    flags, the last-segment caveat, the validity check, the overhead estimate,
+    the Melin comparison and the §1 counts.
+  - The milestones are reordered (dump before hooks, kernel timestamps before
+    the benchmark), and the export goes through a file instead of new
+    protobuf messages.
