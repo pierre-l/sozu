@@ -1,7 +1,8 @@
 # Latency trace: a per-stage breakdown of request latency
 
-**Status:** proposal, not implemented. Written 2026-11-26 and revised the same
-day after three independent reviews (§10). It lives on the `pierre-l/sozu`
+**Status:** in progress. T1, the core module (`lib/src/latency/`), is
+implemented; nothing calls it yet. Written 2026-11-26 and revised the same day
+after three independent reviews (§10). It lives on the `pierre-l/sozu`
 fork; whether to propose it upstream will be decided once it is complete.
 
 This document is the design for a `latency-trace` build feature. The feature

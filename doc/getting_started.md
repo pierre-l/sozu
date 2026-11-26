@@ -77,6 +77,7 @@ mutually exclusive at runtime via the precedence chain in
 | `logs-debug` | all | Compiles in `DEBUG` logs (release strips them otherwise). |
 | `logs-trace` | all | Compiles in `TRACE` logs (release strips them otherwise). |
 | `e2e-hooks` | `lib` | Test-injection APIs — never enable in production builds. |
+| `latency-trace` | `lib`, `bin` | Per-request latency trace for diagnostic benchmark runs ([design](./latency_trace.md)) — never enable in production builds. `--all-features` turns it on. |
 
 The authoritative list per crate lives in the per-crate `Cargo.toml`
 (`lib/Cargo.toml`, `bin/Cargo.toml`, `command/Cargo.toml`); `cargo build

@@ -336,6 +336,7 @@ pub mod crypto;
 pub mod features;
 pub mod health_check;
 pub mod http;
+pub mod latency;
 pub mod load_balancing;
 pub mod pool;
 pub mod protected_health_check;

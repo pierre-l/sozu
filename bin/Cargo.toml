@@ -104,6 +104,9 @@ unstable = []
 logs-debug = ["sozu-lib/logs-debug", "sozu-command-lib/logs-debug"]
 logs-trace = ["sozu-lib/logs-trace", "sozu-command-lib/logs-trace"]
 opentelemetry = ["sozu-lib/opentelemetry"]
+# Per-request latency trace, diagnostic only (`doc/latency_trace.md`). Must NOT
+# be enabled in production builds.
+latency-trace = ["sozu-lib/latency-trace"]
 tolerant-http1-parser = ["sozu-lib/tolerant-http1-parser"]
 simd = ["sozu-lib/simd"]
 splice = ["sozu-lib/splice"]

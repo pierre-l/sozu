@@ -85,6 +85,10 @@ harness = false
 name = "local_drain"
 harness = false
 
+[[bench]]
+name = "clock_read"
+harness = false
+
 [features]
 # `crypto-ring` is enabled by default so `cargo {build,test} -p sozu-lib`
 # (no explicit features) compiles out of the box. Downstream binaries
@@ -127,6 +131,13 @@ fips = ["crypto-aws-lc-rs", "rustls/fips"]
 # in alongside this crate's, as `bin` and `e2e` already do.
 logs-debug = ["sozu-command-lib/logs-debug"]
 logs-trace = ["sozu-command-lib/logs-trace"]
+# Per-request latency trace (`lib/src/latency/`, design in
+# `doc/latency_trace.md`): splits each request's time inside a worker into
+# cells that add up to its total. Diagnostic only: a traced run is never a
+# published latency curve. Without it every trace type is zero-sized and every
+# hook a no-op. Must NOT be enabled in production builds; note that
+# `--all-features` turns it on.
+latency-trace = []
 opentelemetry = []
 simd = ["kawa/simd"]
 splice = []
