@@ -14,7 +14,11 @@ fn clock_read(c: &mut Criterion) {
     group.bench_function("instant_now", |b| b.iter(|| black_box(Instant::now())));
     #[cfg(feature = "latency-trace")]
     {
-        sozu_lib::latency::set_enabled(true);
+        // Recording is on once a buffer is installed; `now` reads no clock
+        // before that.
+        sozu_lib::latency::install(
+            sozu_lib::latency::RecordBuffer::try_with_capacity(0).expect("an empty buffer fits"),
+        );
         group.bench_function("latency_now", |b| {
             b.iter(|| black_box(sozu_lib::latency::now()))
         });

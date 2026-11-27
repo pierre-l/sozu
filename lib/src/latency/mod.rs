@@ -6,36 +6,74 @@
 //! consecutive marks into the breakdown's cells, which add up to the request's
 //! total by construction.
 //!
-//! A worker records nothing until [`set_enabled`] is called: until then
-//! [`now`] returns the unset tick without reading the clock, and a mark given
-//! the unset tick is ignored.
+//! A worker records once [`install`] has given it a [`RecordBuffer`]. Until
+//! then [`now`] returns the unset tick without reading the clock, and a mark
+//! given the unset tick is ignored. The buffer, like the `epoll_wait` ticks, is
+//! thread-local: a worker is one thread, and neither `ProxySession::ready` nor
+//! `Stream::generate_access_log` has a path to `Server`. E2E workers are
+//! threads of one process, so each has its own.
 
-use std::{cell::Cell, sync::OnceLock, time::Instant};
+use std::{
+    cell::{Cell, RefCell},
+    sync::OnceLock,
+    time::Instant,
+};
+
+use rusty_ulid::Ulid;
 
 mod record;
 
 pub use self::record::{RECORD_WORDS, RecordBuffer, RecordBufferError};
 
-/// The instant every tick counts from. Set by the first read.
+/// The instant every tick counts from. Set by the process's first read.
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 
 thread_local! {
-    /// Whether this worker records; set at worker start (milestone T3).
+    /// Whether this worker records: a buffer is installed. Kept apart from
+    /// `BUFFER` so the hot check is one `Cell` read, not a `RefCell` borrow.
     static ENABLED: Cell<bool> = const { Cell::new(false) };
-    /// The latest `epoll_wait` return of this worker's loop. Thread-local
-    /// because a worker is one thread and `ProxySession::ready` carries no
-    /// tick; e2e workers are threads of one process, so each has its own.
-    static EPOLL_RETURN: Cell<Tick> = const { Cell::new(Tick::UNSET) };
+    /// The record buffer, installed at worker start (milestone T3).
+    static BUFFER: RefCell<Option<RecordBuffer>> = const { RefCell::new(None) };
+    /// The latest `epoll_wait` call of this worker's loop: its entry and its
+    /// return.
+    static EPOLL_WAIT: Cell<(Tick, Tick)> = const { Cell::new((Tick::UNSET, Tick::UNSET)) };
 }
 
-/// Turns recording on or off for this worker thread.
-pub fn set_enabled(enabled: bool) {
-    ENABLED.with(|cell| cell.set(enabled));
+/// Installs this worker's record buffer, which turns recording on.
+pub fn install(buffer: RecordBuffer) {
+    BUFFER.with_borrow_mut(|slot| *slot = Some(buffer));
+    ENABLED.with(|enabled| enabled.set(true));
 }
 
-/// Whether this worker thread records.
+/// Removes this worker's record buffer, which turns recording off.
+pub fn uninstall() -> Option<RecordBuffer> {
+    ENABLED.with(|enabled| enabled.set(false));
+    BUFFER.with_borrow_mut(Option::take)
+}
+
+/// Whether this worker records.
 pub fn is_enabled() -> bool {
     ENABLED.with(Cell::get)
+}
+
+/// Runs `f` on this worker's record buffer, if one is installed. The dump
+/// (milestone T3) goes through this.
+pub fn with_buffer<R>(f: impl FnOnce(&mut RecordBuffer) -> R) -> Option<R> {
+    BUFFER.with_borrow_mut(|slot| slot.as_mut().map(f))
+}
+
+/// Writes the request's record into this worker's buffer and resets the
+/// trace, in one call, so the next request in the slot starts empty. A trace
+/// with no mark set writes nothing. Returns whether a record was written.
+pub fn record(trace: &mut RequestTrace, session_id: Ulid, request_id: Ulid) -> bool {
+    let trace = std::mem::take(trace);
+    if !trace.is_started() {
+        return false;
+    }
+    BUFFER.with_borrow_mut(|slot| {
+        slot.as_mut()
+            .is_some_and(|buffer| buffer.push(&trace, session_id, request_id))
+    })
 }
 
 /// Reads the clock, or returns [`Tick::UNSET`] without reading it when this
@@ -51,18 +89,28 @@ pub fn now() -> Tick {
     Tick((epoch.elapsed().as_nanos() as u64).max(1))
 }
 
-/// Records an `epoll_wait` return of this worker's loop, for the hooks that
-/// mark `RequestEpoll` and `ResponseEpoll`.
-pub fn record_epoll_return(tick: Tick) {
-    EPOLL_RETURN.with(|cell| cell.set(tick));
+/// Records an `epoll_wait` call of this worker's loop, for the hooks that
+/// mark `RequestWaitEntry`, `RequestEpoll`, `ResponseWaitEntry` and
+/// `ResponseEpoll`.
+pub fn record_epoll_wait(entry: Tick, returned: Tick) {
+    debug_assert!(
+        !entry.is_set() || returned >= entry,
+        "a call returns after it is entered"
+    );
+    EPOLL_WAIT.with(|cell| cell.set((entry, returned)));
 }
 
-/// The latest `epoll_wait` return recorded by this worker's loop.
+/// When the latest `epoll_wait` call was entered.
+pub fn epoll_wait_entry() -> Tick {
+    EPOLL_WAIT.with(Cell::get).0
+}
+
+/// When the latest `epoll_wait` call returned.
 pub fn epoll_return() -> Tick {
-    EPOLL_RETURN.with(Cell::get)
+    EPOLL_WAIT.with(Cell::get).1
 }
 
-/// A point in time, in nanoseconds since the worker's first clock read.
+/// A point in time, in nanoseconds since the process's first clock read.
 /// [`Tick::UNSET`] (zero) means "not reached". Only [`now`] makes one outside
 /// tests.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -88,11 +136,15 @@ impl Tick {
 /// The points a request passes through inside a worker, in the order it
 /// reaches them (`doc/latency_trace.md` §2.1). The record stores them in this
 /// order, and the analysis computes each cell as the difference between two
-/// consecutive marks.
+/// consecutive marks from `RequestEpoll` on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum Mark {
-    /// The `epoll_wait` call that reported the request's first bytes returned.
+    /// The `epoll_wait` call that reported the request's first bytes was
+    /// entered. It precedes the request's origin and only says whether the
+    /// worker was asleep when the request arrived.
+    RequestWaitEntry,
+    /// That call returned: the request's origin.
     RequestEpoll,
     /// The session was dispatched for that event.
     RequestDispatch,
@@ -104,7 +156,10 @@ pub enum Mark {
     Connected,
     /// The request was fully written to the backend socket.
     RequestSent,
-    /// The `epoll_wait` call that reported the first response bytes returned.
+    /// The `epoll_wait` call that reported the first response bytes was
+    /// entered.
+    ResponseWaitEntry,
+    /// That call returned.
     ResponseEpoll,
     /// The session was dispatched for that event.
     ResponseDispatch,
@@ -115,14 +170,16 @@ pub enum Mark {
 }
 
 impl Mark {
-    pub const COUNT: usize = 10;
+    pub const COUNT: usize = 12;
     pub const ALL: [Mark; Mark::COUNT] = [
+        Mark::RequestWaitEntry,
         Mark::RequestEpoll,
         Mark::RequestDispatch,
         Mark::RequestHeaders,
         Mark::Routed,
         Mark::Connected,
         Mark::RequestSent,
+        Mark::ResponseWaitEntry,
         Mark::ResponseEpoll,
         Mark::ResponseDispatch,
         Mark::ResponseHeaders,
@@ -133,12 +190,14 @@ impl Mark {
     /// layout.
     pub const fn name(self) -> &'static str {
         match self {
+            Mark::RequestWaitEntry => "request_wait_entry",
             Mark::RequestEpoll => "request_epoll",
             Mark::RequestDispatch => "request_dispatch",
             Mark::RequestHeaders => "request_headers",
             Mark::Routed => "routed",
             Mark::Connected => "connected",
             Mark::RequestSent => "request_sent",
+            Mark::ResponseWaitEntry => "response_wait_entry",
             Mark::ResponseEpoll => "response_epoll",
             Mark::ResponseDispatch => "response_dispatch",
             Mark::ResponseHeaders => "response_headers",
@@ -147,8 +206,20 @@ impl Mark {
     }
 }
 
-/// The marks one request has reached. Lives in the request's `Stream` slot,
-/// and is reset when a new request starts in it.
+// `Mark::ALL` lists every mark once, in declaration order, so a record's word
+// `3 + i` is `Mark::ALL[i]`. A mark added without updating `ALL` and `COUNT`
+// isn't caught here; `RequestTrace::mark` then ignores it rather than
+// panicking on the request path.
+const _: () = {
+    let mut index = 0;
+    while index < Mark::COUNT {
+        assert!(Mark::ALL[index] as usize == index);
+        index += 1;
+    }
+};
+
+/// The marks one request has reached. Lives in the request's `Stream` slot;
+/// [`record`] writes it out and resets it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RequestTrace {
     at: [Tick; Mark::COUNT],
@@ -159,21 +230,23 @@ impl RequestTrace {
     /// a mark wins, and an unset tick (from a worker that doesn't record) is
     /// ignored.
     pub fn mark(&mut self, mark: Mark, tick: Tick) {
-        let slot = &mut self.at[mark as usize];
+        let Some(slot) = self.at.get_mut(mark as usize) else {
+            debug_assert!(false, "{mark:?} is missing from Mark::ALL and Mark::COUNT");
+            return;
+        };
         if tick.is_set() && !slot.is_set() {
             *slot = tick;
         }
-        debug_assert!(!tick.is_set() || self.at[mark as usize].is_set());
     }
 
     /// When the request reached `mark`, or [`Tick::UNSET`].
     pub fn at(&self, mark: Mark) -> Tick {
-        self.at[mark as usize]
+        self.at.get(mark as usize).copied().unwrap_or(Tick::UNSET)
     }
 
-    /// Whether the request was traced at all: its first bytes were marked.
+    /// Whether any mark is set, so the request has a record to write.
     pub fn is_started(&self) -> bool {
-        self.at(Mark::RequestEpoll).is_set()
+        self.at.iter().any(|tick| tick.is_set())
     }
 
     pub(crate) fn ticks(&self) -> &[Tick; Mark::COUNT] {
@@ -185,14 +258,8 @@ impl RequestTrace {
 mod tests {
     use super::*;
 
-    #[test]
-    fn marks_are_in_request_order() {
-        let mut sorted = Mark::ALL;
-        sorted.sort();
-        assert_eq!(sorted, Mark::ALL);
-        for (index, mark) in Mark::ALL.into_iter().enumerate() {
-            assert_eq!(mark as usize, index);
-        }
+    fn small_buffer() -> RecordBuffer {
+        RecordBuffer::try_with_capacity(4).expect("a small buffer fits")
     }
 
     #[test]
@@ -208,24 +275,48 @@ mod tests {
         let mut trace = RequestTrace::default();
         trace.mark(Mark::RequestEpoll, Tick::UNSET);
         assert!(!trace.is_started());
-        trace.mark(Mark::RequestEpoll, Tick::from_nanos(5));
-        assert!(trace.is_started());
+        trace.mark(Mark::Routed, Tick::from_nanos(5));
+        assert!(trace.is_started(), "any set mark starts a trace");
     }
 
     #[test]
-    fn a_worker_that_does_not_record_reads_no_clock() {
-        set_enabled(false);
+    fn without_a_buffer_ticks_are_unset() {
+        assert!(!is_enabled());
         assert_eq!(now(), Tick::UNSET);
-        set_enabled(true);
+        install(small_buffer());
         let first = now();
         let second = now();
-        set_enabled(false);
         assert!(first.is_set() && second >= first);
+        assert!(uninstall().is_some());
+        assert_eq!(now(), Tick::UNSET);
     }
 
     #[test]
-    fn the_epoll_return_is_per_thread() {
-        record_epoll_return(Tick::from_nanos(42));
+    fn recording_writes_partial_traces_and_resets_the_trace() {
+        install(small_buffer());
+        let ulid = Ulid::from(1u128);
+
+        // A request that never got past its headers: incomplete, but kept.
+        let mut trace = RequestTrace::default();
+        trace.mark(Mark::RequestHeaders, Tick::from_nanos(30));
+        assert!(record(&mut trace, ulid, ulid));
+        assert_eq!(trace, RequestTrace::default(), "recording resets the trace");
+
+        // The reset trace has nothing to record.
+        assert!(!record(&mut trace, ulid, ulid));
+        assert_eq!(with_buffer(|buffer| buffer.len()), Some(1));
+
+        // Without a buffer the trace is still reset.
+        let _ = uninstall();
+        trace.mark(Mark::Routed, Tick::from_nanos(40));
+        assert!(!record(&mut trace, ulid, ulid));
+        assert!(!trace.is_started());
+    }
+
+    #[test]
+    fn the_epoll_wait_ticks_are_per_thread() {
+        record_epoll_wait(Tick::from_nanos(40), Tick::from_nanos(42));
+        assert_eq!(epoll_wait_entry(), Tick::from_nanos(40));
         assert_eq!(epoll_return(), Tick::from_nanos(42));
         let other = std::thread::spawn(epoll_return)
             .join()

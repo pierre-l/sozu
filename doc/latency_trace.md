@@ -1,7 +1,7 @@
 # Latency trace: a per-stage breakdown of request latency
 
 **Status:** in progress. T1, the core module (`lib/src/latency/`), is
-implemented; nothing calls it yet. Written 2026-11-26, revised after four
+implemented; nothing calls it yet. Written 2026-11-26, revised after five
 independent reviews, and simplified on 2026-11-27 (§10). It lives on the `pierre-l/sozu`
 fork; whether to propose it upstream will be decided once it is complete.
 
@@ -32,8 +32,9 @@ added time goes. This feature is meant to.
   `CLAUDE.md` and `doc/getting_started.md` get the same warning as `e2e-hooks`
   when it lands.
 - **At run time.** A build with the feature records nothing until
-  `SOZU_LATENCY_TRACE_DIR` names a dump directory (§4). Unset, no buffer is
-  allocated, no clock is read, and each hook costs one predictable branch.
+  `SOZU_LATENCY_TRACE_DIR` names a dump directory (§4) and the worker installs
+  its record buffer. Without it, no buffer is allocated, no clock is read, and
+  each hook costs one predictable branch.
 - **Diagnostic only.** A traced run is never the proxy's published latency
   curve: the benchmark runs traced steps separately, and its curves come from a
   build without the feature.
@@ -64,8 +65,9 @@ A worker is single-threaded, so a request's life inside it is one timeline.
 The trace records, per request, the time it reached each of a fixed list of
 **marks**, in nanoseconds. Nothing else happens at run time: each hook writes
 one timestamp, and the first write of a mark wins. The breakdown is computed
-offline (§4) as the differences between consecutive marks. Those intervals
-tile the request's observed life with no gap and no overlap, so
+offline (§4) as the differences between consecutive marks, from
+`RequestEpoll` to `ResponseSent`. Those intervals tile the request's observed
+life with no gap and no overlap, so
 
 ```text
 Σ cells == ResponseSent − RequestEpoll
@@ -75,32 +77,41 @@ holds by construction: it is a telescoping sum.
 
 | # | Mark | The request reached it when | Hook (T4) |
 |---|---|---|---|
-| 1 | `RequestEpoll` | the `epoll_wait` call that reported its first bytes returned | `ConnectionH1::readable` (`lib/src/protocol/mux/h1.rs`) at request start, from the turn state |
+| 0 | `RequestWaitEntry` | the `epoll_wait` call that reported its first bytes was entered | `ConnectionH1::readable` (`lib/src/protocol/mux/h1.rs`) on the first frontend read that returns bytes for the request, from the turn state |
+| 1 | `RequestEpoll` | that call returned | the same hook, from the turn state |
 | 2 | `RequestDispatch` | the session was dispatched for that event | the same hook, from the pass's entry tick |
 | 3 | `RequestHeaders` | its headers were parsed | `ConnectionH1::readable` |
 | 4 | `Routed` | routing, Basic auth, the IP gate and header edits were done | `Router::decide_after_gate` (`lib/src/protocol/mux/router.rs`) |
 | 5 | `Connected` | its backend connection was usable | `Router::decide_after_gate` for a reused connection (S1's path), the `BackendStatus::Connecting` writable arm of `Mux::ready_inner` (`lib/src/protocol/mux/mod.rs`) for a fresh dial |
 | 6 | `RequestSent` | it was fully written to the backend socket | `ConnectionH1::writable` |
-| 7 | `ResponseEpoll` | the `epoll_wait` call that reported the first response bytes returned | `ConnectionH1::readable` on the backend, from the turn state |
-| 8 | `ResponseDispatch` | the session was dispatched for that event | the same hook, from the pass's entry tick |
-| 9 | `ResponseHeaders` | the response headers were parsed | `ConnectionH1::readable` on the backend |
-| 10 | `ResponseSent` | its last response byte was written to the client socket | `ConnectionH1::writable`, after the 1xx and 101 handling |
+| 7 | `ResponseWaitEntry` | the `epoll_wait` call that reported the first response bytes was entered | `ConnectionH1::readable` on the first backend read that returns bytes, from the turn state |
+| 8 | `ResponseEpoll` | that call returned | the same hook, from the turn state |
+| 9 | `ResponseDispatch` | the session was dispatched for that event | the same hook, from the pass's entry tick |
+| 10 | `ResponseHeaders` | the response headers were parsed | `ConnectionH1::readable` on the backend |
+| 11 | `ResponseSent` | its last response byte was written to the client socket | `ConnectionH1::writable`, after the 1xx and 101 handling |
+
+`RequestWaitEntry` comes before the request's origin, so no cell starts from
+it. It only says whether the worker was asleep when the request arrived
+(§2.2).
 
 **Where the ticks come from.**
 
-- The event loop records each `epoll_wait` return (`latency::record_epoll_return`,
-  called by `Server::run` from T2). This state is thread-local because a
-  worker is one thread and `ProxySession::ready` carries no tick. E2E workers
-  are threads of one process, so each has its own.
+- The event loop records each `epoll_wait` call's entry and return
+  (`latency::record_epoll_wait`, called by `Server::run` from T2, at clock
+  reads it already makes). This state is thread-local because a worker is one
+  thread and `ProxySession::ready` carries no tick. E2E workers are threads of
+  one process, so each has its own.
 - The session's `Mux::ready` wrapper reads the clock once when it is
   dispatched and keeps that tick in the mux `Context`. The two hooks that mark
   a dispatch copy it.
 - Every other mark reads the clock where it is written.
 
-**The record** is written in `Stream::generate_access_log`
-(`lib/src/protocol/mux/stream.rs`), which every way a request ends reaches.
-That keeps one record per access-log line. A stream that was never traced has
-no `RequestEpoll` and writes no record.
+**The record** is written by `latency::record` in `Stream::generate_access_log`
+(`lib/src/protocol/mux/stream.rs`). The same call resets the trace, so a
+kept-alive request can't inherit the previous request's marks. The buffer is
+thread-local too, installed at worker start (T3), so `generate_access_log` needs
+no path to `Server`. A trace with no mark set writes no record; a trace with
+any mark set writes one, complete or not (§2.3).
 
 ### 2.2 Cells
 
@@ -111,68 +122,105 @@ The analysis names each interval between consecutive marks:
 | `receive/busy` | `RequestDispatch − RequestEpoll` | the worker serving other sessions before this one |
 | `receive/work` | `RequestHeaders − RequestDispatch` | reading and parsing the request |
 | `route` | `Routed − RequestHeaders` | routing, auth, the IP gate, header edits |
-| `connect` | `Connected − Routed` | zero on a reused connection |
+| `connect` | `Connected − Routed` | near zero on a reused connection: the pool lookup between two clock reads |
 | `send` | `RequestSent − Connected` | writing the request to the backend |
-| `upstream/backend` | `ResponseEpoll − RequestSent` | the backend's think time and the network, plus the rest of the request's pass |
+| `upstream/running` | `ResponseWaitEntry − RequestSent` | the backend working while the worker still runs: the rest of the request's pass and every later turn until the one that reports the response |
+| `upstream/sleeping` | `ResponseEpoll − ResponseWaitEntry` | the `epoll_wait` call that reports the response |
 | `upstream/busy` | `ResponseDispatch − ResponseEpoll` | the worker serving other sessions before this one |
 | `response_head/work` | `ResponseHeaders − ResponseDispatch` | reading and parsing the response headers |
 | `forward` | `ResponseSent − ResponseHeaders` | writing the response to the client |
 
+**What the two `upstream` cells say about queueing.** Under load the response
+can come back while the worker is still running other sessions' passes; that
+wait is Sōzu's queueing, but before kernel timestamps (T6) nothing says when
+the response arrived. The `epoll_wait` call that reports it bounds it:
+
+- if that call slept (`upstream/sleeping` is more than the cost of a call that
+  returns at once), the response arrived while the worker was asleep, so none
+  of `upstream/running` was queueing: it was all the backend's time;
+- if the call returned at once, the response arrived during
+  `upstream/running`, at an unknown point: that cell mixes backend time with
+  queueing.
+
+The analysis therefore reports the backend's time from the records whose call
+slept, and attributes the excess of the others' `upstream/running` over it to
+queueing. Until T6, `waiting_on_peers` (`upstream/running + upstream/sleeping`)
+is an upper bound and `sozu_own` a lower bound.
+
+On the request side, the same test on `RequestEpoll − RequestWaitEntry` tells
+whether the worker was asleep when the request arrived, or busy with an unknown
+wait before it.
+
 The aggregates are sums of cells:
 
-- `sozu_own`: the two `busy` cells and every cell Sōzu works through;
-- `waiting_on_peers`: `upstream/backend`;
+- `sozu_own`: the `busy` cells and every cell Sōzu works through;
+- `waiting_on_peers`: the two `upstream` cells, with the bounds above;
 - `os_wakeup`: the `asleep` cells of T6.
 
 **What this gives up.** A cell that spans several passes is one number, not
-split into work and waiting. In S1 each side of a request takes one pass, so
-nothing is lost. It matters for S3's large responses and for slow clients:
-`forward` then mixes writing with waiting on the client, and `send` mixes
-writing with backend backpressure. If S3 needs that split, a per-request count
-of passes or a sum of work time can be added as extra fields.
+split into work and waiting. In S1 each side of a request should take one pass;
+T5 checks it, since a response whose head and body arrive in two reads puts
+backend waiting into `forward` (its distribution would show two modes). S3's
+large responses take many passes, so `forward` there mixes copying, waiting on
+the client and on the backend, and other sessions' turns, and all of it would
+count as `sozu_own`. S3 needs one more field when it comes: the time the
+request spent inside passes, summed by the `Mux::ready` wrapper, and a pass
+count. Until then S3's `forward` is reported as a total only.
 
 ### 2.3 Irregular requests
 
-There are no outcome categories or flags. A record is **complete** if all ten
-marks are set, and **regular** if they are in order. The analysis keeps the
-complete, regular records and counts the rest:
+There are no outcome categories or flags. A record is **complete** if all
+twelve marks are set, and **regular** if they are in order, equal values
+allowed. The analysis keeps the complete, regular records and counts the
+rest. Incomplete records come from:
 
-- an aborted request, a timeout, or an answer Sōzu generated itself misses its
-  later marks;
-- a request whose hooks fired out of order breaks the order.
+- a request that aborted after its first bytes, timed out, or was answered by
+  Sōzu itself (400, 404, 503, …), which misses its later marks;
+- a pipelined request: the keep-alive recycle branch of `ConnectionH1::writable`
+  parses it from the leftover front buffer, with no read of its own, so it has
+  no `RequestWaitEntry`, `RequestEpoll` or `RequestDispatch`;
+- a `100 Continue` exchange with a request body: the response starts before
+  the request is sent, so the order breaks.
 
-The benchmark should produce no others. Its requests are GETs without a body or
-`Expect` header, its backend never fails, and oha waits for each response
-before sending the next request on a connection. The analysis also checks that
-the number of kept records matches the number of requests oha sent in the
-window, so excluding records can't hide a surprise.
+A request that never reaches `generate_access_log` has no record at all: a
+client that aborts before its request headers are complete leaves its stream
+slot idle, and `Mux::close` logs only open streams.
 
-Three paths it can't detect, which the benchmark doesn't produce:
+The benchmark should produce none of these. Its requests are GETs without a
+body or `Expect` header, its backend never fails, and oha waits for each
+response before sending the next request on a connection. The analysis checks
+that the whole step's record count matches the number of requests oha sent,
+so excluding records can't hide a surprise.
 
-- **A pipelined request** has no `epoll_wait` event of its own: its first two
-  marks are set to the tick at which the keep-alive recycle branch of
-  `ConnectionH1::writable` parses it.
-- **A 1xx response:** the first write of `ResponseHeaders` is the interim
-  response's, so the final response's think time lands in `forward`.
-- **A connect retry or a replay on a fresh backend:** the first writes win, so
-  the retry's time lands in a later cell.
+Paths the marks can't detect, none of which the benchmark produces:
+
+- **A bodiless interim response** (a 103): the first write of
+  `ResponseHeaders` is the interim's, so the final response's think time lands
+  in `forward`.
+- **A replay on a fresh backend after a stale pooled connection failed:** the
+  first writes win, so the replay's time lands in the `upstream` cells. (A
+  failed dial is fine: `Connected` is still unset, so a retried dial lands in
+  `connect`, where it belongs.)
+- **A read not prompted by its own `epoll_wait` event** (a resume after buffer
+  pressure or a loop-budget yield, or the shutdown drive of
+  `Mux::shutting_down`): it copies the turn's `epoll_wait` ticks, which belong
+  to another event.
 
 ### 2.4 Kernel timestamps (T6)
 
-Without them, the time a request's bytes spend in the socket buffer before the
-`epoll_wait` return is outside the trace, so the observed total is short. T6
-adds four marks:
+They add two marks, `RequestArrival` and `ResponseArrival`: the kernel's
+receive timestamps of the first bytes. An arrival can fall before or after its
+`epoll_wait` call's entry, so the arrival marks stand outside the fixed order,
+and the analysis splits the interval from the arrival `A` to the call's return
+`R` at its entry `E`:
 
-- `RequestArrival` and `ResponseArrival`: the kernel's receive timestamps of
-  the first bytes;
-- `RequestWaitEntry` and `ResponseWaitEntry`: when that turn's `epoll_wait`
-  call was entered.
+- `busy = max(0, E − A)`: the data waited while the worker was running;
+- `asleep = R − max(A, E)`: the data waited while the worker slept or woke up.
 
-The interval from the arrival to the `epoll_wait` return is split at the
-entry. What arrived while the worker was running is `busy`; what arrived while
-it slept is `asleep`.
+The two add up to `R − A`, and the request's total then starts at
+`RequestArrival`.
 
-### 2.6 The worker-loop accounting
+### 2.5 The worker-loop accounting
 
 The worker thread's wall time is split separately from requests, since loop
 activities recur every turn and never finish. `Server::run` stamps three
@@ -181,11 +229,10 @@ they happen and subtracted from `Dispatch`:
 
 | Activity | Covers |
 |---|---|
-| `Idle` | blocked in `epoll_wait`, bounded by the clock read `Server::reset_loop_time_and_get_timeout` already makes and the existing `after_epoll` read |
+| `Idle` | blocked in `epoll_wait`, bounded by the clock read `Server::reset_loop_time_and_get_timeout` already makes and the existing `after_epoll` read; the same two ticks feed `latency::record_epoll_wait` |
 | `Dispatch` | sessions' passes |
 | `Metrics` | the dozen-odd `gauge!` updates and the metrics send of each turn, a per-turn fixed cost that is a prime suspect for Sōzu's CPU per request at low rates |
 | `AccessLog` | rendering and writing access-log records (off in the benchmark, which runs `log_level = "warn"`) |
-| `Recorder` | writing the record, so the trace's overhead is measured in band |
 | `Other` | the rest: accept queue, timers, command channel, housekeeping |
 
 Each activity keeps cumulative nanoseconds and a count. Each turn's non-idle
@@ -196,7 +243,7 @@ not CPU time, and the difference shows preemption.
 This explains the `busy` cells (what the worker did while a ready request
 waited) and splits the 34–38 µs of CPU per request.
 
-### 2.7 HAProxy's timer names
+### 2.6 HAProxy's timer names
 
 HAProxy's logs split a request into contiguous timers ("Timing events" in its
 configuration manual; HAProxy 3.4.8 logs the differences between consecutive
@@ -210,7 +257,7 @@ benchmark's write-up can use one vocabulary:
 | `TR` | `receive/busy + receive/work` |
 | `Tw` | `route` |
 | `Tc` | `connect` |
-| `Tr` | `send + upstream/backend + upstream/busy + response_head/work` |
+| `Tr` | `send + upstream/running + upstream/sleeping + upstream/busy + response_head/work` |
 | `Td` | `forward` |
 | `Ta` | the total |
 
@@ -237,11 +284,18 @@ Both need a diagnostic configuration: the benchmark's HAProxy config has no
   The analysis computes them and checks the marks' order (§2.3).
 - **One value per mark:** `RequestTrace::mark` keeps the first write; a later
   write of the same mark is ignored.
+- **No stale marks:** `latency::record` writes the record and resets the trace
+  in the same call, so a kept-alive request starts from an empty trace.
 - **No stray durations:** `Tick` is a newtype holding nanoseconds since the
-  worker started, read from `Instant` (§7 for the TSC). `latency::now` and
-  `latency::epoll_return` are the only ways to get one, and there is no
-  subtraction at run time at all. Zero means "unset": `latency::now` returns
-  zero on a worker that doesn't trace, so a mark written there is ignored.
+  process's first clock read, read from `Instant` (§7 for the TSC).
+  `latency::now` and the turn state are the only ways to get one, and there is
+  no subtraction at run time at all. Zero means "unset": `latency::now`
+  returns zero on a worker without an installed buffer, so a mark written
+  there is ignored.
+- **No panic from a new mark:** a const check ties `Mark::ALL` to the enum's
+  order, and marking goes through a bounds-checked slot, so adding a mark
+  without updating `Mark::COUNT` fails a `debug_assert!` and is ignored in
+  release instead of panicking on the request path.
 - **Compiled out when off:** the whole module is behind
   `#[cfg(feature = "latency-trace")]`, as are each hook site and the `Stream`
   field that holds the trace. A build without the feature contains none of it.
@@ -262,9 +316,9 @@ module can split it into columns at C speed:
 |---|---|
 | 1 | session id, its low 64 bits |
 | 2 | request id (the `Ulid` of `Context::next_request_id`, `lib/src/protocol/mux/mod.rs`), most significant word first |
-| 10 | the marks of §2.1 in order, nanoseconds since worker start, 0 when unset |
+| 12 | the marks of §2.1 in order, nanoseconds since the process's first clock read, 0 when unset |
 
-That is 13 words, 104 bytes; T6 adds four. The dump header lists the mark
+That is 15 words, 120 bytes; T6 adds two. The dump header lists the mark
 names, so the analysis never hard-codes the layout. The request id is what the
 access log prints, so in e2e tests every record can be matched to its log
 line. The benchmark runs without access logs, so there the session id and the
@@ -276,7 +330,7 @@ line. The benchmark runs without access logs, so there the session id and the
   (`SOZU_LATENCY_TRACE_CAPACITY`, in records). E2E workers are threads of the
   test process (`Worker::start_new_worker`, `e2e/src/sozu/worker.rs`), so each
   test sets a small capacity.
-- A 70 s benchmark step at 30k req/s is 2.1M records, about 220 MB. Sōzu's
+- A 70 s benchmark step at 30k req/s is 2.1M records, about 250 MB. Sōzu's
   resident memory in a traced run therefore goes from about 14 MB to a few
   hundred.
 - It is anonymous memory, prefaulted by writing every word at start
@@ -284,8 +338,10 @@ line. The benchmark runs without access logs, so there the session id and the
   and since the allocation isn't page-aligned, one write per page could miss
   the last. The dump reports the worker's minor-fault count, which must stay
   flat over a step.
-- `RecordBuffer::try_with_capacity` returns an error for a capacity that
-  can't be allocated, so T3 can reject a bad environment value.
+- `RecordBuffer::try_with_capacity` returns an error for a capacity whose
+  size overflows or that the allocator refuses. With memory overcommit, a
+  capacity too large for the host can still be accepted and then fail while
+  it is prefaulted, so T3 also caps the environment value.
 - When it is full, recording stops and drops are counted. It writes its words
   little-endian (`RecordBuffer::write_to`).
 
@@ -294,7 +350,8 @@ line. The benchmark runs without access logs, so there the session id and the
 - `SOZU_LATENCY_TRACE_DIR` and `SOZU_LATENCY_TRACE_CAPACITY` are read once, in
   `begin_worker_process` (`bin/src/worker.rs`), and passed into `Server`; `lib`
   never reads the environment. Workers inherit them: `fork_main_into_worker`
-  and `fork_main_into_new_main` (`bin/src/upgrade.rs`) exec without clearing
+  (`bin/src/worker.rs`) and `fork_main_into_new_main` (`bin/src/upgrade.rs`)
+  exec without clearing
   the environment. A hot upgrade keeps the old master's environment, so
   changing them takes a master restart.
 - A worker built with the feature handles `sozu metrics clear`
@@ -304,7 +361,7 @@ line. The benchmark runs without access logs, so there the session id and the
   No command, protobuf message or configuration key is added.
 - The file is `latency-<pid>-<worker id>-<sequence>.bin`, written under a
   temporary name and renamed, so several dumps from one proxy start never
-  overwrite each other. Its header holds a format version, the cell names, the
+  overwrite each other. Its header holds a format version, the mark names, the
   mark names, the record and drop counts, the loop accounting, the fault and
   CPU-time readings, and one (tick, wall-clock) pair.
 - **The benchmark dumps only at the end of a step.** A step is one 70 s oha
@@ -317,7 +374,8 @@ line. The benchmark runs without access logs, so there the session id and the
   `--timeout`.
 
 **The analysis** (`analyze.py`, standard library only, as today). A review run
-on 1.8M records took about 23 s and 1.3 GB of memory. It computes:
+on 1.8M records of an earlier, larger format took about 23 s and 1.3 GB of
+memory; T5 measures it again on this one. It computes:
 
 - the cells of §2.2 from each complete, regular record, and the counts of the
   others (§2.3);
@@ -330,7 +388,9 @@ on 1.8M records took about 23 s and 1.3 GB of memory. It computes:
   cell that dominated the most requests in each band;
 - exemplars sampled per band, plus the slowest records overall;
 - the drops;
-- the HAProxy-named groupings of §2.7, and `Ti`.
+- the HAProxy-named groupings of §2.6, and `Ti`, which must never be negative
+  on a session (a negative one means a mark from the previous request leaked
+  into the next).
 
 Sketch of its report:
 
@@ -343,8 +403,8 @@ sozu_own                 …
 os_wakeup                …
 waiting_on_peers         …
 
-band (total)       n      mean   receive/busy  receive/work  route  upstream/backend  upstream/busy  forward  …  dominant
-≤ p50          900 000     …     ·%            ·%            ·%     ·%                ·%             ·%          upstream/backend
+band (total)       n      mean   receive/busy  receive/work  route  upstream/running  upstream/sleeping  upstream/busy  forward  …  dominant
+≤ p50          900 000     …     ·%            ·%            ·%     ·%                ·%                 ·%             ·%          upstream/running
 p99–p99.9       16 200     …
 ```
 
@@ -382,37 +442,47 @@ the fork. The fork has no CI runs (its workflows target the upstream
 - **T0, this document.**
 - **T1, core module** (`lib/src/latency/`, feature `latency-trace` in `lib`
   and `bin`, off by default):
-  - `Tick`, `now` and the turn state (`set_enabled`, `record_epoll_return`,
+  - `Tick`, `now` and the turn state (`record_epoll_wait`, `epoll_wait_entry`,
     `epoll_return`);
   - `Mark` and `RequestTrace`, the per-request marks;
-  - `RecordBuffer`.
+  - `RecordBuffer`, and the thread-local buffer behind `install`, `record`,
+    `with_buffer` and `uninstall`.
 
   The feature tables in `CLAUDE.md` and `doc/getting_started.md` gain the
   feature, with the `--all-features` warning. T1 also adds a 20-line
   measurement of the cost per clock read (`Instant::now` and a raw `rdtsc`),
   run on the benchmark host, which §7's TSC rule needs. Tests: first writes
-  win, unset and disabled ticks are ignored, the record layout, and a full
-  buffer that stops recording and counts drops.
+  win, unset ticks are ignored, recording resets the trace and keeps partial
+  traces, the record layout, and a full buffer that stops recording and counts
+  drops.
 - **T2, worker-loop accounting** in `Server::run` (`lib/src/server.rs`), which
-  also calls `record_epoll_return`.
-- **T3, switch and dump**: the environment variables (`set_enabled` at worker
-  start), `sozu metrics clear`, the shutdown dump, the file format (§4).
-- **T4, HTTP/1.1 hooks**, enough for S1–S3:
-  - the ten marks of §2.1 at the sites listed there;
+  also calls `record_epoll_wait` with the clock reads around `epoll_wait`.
+- **T3, switch and dump**: the environment variables, read at worker start;
+  the record buffer installed there (`latency::install`, with the capacity
+  capped below what the host can hold, since overcommit would otherwise accept
+  it); `sozu metrics clear`; the shutdown dump; the file format (§4).
+- **T4, HTTP/1.1 hooks**, enough for S1 and S2 (S3 needs the field of §2.2):
+  - the twelve marks of §2.1 at the sites listed there. The request's first
+    three marks go on the first frontend read that returns bytes, not on the
+    existing start check (`stream.metrics.start.is_none()`), which also fires
+    on a wake-up that reads nothing; the response's first three go on the
+    first backend read that returns bytes;
   - the dispatch tick in `Mux::ready`;
-  - the record write in `Stream::generate_access_log`;
-  - a reset of the trace when a new request starts in a slot.
+  - `latency::record` in `Stream::generate_access_log`, which writes the
+    record and resets the trace.
 
   End-to-end tests: `sozu-e2e` gets an opt-in `latency-trace` feature that
   forwards to `sozu-lib`, so `cargo test --workspace` keeps building without
   it. Run locally: `cargo test -p sozu-e2e --features latency-trace`, plus
   clippy with the feature on. The tests read the dump and assert lower bounds:
-  - a backend that sleeps 50 ms puts at least 50 ms in `upstream/backend`;
+  - a backend that sleeps 50 ms puts at least 50 ms in the two `upstream`
+    cells together;
   - a request sent in two segments 30 ms apart puts at least 30 ms in
     `receive/work` (the multi-pass case of §2.2);
-  - a kept-alive request on a reused connection has every mark set and in
-    order;
-  - an aborted request writes an incomplete record;
+  - two kept-alive requests on a reused connection each have every mark set
+    and in order, and the second's `RequestEpoll` is not before the first's
+    `ResponseSent`;
+  - a request aborted after its headers writes an incomplete record;
   - one record per access-log line, matched by request id.
 - **T5, benchmark plumbing** (branch `bench/http-latency`), before kernel
   timestamps, so T6's own perturbation has a reference:
@@ -423,20 +493,23 @@ the fork. The fork has no CI runs (its workflows target the upstream
     computes the cells, and draws the band breakdown as stacked bars per rate
     with every cell (`asleep` as its own segment once T6 exists);
   - validity checks:
-    - no incomplete or out-of-order record in S1, and as many records as oha
-      sent requests in the window;
+    - no incomplete or out-of-order record in S1, and as many records over the
+      whole step as oha sent requests;
+    - no negative `Ti` on any session;
+    - `forward` has one mode, which shows each response was written in one
+      pass (§2.2);
     - the minor-fault count stays flat, and nothing is dropped;
     - on means, `mean(client latency through Sōzu) − mean(baseline client
-      latency)` against `mean(total − upstream/backend)`, with the residual
-      reported as what the trace can't see;
+      latency)` against `mean(total − upstream/running − upstream/sleeping)`,
+      with the residual reported as what the trace can't see;
   - overhead: S1 traced against a build without the feature, at three rates,
-    comparing the client's latency and Sōzu's CPU per request, next to the
-    `Recorder` activity's in-band figure;
+    comparing the client's latency and Sōzu's CPU per request;
   - the result depends on the load's burstiness, which the S1 findings'
     method review questions (oha's 1 ms bursts), so it is read with that
     review's conclusion.
 
-  The first S1–S3 breakdowns come out of this milestone, without `Asleep`.
+  The first S1 and S2 breakdowns come out of this milestone, without the
+  `asleep` cells, and with the queueing bounds of §2.2.
 - **T6, kernel receive timestamps on plain sockets**, switchable on their own
   (`SOZU_LATENCY_TRACE_KERNEL_TS`), so T5's runs are the reference for their
   perturbation.
@@ -451,22 +524,22 @@ the fork. The fork has no CI runs (its workflows target the upstream
     realtime read at the `epoll_wait` return, clamped to be non-negative and no
     larger than the interval since the previous return (a clock step), then
     subtracted from that return's tick. Comparing each timestamp with the
-    `epoll_wait` call's entry splits the wait into `Busy` and `Asleep`.
+    `epoll_wait` call's entry splits the wait into `busy` and `asleep` (§2.4).
   - The kernel reports the timestamp of the last segment coalesced into the
     data read (a review test read 100 bytes of the first of two segments and
     got the second's timestamp, 50 ms later). For a request spread over several
-    segments the origin is an upper bound; for S3's large responses the `Busy`
+    segments the origin is an upper bound; for S3's large responses the `busy`
     share on backend reads is a lower bound. S1's messages are one segment.
-  - Its four marks are listed in §2.4.
+  - Its two marks and their cells are in §2.4.
   - Not yet verified: the cost of turning on receive timestamping, which
     enables it for the host's whole network stack.
 
-  The S1–S3 breakdowns are then redrawn with `Asleep`.
+  The breakdowns are then redrawn with the `asleep` cells.
 - **T7, a bpftrace validation of T6**, a one-off on the benchmark host, run
   once T6 lands. It measures, independently, the time from data being queued
   on a Sōzu socket to the `epoll_wait` return, split by the call's entry into
-  "worker busy" and "worker asleep", and compares the means with T6's `Busy` and
-  `Asleep`. Run unchanged against HAProxy and nginx, it is also the
+  "worker busy" and "worker asleep", and compares the means with T6's `busy`
+  and `asleep` cells. Run unchanged against HAProxy and nginx, it is also the
   cross-proxy comparison of socket-buffer time.
   - **Data queued:** `tracepoint:sock:sk_data_ready` (inside
     `sock_def_readable`, stable since kernel 6.3); keep the first unread
@@ -497,7 +570,7 @@ the fork. The fork has no CI runs (its workflows target the upstream
 - **T9, TLS**, before S5 and S6: kernel timestamps on the TLS read path
   (`rustls_socket_read`, `lib/src/socket.rs`), the handshake in the connection
   trace next to `TlsHandshake::record_handshake_duration_ms`
-  (`lib/src/protocol/rustls.rs`), and `Forward` ending when the last record is
+  (`lib/src/protocol/rustls.rs`), and `ResponseSent` marked when the last record is
   flushed to the socket.
 - **T10, HTTP/2**, with the benchmark's phase 2: the marks per stream (the
   dispatch is the session's, shared by every stream it serves in that pass)
@@ -509,20 +582,23 @@ Estimates; T5 measures the real figure.
 
 - About 8 clock reads per request: one per pass for the dispatch tick, and one
   for each of `RequestHeaders`, `Routed`, `Connected`, `RequestSent`,
-  `ResponseHeaders` and `ResponseSent`. The `epoll_wait` marks reuse the
-  turn's tick. At 28.2 ns per `Instant::now` (measured by a review on a Zen 3
+  `ResponseHeaders` and `ResponseSent`. The four `epoll_wait` marks reuse the
+  turn's ticks. At 28.2 ns per `Instant::now` (measured by a review on a Zen 3
   desktop), that is about 0.23 µs.
-- One 104-byte record per request: a review microbenchmark measured 5–50 ns
-  for a record of that size.
-- About 6 clock reads per loop turn for the loop accounting.
+- One 120-byte record per request, a few tens of nanoseconds (a review
+  measured 5–50 ns for a 176-byte record of an earlier format).
+- About 6 clock reads per loop turn for the loop accounting, at about two turns
+  per request at low rates: about 0.34 µs, shared by more requests per turn as
+  the rate rises.
 - With T6: `recvmsg` and a control-message parse instead of `recv`, and one
   realtime read per turn.
 
-That makes roughly 0.3 µs per request before T6, about 1 % of Sōzu's
-34–38 µs, most of it clock reads.
+That makes roughly 0.6 µs per request at low rates before T6, about 2 % of
+Sōzu's 34–38 µs, almost all of it clock reads.
 
 **The TSC, only if measured.** A TSC read cost 11.1 ns in the same review, so
-it would save about 0.2 µs per request. It is added only if T5 measures the
+it would save about 0.14 µs per request on the trace's own reads, and as much
+again on the loop accounting's at low rates. It is added only if T5 measures the
 trace's overhead above 3 % of Sōzu's CPU per request with clock reads more than
 half of it. If it is, it goes behind the same `Tick` type:
 
@@ -544,13 +620,14 @@ half of it. If it is, it goes behind the same `Tick` type:
 - **Fork-only for now.** Upstreaming is decided at the end.
 - **The trace doesn't feed the access log.** It could later: the marks are
   plain timestamps.
-- **`Asleep` has its own line in every view**, apart from `sozu_own`. It
-  appears once kernel timestamps exist (T6).
+- **The `asleep` cells have their own line in every view**, apart from
+  `sozu_own`. They appear once kernel timestamps exist (T6).
 - **Timestamps at fixed marks, analysed offline** (§2, §4).
 - **`Instant` first; the TSC only above a measured threshold** (§7).
 - **No outcomes or flags.** Incomplete and out-of-order records are excluded
   and counted (§2.3).
-- **S1–S3 first, then each piece before the scenario that needs it** (§6).
+- **S1 and S2 first, then each piece before the scenario that needs it** (§6).
+  S3 needs the in-pass time field of §2.2.
 
 These reverse earlier decisions of this document:
 
@@ -558,14 +635,16 @@ These reverse earlier decisions of this document:
 |---|---|---|
 | ~41 HDR histograms per worker, bands and exemplars kept in process, `u32` counts, V2 serialization | Raw records, analysed offline | 5–50 ns per request instead of 170–570 ns, no rebuild for new questions, exact percentiles, and no V2 decoder to write in Python |
 | A quantized HAProxy view, compared on means | HAProxy's names only | HAProxy truncates to whole milliseconds, so at S1's scale its timers are mostly 0 |
-| A queueing gate deciding whether kernel timestamps come early | No gate; kernel timestamps (T6) always, validated by bpftrace (T7) | `Asleep` needs kernel timestamps, so the gate only chose an order |
-| The TSC as the clock | `Instant` first, the TSC above a threshold | The TSC saves about 0.2 µs per request, measured after the TSC decision, in runs that are now diagnostic only |
-| A `HeadOfLine` kind and a backward phase edge for 1xx responses | Flags, and excluded from the main class | The benchmark never pipelines or sends `Expect`; the backward edge was also wrong, since after a `100 Continue` the request body is still uploading |
+| A queueing gate deciding whether kernel timestamps come early | No gate; kernel timestamps (T6) always, validated by bpftrace (T7) | The `asleep` cells need kernel timestamps, so the gate only chose an order |
+| The TSC as the clock | `Instant` first, the TSC above a threshold | The TSC saves a few tenths of a microsecond per request, measured after the TSC decision, in runs that are now diagnostic only |
+| A `HeadOfLine` kind and a backward phase edge for 1xx responses | Neither: such requests make incomplete or out-of-order records (§2.3) | The benchmark never pipelines or sends `Expect`; the backward edge was also wrong, since after a `100 Continue` the request body is still uploading |
 | Measuring the overhead with the feature built in but switched off | Traced against not built in | That is the comparison that matters |
-| A run-time cursor per request: (phase, kind) cells, passes with disabled, outside and active states, clamping, the waited-on side | Timestamps at ten marks; cells computed offline | Far less code for the same S1 breakdown. Loses the work/wait split inside a cell that spans several passes, which S1 doesn't have (§2.2) |
+| A run-time cursor per request: (phase, kind) cells, passes with disabled, outside and active states, clamping, the waited-on side | Timestamps at twelve marks; cells computed offline | Far less code for the same S1 breakdown. Loses the work/wait split inside a cell that spans several passes, which S1 doesn't have (§2.2) |
 | Six outcomes and six flags per record | None; a record's marks show whether it is complete and in order | The benchmark produces only proxied requests, and the classification needed a decision at every way a request ends |
-| An `unseen_bound` per request | Dropped | Kernel timestamps (T6) measure that interval |
+| An `unseen_bound` per request | Dropped | The `epoll_wait` entry marks bound the queueing until T6 (§2.2), and kernel timestamps (T6) measure it |
 | Zero-sized stand-ins for a build without the feature | The module and its hook sites are `#[cfg(feature = "latency-trace")]` | Less code, and nothing is compiled without the feature |
+| A `Recorder` loop activity measuring the trace's bookkeeping | Dropped | Its two clock reads cost more than the record write they would time |
+| A separate on/off switch (`set_enabled`) | Installing the record buffer turns recording on | One switch instead of two that must agree |
 
 ## 9. Open questions
 
@@ -602,3 +681,13 @@ Items 1–6 on 2026-11-26.
    timestamps at ten marks, computed into cells offline; outcomes, flags and
    `unseen_bound` are dropped; the module is compiled only with its feature.
    §2, §3, §4, §6 and §7 are rewritten accordingly.
+9. After a review of the marks design, on 2026-11-27: the `epoll_wait` entry
+   marks move from T6 to T4, because `upstream/backend` otherwise held Sōzu's
+   own queueing; the cell is split into `upstream/running` and
+   `upstream/sleeping`, with the bounds of §2.2. The record is written and the
+   trace reset in one call; any marked trace writes a record, so incomplete
+   ones are counted rather than dropped; the request's first marks go on the
+   first read that returns bytes. The record buffer is thread-local, and
+   installing it is the on switch. §2.3's lists are corrected, S3 is out of
+   T4's scope until the in-pass time field exists, the `Recorder` activity is
+   dropped, and §4 and §7's figures are updated.

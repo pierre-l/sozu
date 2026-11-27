@@ -6,7 +6,7 @@
 //! |---|---|
 //! | 0 | session id, its low 64 bits |
 //! | 1–2 | request id, most significant word first |
-//! | 3–12 | the marks in [`Mark`] order, nanoseconds since the worker's first clock read, 0 when unset |
+//! | 3–14 | the marks in [`Mark`] order, nanoseconds since the process's first clock read, 0 when unset |
 //!
 //! [`RecordBuffer::write_to`] writes the words little-endian.
 
@@ -64,8 +64,14 @@ impl RecordBuffer {
     }
 
     /// Appends the request's record; returns `false` when the request was
-    /// never traced (no record) or the buffer is full (a counted drop).
-    pub fn push(&mut self, trace: &RequestTrace, session_id: Ulid, request_id: Ulid) -> bool {
+    /// never traced (no record) or the buffer is full (a counted drop). Only
+    /// `latency::record` calls it, which also resets the trace.
+    pub(crate) fn push(
+        &mut self,
+        trace: &RequestTrace,
+        session_id: Ulid,
+        request_id: Ulid,
+    ) -> bool {
         if !trace.is_started() {
             return false;
         }
@@ -168,8 +174,23 @@ mod tests {
             &record[1..3],
             &[0xfedc_ba98_7654_3210, 0x8899_aabb_ccdd_eeff]
         );
-        let marks: Vec<u64> = (0..10).map(|i| 100 + i * 10).collect();
+        let marks: Vec<u64> = (0..Mark::COUNT as u64).map(|i| 100 + i * 10).collect();
         assert_eq!(&record[3..], &marks[..]);
+    }
+
+    #[test]
+    fn a_partial_trace_writes_zero_for_its_unset_marks() {
+        let mut buffer = buffer(1);
+        let ulid = Ulid::from(3u128);
+        let mut trace = RequestTrace::default();
+        trace.mark(Mark::RequestHeaders, Tick::from_nanos(70));
+        assert!(buffer.push(&trace, ulid, ulid));
+
+        let record = words(&buffer);
+        for (index, mark) in Mark::ALL.into_iter().enumerate() {
+            let expected = if mark == Mark::RequestHeaders { 70 } else { 0 };
+            assert_eq!(record[3 + index], expected, "{mark:?}");
+        }
     }
 
     #[test]
