@@ -43,7 +43,7 @@ No CI clippy/fmt job runs automatically — run both locally before pushing. CI 
 | `crypto-openssl` | bin, lib | rustls + openssl crypto provider (`rustls-openssl`) |
 | `fips` | bin, lib | implies `crypto-aws-lc-rs` + activates `rustls/fips`. Precedence chain `fips > ring > aws-lc-rs > openssl` when several are enabled together |
 | `e2e-hooks` | `lib` | Exposes test-injection APIs. **Never enable in production builds.** |
-| `latency-trace` | lib, bin | Per-request latency trace (`lib/src/latency/`, design in `doc/latency_trace.md`): cells that add up to each request's total, for diagnostic benchmark runs only. Zero-sized no-ops when off. **Never enable in production builds**; `--all-features` turns it on. |
+| `latency-trace` | lib, bin | Per-request latency trace (`lib/src/latency/`, design in `doc/latency_trace.md`): cells that add up to each request's total, for diagnostic benchmark runs only. The module and every hook site are `#[cfg(feature = "latency-trace")]`, so a build without it contains none of it. **Never enable in production builds**; `--all-features` turns it on. |
 | `logs-debug`, `logs-trace` | all | Compile in `DEBUG`/`TRACE` levels (release strips them otherwise) |
 | `tolerant-http1-parser` | lib, bin | Relaxes H1 parsing via `kawa/tolerant-parsing` |
 | `simd` | lib, bin | Enables `kawa/simd` |

@@ -134,8 +134,8 @@ logs-trace = ["sozu-command-lib/logs-trace"]
 # Per-request latency trace (`lib/src/latency/`, design in
 # `doc/latency_trace.md`): splits each request's time inside a worker into
 # cells that add up to its total. Diagnostic only: a traced run is never a
-# published latency curve. Without it every trace type is zero-sized and every
-# hook a no-op. Must NOT be enabled in production builds; note that
+# published latency curve. Without it the module and its hook sites are
+# compiled out. Must NOT be enabled in production builds; note that
 # `--all-features` turns it on.
 latency-trace = []
 opentelemetry = []

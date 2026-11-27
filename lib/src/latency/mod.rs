@@ -7,33 +7,16 @@
 //! feeds, and the fixed-size record buffer finished traces are appended to.
 //! No protocol code calls it yet: the hooks arrive in milestone T4.
 //!
-//! The vocabulary ([`Phase`], [`Kind`], [`Side`], [`PathFlag`], [`Outcome`],
-//! [`Flags`], [`RecordBufferError`]) is compiled in every build. The stateful
-//! types ([`Tick`], [`Pass`], [`PassCounter`], [`RequestTrace`],
-//! [`Completed`], [`RecordBuffer`]) and the turn functions have two
-//! implementations with the same signatures: the real one with the feature,
-//! and zero-sized no-ops without it, so a hook site needs no `cfg` of its own.
-//! `tests::the_public_api_is_the_same_in_both_builds` calls every public item
-//! and is compiled in both builds, so the two can't drift apart.
+//! The whole module is compiled only with the feature, so a hook site outside
+//! it carries its own `#[cfg(feature = "latency-trace")]`.
 //!
 //! A worker built with the feature traces only after [`set_enabled`]: until
 //! then every pass is disabled and every hook returns at once.
 
-#[cfg(feature = "latency-trace")]
 mod clock;
-#[cfg(not(feature = "latency-trace"))]
-mod off;
-#[cfg(feature = "latency-trace")]
 mod record;
-#[cfg(feature = "latency-trace")]
 mod trace;
 
-#[cfg(not(feature = "latency-trace"))]
-pub use self::off::{
-    Completed, Pass, PassCounter, RecordBuffer, RequestTrace, Tick, is_enabled,
-    record_epoll_return, set_enabled,
-};
-#[cfg(feature = "latency-trace")]
 pub use self::{
     clock::{Pass, PassCounter, Tick, is_enabled, record_epoll_return, set_enabled},
     record::{RECORD_WORDS, RecordBuffer},
@@ -233,7 +216,6 @@ impl Flags {
         self.0 & other.0 == other.0
     }
 
-    #[cfg_attr(not(feature = "latency-trace"), allow(dead_code))]
     pub(in crate::latency) fn insert(&mut self, other: Flags) {
         self.0 |= other.0;
     }
@@ -254,23 +236,8 @@ pub enum RecordBufferError {
     TooLarge { records: usize },
 }
 
-// Without the feature, the types a hook site embeds must add nothing to the
-// structs that hold them. Alignment matters as much as size: a zero-length
-// array of 8-byte words is zero-sized but 8-aligned, and would pad `Stream`.
-#[cfg(not(feature = "latency-trace"))]
-const _: () = {
-    assert!(size_of::<RequestTrace>() == 0 && align_of::<RequestTrace>() == 1);
-    assert!(size_of::<Tick>() == 0 && align_of::<Tick>() == 1);
-    assert!(size_of::<Pass>() == 0 && align_of::<Pass>() == 1);
-    assert!(size_of::<PassCounter>() == 0 && align_of::<PassCounter>() == 1);
-    assert!(size_of::<Completed>() == 0 && align_of::<Completed>() == 1);
-    assert!(size_of::<RecordBuffer>() == 0 && align_of::<RecordBuffer>() == 1);
-};
-
 #[cfg(test)]
 mod tests {
-    use rusty_ulid::Ulid;
-
     use super::*;
 
     #[test]
@@ -296,61 +263,5 @@ mod tests {
         assert_eq!(PathFlag::Interim.flags(), Flags::INTERIM);
         assert_eq!(PathFlag::OverlappedBody.flags(), Flags::OVERLAPPED_BODY);
         assert!(!(Flags::PIPELINED | Flags::INTERIM).contains(Flags::CLAMPED));
-    }
-
-    /// Calls every public item of the module the way a hook site, the event
-    /// loop or the dump would. It is compiled in both builds, so a signature
-    /// that exists in only one of them fails to compile here. With tracing
-    /// left disabled the run is inert in both builds.
-    #[test]
-    fn the_public_api_is_the_same_in_both_builds() {
-        assert!(!is_enabled());
-        record_epoll_return(Tick::now());
-        let _: Tick = Tick::default();
-        let _: u64 = Tick::now().as_nanos();
-
-        let mut passes = PassCounter::default();
-        passes.note_yield();
-        let pass: Pass = passes.begin(Side::Client);
-        let timer: Pass = passes.begin_unprompted(Side::Backend);
-        assert!(!pass.is_active() && !timer.is_active());
-        let _: Tick = pass.entry();
-        let now: Tick = pass.now();
-        let stored: Pass = pass.outside();
-        let _ = (Pass::OUTSIDE, stored);
-
-        let mut trace = RequestTrace::idle();
-        trace.start(&pass);
-        trace.start_pipelined(&pass, now);
-        trace.touch(&pass);
-        trace.advance_to(&pass, now, Phase::Forward);
-        trace.note_unseen_read(&pass);
-        trace.note_retry(&pass);
-        trace.set_flag(&pass, PathFlag::Interim);
-        trace.leave(&pass, now);
-        assert!(!trace.is_open());
-        let finished: Option<Completed> = trace.finish(&pass, now, Outcome::Proxied);
-        assert!(finished.is_none());
-        let _ = RequestTrace::default();
-
-        let mut buffer = RecordBuffer::try_with_capacity(4).expect("a small buffer fits");
-        if let Some(done) = finished {
-            let _: bool = buffer.push(done, Ulid::from(1u128), Ulid::from(2u128));
-        }
-        let _: (usize, usize, u64, u64, bool) = (
-            buffer.len(),
-            buffer.capacity(),
-            buffer.dropped(),
-            buffer.clamps(),
-            buffer.is_empty(),
-        );
-        let _: &[u32] = buffer.words();
-        let mut bytes = Vec::new();
-        buffer
-            .write_to(&mut bytes)
-            .expect("writing to a Vec succeeds");
-        assert!(bytes.is_empty());
-        buffer.clear();
-        let _ = format!("{buffer:?}");
     }
 }

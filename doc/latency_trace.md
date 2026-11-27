@@ -22,8 +22,9 @@ added time goes. This feature is meant to.
 **Opt-in, twice, and diagnostic only.**
 
 - **At build time.** `latency-trace` is a Cargo feature in `lib` and `bin`, off
-  by default. A build without it compiles none of it (§3 proves the types are
-  zero-sized). The release builds (the Dockerfile, the RPM and Arch packages)
+  by default. A build without it compiles none of it: the `latency` module is
+  `#[cfg(feature = "latency-trace")]`, and so is every hook site. The release
+  builds (the Dockerfile, the RPM and Arch packages)
   select their features explicitly
   (`--no-default-features --features jemallocator,<provider>`) and don't name
   it. A `--all-features` build includes it, so the feature tables in
@@ -309,23 +310,10 @@ only tests (§6) guard it.
   origin not before the previous end, and the negative space (no time in a
   phase the trace hasn't reached, none in `Asleep` before T6, nothing in an
   idle trace).
-- **The same API in both builds.** One test, compiled with and without the
-  feature, calls every public item, so a signature that exists in only one
-  build fails to compile.
-- **Zero cost when off.** Without the feature, `Tick`, `Pass`, `PassCounter`,
-  `RequestTrace`, `Completed` and `RecordBuffer` are zero-sized and the clock is
-  never read:
-
-  ```rust
-  #[cfg(not(feature = "latency-trace"))]
-  const _: () = {
-      assert!(size_of::<RequestTrace>() == 0);
-      assert!(align_of::<RequestTrace>() == 1);
-  };
-  ```
-
-  The alignment check matters: a zero-length array of 8-byte words is
-  zero-sized but 8-aligned, and would add padding to `Stream`.
+- **Compiled out when off.** The whole module is behind
+  `#[cfg(feature = "latency-trace")]`, as is each hook site and the `Stream`
+  field that holds the trace, so a build without the feature contains none of
+  it.
 
 The transition graph can't be checked at compile time: a stream's state lives
 in the `Vec<Stream>` of the mux `Context` across passes, so the phase is a
@@ -478,10 +466,8 @@ the fork. The fork has no CI runs (its workflows target the upstream
     decreasing ones included, always add up to the total, never produce a
     negative cell, and count every clamp;
   - an earlier-phase `advance_to` is a no-op;
-  - the zero-size and alignment checks in a build without the feature;
   - a full buffer stops recording and counts drops;
-  - misplaced hooks (outside a pass, a stale pass, an idle trace) are caught;
-  - the same public API in both builds.
+  - misplaced hooks (outside a pass, a stale pass, an idle trace) are caught.
 - **T2, worker-loop accounting** in `Server::run` (`lib/src/server.rs`), which
   also calls `record_epoll_return`.
 - **T3, switch and dump**: the environment variables (`set_enabled` at worker
