@@ -898,6 +898,13 @@ impl Router {
         h2: bool,
         frontend_should_stick: bool,
     ) -> Result<ConnectPlan, BackendConnectionError> {
+        // Latency trace (`doc/latency_trace.md` §2.1): routing, auth, the IP
+        // gate and the header edits are done once the request reaches the
+        // backend decision. A retry decides again; the first mark wins.
+        #[cfg(feature = "latency-trace")]
+        context.streams[stream_id]
+            .latency
+            .mark(crate::latency::Mark::Routed, crate::latency::now());
         let stream_context = &context.streams[stream_id].context;
         let Some(cluster_id) = stream_context.cluster_id.as_ref() else {
             error!(
@@ -1049,6 +1056,11 @@ impl Router {
                 stream.metrics.backend_id = Some(Rc::clone(&backend.backend_id));
                 stream.metrics.backend_start();
                 stream.metrics.backend_connected();
+                // Latency trace: a reused connection is usable at once.
+                #[cfg(feature = "latency-trace")]
+                stream
+                    .latency
+                    .mark(crate::latency::Mark::Connected, crate::latency::now());
             }
             context.link_stream(stream_id, token);
             return Ok(ConnectPlan::Attached);

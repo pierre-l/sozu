@@ -105,6 +105,10 @@ logs-debug = ["sozu-lib/logs-debug", "sozu-command-lib/logs-debug"]
 logs-trace = ["sozu-lib/logs-trace", "sozu-command-lib/logs-trace"]
 opentelemetry = ["sozu-lib/opentelemetry"]
 simd = ["sozu-lib/simd"]
+# The latency trace (`doc/latency_trace.md`), opt-in: a plain `cargo test
+# --workspace` keeps building without it. Enables the tests in
+# `src/tests/latency_trace_tests.rs` and `Worker::start_new_worker_traced_owned`.
+latency-trace = ["sozu-lib/latency-trace"]
 # Pass-through for the tolerant H1 parser, so feature-gated e2e tests
 # (e.g. `test_h1_tolerant_high_byte_method_no_ub` in
 # `tests/h1_security_tests.rs`) can be selected with

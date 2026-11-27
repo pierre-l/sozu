@@ -145,7 +145,25 @@ impl Worker {
         listeners: &Listeners,
         state: ConfigState,
     ) -> Self {
-        Self::spawn_worker(name.into(), config, listeners, state, None)
+        Self::spawn_worker(name.into(), config, listeners, state, None, None)
+    }
+
+    /// [`Worker::start_new_worker_owned`] with the latency trace on: the
+    /// worker's thread installs a small record buffer before its event loop
+    /// and writes its dump to `dump` after the loop returns, as
+    /// `begin_worker_process` (`bin/src/worker.rs`) does. Read the dump once
+    /// [`Worker::wait_for_server_stop`] has returned.
+    #[cfg(feature = "latency-trace")]
+    pub fn start_new_worker_traced_owned<S: Into<String>>(
+        name: S,
+        config: ServerConfig,
+        listeners: Listeners,
+        state: ConfigState,
+        dump: std::path::PathBuf,
+    ) -> Self {
+        let worker = Self::spawn_worker(name.into(), config, &listeners, state, None, Some(dump));
+        listeners.close();
+        worker
     }
 
     /// [`Worker::start_new_worker`] with the worker thread's log target and
@@ -193,20 +211,26 @@ impl Worker {
             listeners,
             state,
             Some((log_target.to_owned(), log_spec.to_owned())),
+            None,
         )
     }
 
     /// Shared body of [`Worker::start_new_worker`] and
     /// [`Worker::start_new_worker_with_logging`]. `logging` is `None` for the
     /// historical `setup_default_logging(false, "error", ...)` call and
-    /// `Some((target, spec))` for an explicit override.
+    /// `Some((target, spec))` for an explicit override. `trace_dump` is the
+    /// latency trace's dump file, `None` for an untraced worker; only a build
+    /// with the `latency-trace` feature uses it.
     fn spawn_worker(
         name: String,
         config: ServerConfig,
         listeners: &Listeners,
         state: ConfigState,
         logging: Option<(String, String)>,
+        trace_dump: Option<std::path::PathBuf>,
     ) -> Self {
+        #[cfg(not(feature = "latency-trace"))]
+        let _ = trace_dump;
         let (scm_main_to_worker, scm_worker_to_main) =
             UnixStream::pair().expect("could not create unix stream pair");
         let (cmd_main_to_worker, cmd_worker_to_main) =
@@ -249,6 +273,13 @@ impl Worker {
             if let Err(e) = logging_setup {
                 println!("could not setup logging: {e}");
             }
+            #[cfg(feature = "latency-trace")]
+            if trace_dump.is_some() {
+                sozu::latency::install(
+                    sozu::latency::RecordBuffer::try_with_capacity(1024)
+                        .expect("a small latency-trace buffer"),
+                );
+            }
             let mut server = Server::try_new_from_config(
                 cmd_worker_to_main,
                 thread_scm_worker_to_main,
@@ -258,6 +289,12 @@ impl Worker {
             )
             .expect("could not create sozu worker");
             server.run();
+            // The dump is written while `server` is still alive, as in
+            // `begin_worker_process`.
+            #[cfg(feature = "latency-trace")]
+            if let Some(dump) = &trace_dump {
+                sozu::latency::write_dump(dump).expect("the latency dump is written");
+            }
             println!("{thread_name} STOPPED");
         });
 

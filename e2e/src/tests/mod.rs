@@ -56,6 +56,8 @@ mod header_routing_tests;
 mod health_check_mode_tests;
 mod hsts_tests;
 mod large_response_tests;
+#[cfg(feature = "latency-trace")]
+mod latency_trace_tests;
 mod lb_weight_tests;
 mod listener_reactivation_tests;
 mod listener_update_tests;
@@ -140,7 +142,20 @@ pub fn setup_test<S: Into<String>>(
         attach_reserved_http_listener(&mut listeners, front_address);
     }
     let mut worker = Worker::start_new_worker_owned(name, config, listeners, state);
+    let backends = configure_test_worker(&mut worker, front_address, nb_backends, should_stick);
+    (worker, backends)
+}
 
+/// The configuration [`setup_test`] sends to its worker: an HTTP listener on
+/// `front_address`, "cluster_0", its frontend, and `nb_backends` backends.
+/// Returns the backends' addresses. For a worker [`setup_test`] doesn't start,
+/// such as a traced one.
+pub fn configure_test_worker(
+    worker: &mut Worker,
+    front_address: SocketAddr,
+    nb_backends: usize,
+    should_stick: bool,
+) -> Vec<SocketAddr> {
     worker.send_proxy_request(Request {
         request_type: Some(RequestType::AddHttpListener(
             ListenerBuilder::new_http(front_address.into())
@@ -190,7 +205,7 @@ pub fn setup_test<S: Into<String>>(
     }
 
     worker.read_to_last();
-    (worker, backends)
+    backends
 }
 
 pub fn setup_async_test<S: Into<String>>(

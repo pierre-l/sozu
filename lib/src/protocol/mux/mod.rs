@@ -1186,6 +1186,14 @@ pub struct Context<L: ListenerHandler + L7ListenerHandler> {
     /// of the event loop: no socket edge would come back for work the loop
     /// left unread.
     pub(super) loop_budget_yielded: bool,
+    /// When the latest `Mux::ready` pass started, for the latency trace's
+    /// `RequestDispatch` and `ResponseDispatch` marks (`doc/latency_trace.md`
+    /// §2.1). Set once per pass by the `Mux::ready` wrapper; unset on a worker
+    /// that doesn't record. A read outside `Mux::ready`, such as the shutdown
+    /// drive of `Mux::shutting_down`, sees the previous pass's tick, which
+    /// shows in the analysis as a record out of order (doc §2.3).
+    #[cfg(feature = "latency-trace")]
+    pub(super) latency_dispatch: crate::latency::Tick,
 }
 
 /// Unix milliseconds for the wall clock, saturating to 0 before the epoch.
@@ -1238,6 +1246,8 @@ impl<L: ListenerHandler + L7ListenerHandler> Context<L> {
             loop_limit_bytes_out: None,
             stream_bytes_out: 0,
             loop_budget_yielded: false,
+            #[cfg(feature = "latency-trace")]
+            latency_dispatch: crate::latency::Tick::UNSET,
         }
     }
 
@@ -2390,6 +2400,12 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
         proxy: Rc<RefCell<dyn L7Proxy>>,
         metrics: &mut SessionMetrics,
     ) -> SessionResult {
+        // Latency trace: the dispatch tick of this pass, for the hooks that
+        // mark a request's or a response's dispatch.
+        #[cfg(feature = "latency-trace")]
+        {
+            self.context.latency_dispatch = crate::latency::now();
+        }
         let result = self.ready_inner(session, proxy, metrics);
         self.apply_backend_deltas();
         self.reschedule();
@@ -3413,8 +3429,16 @@ impl<Front: SocketHandler + std::fmt::Debug, L: ListenerHandler + L7ListenerHand
                                 let mut started = 0;
                                 if let Some(ids) = self.context.backend_streams.get(token) {
                                     started = ids.len();
+                                    #[cfg(feature = "latency-trace")]
+                                    let connected = crate::latency::now();
                                     for &stream_id in ids.iter() {
                                         self.context.streams[stream_id].metrics.backend_connected();
+                                        // Latency trace: a fresh dial's streams
+                                        // reach `Connected` here.
+                                        #[cfg(feature = "latency-trace")]
+                                        self.context.streams[stream_id]
+                                            .latency
+                                            .mark(crate::latency::Mark::Connected, connected);
                                     }
                                 }
                                 if started > 0 {

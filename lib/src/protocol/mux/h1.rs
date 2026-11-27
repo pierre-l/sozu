@@ -670,6 +670,31 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
             "socket_read returned more bytes than the buffer could hold"
         );
         context.debug.push(DebugEvent::StreamEvent(0, size));
+        // Latency trace (`doc/latency_trace.md` §2.1): the first read that
+        // brings a request's bytes, or a response's, marks the `epoll_wait`
+        // call that reported them and this pass's dispatch. A read that
+        // returns nothing marks nothing, and the first mark wins, so the later
+        // reads of the same message change nothing.
+        #[cfg(feature = "latency-trace")]
+        if size > 0 {
+            use crate::latency::{Mark, epoll_return, epoll_wait_entry};
+            let (wait, epoll, dispatch) = if self.position.is_server() {
+                (
+                    Mark::RequestWaitEntry,
+                    Mark::RequestEpoll,
+                    Mark::RequestDispatch,
+                )
+            } else {
+                (
+                    Mark::ResponseWaitEntry,
+                    Mark::ResponseEpoll,
+                    Mark::ResponseDispatch,
+                )
+            };
+            parts.latency.mark(wait, epoll_wait_entry());
+            parts.latency.mark(epoll, epoll_return());
+            parts.latency.mark(dispatch, context.latency_dispatch);
+        }
         if size > 0 && self.position.is_client() {
             // The upstream answered, so this attempt is past the replay
             // boundary (`Stream::can_replay_on_fresh_upstream`) whatever the
@@ -903,6 +928,13 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                 // `SessionMetrics::backend_stop` also anchors on. A 101 has no
                 // successor and correctly keeps its own instant.
                 parts.metrics.backend_headers_received();
+                // Latency trace: the response headers are parsed. The first
+                // mark wins, so a bodiless interim response (a 103) marks
+                // this instead of the final response (doc §2.3).
+                #[cfg(feature = "latency-trace")]
+                parts
+                    .latency
+                    .mark(crate::latency::Mark::ResponseHeaders, crate::latency::now());
             }
             // A request already answered is never linked. `Mux::timeout_inner`
             // (`lib/src/protocol/mux/mod.rs`) answers 408 on an `Idle` stream
@@ -952,6 +984,12 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                 incr!(names::http::REQUESTS);
                 gauge_add!(names::http::ACTIVE_REQUESTS, 1);
                 parts.metrics.service_start();
+                // Latency trace: the request headers are parsed and the
+                // request is accepted.
+                #[cfg(feature = "latency-trace")]
+                parts
+                    .latency
+                    .mark(crate::latency::Mark::RequestHeaders, crate::latency::now());
                 // Set request_counted after the last use of `parts` to satisfy the borrow checker
                 stream.request_counted = true;
                 stream.state = StreamState::Link;
@@ -1237,7 +1275,15 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
         }
         if kawa.is_terminated() && kawa.is_completed() {
             match self.position {
-                Position::Client(..) => self.readiness.interest.insert(Ready::READABLE),
+                Position::Client(..) => {
+                    // Latency trace: the request is fully written to the
+                    // backend socket.
+                    #[cfg(feature = "latency-trace")]
+                    stream
+                        .latency
+                        .mark(crate::latency::Mark::RequestSent, crate::latency::now());
+                    self.readiness.interest.insert(Ready::READABLE)
+                }
                 Position::Server => {
                     if stream.context.closing {
                         return self.defer_close_for_tls_flush("closing-context");
@@ -1363,6 +1409,13 @@ impl<Front: SocketHandler> ConnectionH1<Front> {
                     }
                     incr!(names::http::E2E_HTTP11);
                     stream.metrics.backend_stop();
+                    // Latency trace: the final response's last byte is written,
+                    // past the 101 and interim arms above, just before the
+                    // access log writes the record.
+                    #[cfg(feature = "latency-trace")]
+                    stream
+                        .latency
+                        .mark(crate::latency::Mark::ResponseSent, crate::latency::now());
                     let client_rtt = self.rtt();
                     let server_rtt = stream.linked_token().and_then(|t| endpoint.peer_rtt(t));
                     for event in stream

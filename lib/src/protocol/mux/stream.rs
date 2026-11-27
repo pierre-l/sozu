@@ -295,6 +295,11 @@ pub struct Stream {
     /// request; the inner `RefCell` is the registry's own, not a mutation
     /// point for the mux — nothing under `mux/` ever takes it mutably.
     pub answers: Rc<RefCell<HttpAnswers>>,
+    /// The latency trace's marks for the request this slot holds
+    /// (`doc/latency_trace.md` §2.1). Written out and reset by
+    /// `latency::record` in [`Self::generate_access_log`].
+    #[cfg(feature = "latency-trace")]
+    pub latency: crate::latency::RequestTrace,
 }
 
 struct KawaSummary<'a>(&'a GenericHttpStream);
@@ -367,6 +372,9 @@ pub struct StreamParts<'a> {
     /// [`Stream::front_bound_to_backend`], set by the H2 write path when a
     /// backend connection encodes the request.
     pub front_bound_to_backend: &'a mut bool,
+    /// The stream's latency-trace marks, the same for both positions.
+    #[cfg(feature = "latency-trace")]
+    pub latency: &'a mut crate::latency::RequestTrace,
 }
 
 impl Stream {
@@ -403,6 +411,8 @@ impl Stream {
             context,
             metrics: SessionMetrics::new(None),
             answers,
+            #[cfg(feature = "latency-trace")]
+            latency: crate::latency::RequestTrace::default(),
         };
         // Post: a freshly checked-out stream is a clean, closed slot — no
         // request has been counted yet (so `generate_access_log` won't
@@ -530,6 +540,8 @@ impl Stream {
                 metrics: &mut self.metrics,
                 retry_buffer: &mut self.retry_buffer,
                 front_bound_to_backend: &mut self.front_bound_to_backend,
+                #[cfg(feature = "latency-trace")]
+                latency: &mut self.latency,
             },
             Position::Server => StreamParts {
                 window: &mut self.front_window,
@@ -541,6 +553,8 @@ impl Stream {
                 metrics: &mut self.metrics,
                 retry_buffer: &mut self.retry_buffer,
                 front_bound_to_backend: &mut self.front_bound_to_backend,
+                #[cfg(feature = "latency-trace")]
+                latency: &mut self.latency,
             },
         }
     }
@@ -747,6 +761,12 @@ impl Stream {
     where
         L: ListenerHandler + L7ListenerHandler,
     {
+        // Latency trace (`doc/latency_trace.md` §2.1): every way a request
+        // ends reaches this call, so the record is written here, and the trace
+        // reset in the same call for the next request in this slot. A stream
+        // that was never traced writes nothing.
+        #[cfg(feature = "latency-trace")]
+        crate::latency::record(&mut self.latency, self.context.session_id, self.context.id);
         let mut events: [Option<MetricEvent>; 2] = [None, None];
         let context = &self.context;
         let metric_incarnation = self.context.cluster_metrics_incarnation();

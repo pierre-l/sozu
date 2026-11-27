@@ -1,8 +1,8 @@
 # Latency trace: a per-stage breakdown of request latency
 
 **Status:** in progress. T1 (the core module, `lib/src/latency/`), T2 (the
-worker-loop accounting) and T3 (the switch and the dump) are implemented; no
-request hook exists yet.
+worker-loop accounting), T3 (the switch and the dump) and T4 (the H1 request
+hooks) are implemented; next is T5, the benchmark side.
 Written 2026-11-26, revised after six independent reviews, and simplified on
 2026-11-27 (§10). It lives on the `pierre-l/sozu` fork; whether to propose it
 upstream will be decided once it is complete.
@@ -177,11 +177,22 @@ twelve marks are set, and **regular** if they are in order, equal values
 allowed. The analysis keeps the complete, regular records and counts the
 rest. Incomplete records come from:
 
-- a request that aborted after its first bytes, timed out, or was answered by
-  Sōzu itself (400, 404, 503, …), which misses its later marks;
+- a request that aborted after its first bytes or timed out, which misses its
+  later marks;
+- a request Sōzu answered itself (400, 404, 408, 503, …), which misses the
+  marks between the stage it stopped at and `ResponseSent`. Its default answer
+  completes through the same arm of `ConnectionH1::writable` as a backend's
+  response, so it does get `ResponseSent`. A 408 to a kept-alive client that
+  sent nothing (`Mux::timeout_inner`) writes a record whose only mark is
+  `ResponseSent`;
 - a pipelined request: the keep-alive recycle branch of `ConnectionH1::writable`
-  parses it from the leftover front buffer, with no read of its own, so it has
-  no `RequestWaitEntry`, `RequestEpoll` or `RequestDispatch`;
+  parses it from the leftover front buffer, with no read of its own, and goes
+  straight to linking, so it has none of the first four marks (the three of
+  its read, and `RequestHeaders`);
+- a read driven by the shutdown of `Mux::shutting_down`
+  (`Mux::drive_frontend_shutdown_io`), which runs outside `Mux::ready`: its
+  dispatch tick is the previous pass's or unset, so the record comes out out
+  of order or incomplete;
 - a `100 Continue` exchange with a request body: the response starts before
   the request is sent, so the order breaks.
 
@@ -205,9 +216,8 @@ Paths the marks can't detect, none of which the benchmark produces:
   failed dial is fine: `Connected` is still unset, so a retried dial lands in
   `connect`, where it belongs.)
 - **A read not prompted by its own `epoll_wait` event** (a resume after buffer
-  pressure or a loop-budget yield, or the shutdown drive of
-  `Mux::shutting_down`): it copies the turn's `epoll_wait` ticks, which belong
-  to another event.
+  pressure or a loop-budget yield): it copies the turn's `epoll_wait` ticks,
+  which belong to another event.
 
 ### 2.4 Kernel timestamps (T6)
 
@@ -518,29 +528,51 @@ the fork. The fork has no CI runs (its workflows target the upstream
   after it returns (§4). Tests: the settings' parsing and rejections, the dump
   format, and a real TCP worker loop that writes and reads back its dump
   (`tcp::latency_trace_tests`).
-- **T4, HTTP/1.1 hooks**, enough for S1 and S2 (S3 needs the field of §2.2):
-  - the twelve marks of §2.1 at the sites listed there. The request's first
-    three marks go on the first frontend read that returns bytes, not on the
-    existing start check (`stream.metrics.start.is_none()`), which also fires
-    on a wake-up that reads nothing; the response's first three go on the
-    first backend read that returns bytes;
-  - the dispatch tick in `Mux::ready`;
-  - `latency::record` in `Stream::generate_access_log`, which writes the
-    record and resets the trace.
+- **T4, HTTP/1.1 hooks**, enough for S1 and S2 (S3 needs the field of §2.2).
+  Done:
+  - the twelve marks of §2.1 at the sites listed there, each behind
+    `#[cfg(feature = "latency-trace")]`: in `ConnectionH1::readable` and
+    `ConnectionH1::writable` (`lib/src/protocol/mux/h1.rs`), through a
+    `latency` field of `StreamParts`; in `Router::decide_after_gate`
+    (`lib/src/protocol/mux/router.rs`); and in the `BackendStatus::Connecting`
+    arm of `Mux::ready_inner` (`lib/src/protocol/mux/mod.rs`). The request's
+    first three marks go on the first frontend read that returns bytes, not on
+    the existing start check (`stream.metrics.start.is_none()`), which also
+    fires on a wake-up that reads nothing; the response's first three go on
+    the first backend read that returns bytes;
+  - the dispatch tick, `Context::latency_dispatch`, set once at the start of
+    `Mux::ready`;
+  - `Stream::latency`, written out and reset by `latency::record` at the start
+    of `Stream::generate_access_log`.
 
-  End-to-end tests: `sozu-e2e` gets an opt-in `latency-trace` feature that
-  forwards to `sozu-lib`, so `cargo test --workspace` keeps building without
-  it. Run locally: `cargo test -p sozu-e2e --features latency-trace`, plus
-  clippy with the feature on. The tests read the dump and assert lower bounds:
-  - a backend that sleeps 50 ms puts at least 50 ms in the two `upstream`
-    cells together;
-  - a request sent in two segments 30 ms apart puts at least 30 ms in
-    `receive/work` (the multi-pass case of §2.2);
-  - two kept-alive requests on a reused connection each have every mark set
-    and in order, and the second's `RequestEpoll` is not before the first's
-    `ResponseSent`;
-  - a request aborted after its headers writes an incomplete record;
-  - one record per access-log line, matched by request id.
+  End-to-end tests (`e2e/src/tests/latency_trace_tests.rs`): `sozu-e2e` gets
+  an opt-in `latency-trace` feature that forwards to `sozu-lib`, so
+  `cargo test --workspace` keeps building without it, and
+  `Worker::start_new_worker_traced_owned` (`e2e/src/sozu/worker.rs`), whose
+  worker thread installs a buffer and writes its dump after `Server::run`
+  returns. Run locally: `cargo test -p sozu-e2e --features latency-trace`,
+  plus clippy with the feature on. The tests read the dump and assert lower
+  bounds and orderings, never exact durations:
+  - two kept-alive requests on one connection, the second on the backend
+    connection the first opened, each have every mark set and in order, each
+    has its own request id, and the second's `RequestEpoll` is not before the
+    first's `ResponseSent`;
+  - a backend that answers 50 ms after it read the request puts at least
+    50 ms between `Connected` and `ResponseEpoll`. `Connected` is marked
+    before the request is written, so that bound is provable; `RequestSent`
+    is read a little after the write, so a preemption between the two could
+    shave the `upstream` cells alone below 50 ms;
+  - a request head sent in two segments 200 ms apart puts at least 50 ms in
+    `receive/work`, the multi-pass case of §2.2. The test's sleep starts
+    before the worker dispatches the first read, so only part of it is a
+    provable bound, and the 150 ms of slack is for a slow wake-up;
+  - a request forwarded, then left by its client and dropped by its backend,
+    writes an incomplete record: `RequestSent` is set and the response marks
+    are not. (With the backend still open, Sōzu would wait for the response
+    until `back_timeout`.)
+
+  The access log isn't captured in e2e, so "one record per access-log line"
+  is checked as one record per request, each with its own request id.
 - **T5, benchmark plumbing** (branch `bench/http-latency`), before kernel
   timestamps, so T6's own perturbation has a reference:
   - `run.py` runs traced steps separately from the published ones, one step
@@ -784,3 +816,11 @@ Items 1–6 on 2026-11-26.
     the on-demand dump (`RecordBuffer::clear`, `LoopAccounting`'s `Default`) is
     removed; `write_dump` takes the buffer once, and the header's arrays are
     printed with `Debug`; an empty capacity means the default.
+14. T4 landed, on 2026-11-27: the H1 marks, the dispatch tick, the record in
+    `Stream::generate_access_log`, and four e2e tests on a traced worker. The
+    split-head test asserts part of its injected delay, since the rest isn't a
+    provable bound; the slow-backend test measures from `Connected`, which
+    precedes the write; and the abort test drops the backend too, since Sōzu
+    otherwise waits for the response until `back_timeout`. A review then
+    corrected §2.3's account of pipelined requests, of Sōzu's own answers and
+    of the shutdown drive's reads.
