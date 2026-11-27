@@ -3973,6 +3973,79 @@ mod tests {
     }
 }
 
+/// The latency trace's loop accounting (`doc/latency_trace.md` §2.5), run
+/// for real: a TCP worker with a record buffer installed accepts a few
+/// connections and is soft-stopped. Only what must hold whatever the timing
+/// is asserted.
+#[cfg(all(test, feature = "latency-trace"))]
+mod latency_trace_tests {
+    use std::{net::TcpStream, thread, time::Instant};
+
+    use sozu_command::{
+        channel::Channel,
+        config::ListenerBuilder,
+        proto::command::{SocketAddress, SoftStop, WorkerRequest, request::RequestType},
+    };
+
+    use super::testing::start_tcp_worker;
+    use crate::{
+        latency::{self, Activity, RecordBuffer, Tick},
+        testing::provide_port,
+    };
+
+    #[test]
+    fn a_real_worker_loop_splits_its_wall_time() {
+        let port = provide_port();
+        let config = ListenerBuilder::new_tcp(SocketAddress::new_v4(127, 0, 0, 1, port))
+            .to_tcp(None)
+            .expect("a TCP listener config");
+        let (mut command, channel) = Channel::generate(1000, 10000).expect("a command channel");
+        command.blocking().expect("a blocking command channel");
+
+        let worker = thread::spawn(move || {
+            latency::install(RecordBuffer::try_with_capacity(16).expect("a small buffer"));
+            let started = latency::now();
+            start_tcp_worker(config, 16, 16384, channel).expect("the worker runs");
+            let wall = latency::now().as_nanos() - started.as_nanos();
+            let accounting = latency::with_loop_accounting(std::mem::take);
+            let epoll_wait = (latency::epoll_wait_entry(), latency::epoll_return());
+            let _ = latency::uninstall();
+            (wall, accounting, epoll_wait)
+        });
+
+        // A few connections give the loop events to dispatch; with no
+        // frontend routed, the worker accepts and closes them.
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let mut connected = 0;
+        while connected < 3 && Instant::now() < deadline {
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                connected += 1;
+            } else {
+                thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        assert_eq!(connected, 3, "the worker accepts connections");
+        command
+            .write_message(&WorkerRequest {
+                id: "LATENCY-SOFTSTOP".to_owned(),
+                content: RequestType::SoftStop(SoftStop {}).into(),
+            })
+            .expect("the soft stop is sent");
+
+        let (wall, accounting, (entry, returned)) = worker.join().expect("the worker thread");
+        let attributed: u64 = Activity::ALL.iter().map(|&a| accounting.total(a)).sum();
+        for activity in Activity::ALL {
+            assert!(accounting.total(activity) > 0, "{activity:?} was measured");
+        }
+        assert!(
+            attributed <= wall,
+            "{attributed} ns attributed within {wall} ns"
+        );
+        assert!(accounting.turns() >= 1);
+        assert!(entry.is_set() && entry <= returned && returned != Tick::UNSET);
+    }
+}
+
 /// Unit coverage for the SNI-preread routing shell added for
 /// sozu-proxy/sozu#1279: the route-table mutations (`add_tcp_front` /
 /// `remove_tcp_front`), the `AlpnMatcher` mapping, the effective preread

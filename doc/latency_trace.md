@@ -1,9 +1,10 @@
 # Latency trace: a per-stage breakdown of request latency
 
 **Status:** in progress. T1, the core module (`lib/src/latency/`), and T2,
-the worker-loop accounting, are implemented; no request hook exists yet. Written 2026-11-26, revised after five
-independent reviews, and simplified on 2026-11-27 (§10). It lives on the `pierre-l/sozu`
-fork; whether to propose it upstream will be decided once it is complete.
+the worker-loop accounting, are implemented; no request hook exists yet.
+Written 2026-11-26, revised after six independent reviews, and simplified on
+2026-11-27 (§10). It lives on the `pierre-l/sozu` fork; whether to propose it
+upstream will be decided once it is complete.
 
 This document is the design for a `latency-trace` build feature. The feature
 records, for each request, when it reached each of a fixed list of points
@@ -97,8 +98,9 @@ it. It only says whether the worker was asleep when the request arrived
 **Where the ticks come from.**
 
 - The event loop records each `epoll_wait` call's entry and return
-  (`latency::record_epoll_wait`, called by `Server::run` from T2, at clock
-  reads it already makes). This state is thread-local because a worker is one
+  (`latency::record_epoll_wait`, called by `Server::run` from T2: the return
+  reuses the `Instant` the loop already reads, the entry is one new clock
+  read). This state is thread-local because a worker is one
   thread and `ProxySession::ready` carries no tick. E2E workers are threads of
   one process, so each has its own.
 - The session's `Mux::ready` wrapper reads the clock once when it is
@@ -230,21 +232,36 @@ goes to the activity the loop was in:
 
 | Activity | Covers | Entered |
 |---|---|---|
-| `Idle` | blocked in `epoll_wait` | just before `epoll_wait` |
+| `Idle` | blocked in `epoll_wait`, including the call's own CPU | just before `epoll_wait` |
 | `Dispatch` | the turn's events: sessions' passes, timers, resumed yields, remaining readiness, the command channel, the health checkers | at the `epoll_wait` return |
 | `Other` | the accept queue, the zombie check, health polls; then, after the metrics, shutdown and closing sessions and the loop's own bookkeeping | after `Server::handle_remaining_readiness`, and again after the metrics send |
-| `Metrics` | the dozen-odd `gauge!` updates and the metrics send of each turn, a per-turn fixed cost that is a prime suspect for Sōzu's CPU per request at low rates | before the gauges |
+| `Metrics` | the dozen-odd `gauge!` updates and the metrics send of each turn, a per-turn fixed cost that is a prime suspect for Sōzu's CPU per request at low rates. Three of the loop's per-turn metric calls fall outside it (`epoll_time` in `Dispatch`, `event_loop_time` and the accept-queue gauge in `Other`), so its share is a lower bound | before the gauges |
 
 The two `epoll_wait` points also feed `latency::record_epoll_wait`, for the
 request marks. The return reuses the `Instant` the loop already reads after
 `epoll_wait` (`latency::tick_of`), so the accounting costs four clock reads
 per turn.
 
-Each activity keeps cumulative nanoseconds, the turns are counted, and each
-turn's non-idle time (from the `epoll_wait` return to the next `epoll_wait`)
-goes into one of 64 power-of-two buckets. The dump also reads the thread's CPU
-time (`CLOCK_THREAD_CPUTIME_ID`): wall time outside `Idle` is not CPU time, and
-the difference shows preemption.
+Each activity keeps cumulative nanoseconds, and each turn's non-idle time
+(from the `epoll_wait` return to the next `epoll_wait`) goes into one of 64
+power-of-two buckets: bucket `i` holds `[2^i, 2^(i+1))` nanoseconds, and
+bucket 0 also holds 0. The buckets' sum is the number of turns.
+
+The dump also reads the thread's CPU time (`CLOCK_THREAD_CPUTIME_ID`). It
+doesn't isolate preemption: `Idle` is wall time, and the `epoll_wait` call's
+own CPU (entering and leaving the syscall, the scan for ready events) is in
+it. So the non-idle time per request comes out below the 34–38 µs of CPU per
+request, by about the cost of the calls, and the thread's CPU minus the
+non-idle time is "CPU spent inside `epoll_wait` minus preemption". If
+preemption matters, the dump can add the thread's involuntary context
+switches (`ru_nivcsw` from `getrusage(RUSAGE_THREAD)`), which show it
+directly.
+
+**The totals can't be cut offline.** Records drop the warm-up by their
+`RequestEpoll`; the loop accounting is one set of totals for everything since
+the previous dump, the 10 s warm-up, the time between steps and idle turns
+included. A per-request split divides by all the records of the same dump, not
+by the ones kept after the warm-up cut.
 
 This explains the `busy` cells (what the worker did while a ready request
 waited) and splits the 34–38 µs of CPU per request. Access-log rendering has
@@ -297,7 +314,8 @@ Both need a diagnostic configuration: the benchmark's HAProxy config has no
   in the same call, so a kept-alive request starts from an empty trace.
 - **No stray durations:** `Tick` is a newtype holding nanoseconds since the
   process's first clock read, read from `Instant` (§7 for the TSC).
-  `latency::now` and the turn state are the only ways to get one, and there is
+  `latency::now`, `latency::tick_of` (for an `Instant` the loop already read)
+  and the turn state are the only ways to get one, and there is
   no subtraction at run time at all. Zero means "unset": `latency::now`
   returns zero on a worker without an installed buffer, so a mark written
   there is ignored.
@@ -371,7 +389,7 @@ line. The benchmark runs without access logs, so there the session id and the
 - The file is `latency-<pid>-<worker id>-<sequence>.bin`, written under a
   temporary name and renamed, so several dumps from one proxy start never
   overwrite each other. Its header holds a format version, the mark names, the
-  mark names, the record and drop counts, the loop accounting, the fault and
+  record and drop counts, the loop accounting, the fault and
   CPU-time readings, and one (tick, wall-clock) pair.
 - **The benchmark dumps only at the end of a step.** A step is one 70 s oha
   run whose first 10 s are discarded, so a "clear after warm-up" would fire
@@ -470,7 +488,15 @@ the fork. The fork has no CI runs (its workflows target the upstream
 - **T3, switch and dump**: the environment variables, read at worker start;
   the record buffer installed there (`latency::install`, with the capacity
   capped below what the host can hold, since overcommit would otherwise accept
-  it); `sozu metrics clear`; the shutdown dump; the file format (§4).
+  it); `sozu metrics clear`; the shutdown dump; the file format (§4). Two
+  rules keep the loop accounting honest:
+  - the buffer is installed at worker start and never uninstalled before the
+    worker exits; the dump reaches it through `latency::with_buffer`. An
+    uninstall and reinstall would charge the whole gap to the activity the loop
+    was in;
+  - the dump writes the file first, then takes the loop accounting with
+    `with_loop_accounting(std::mem::take)` and reads the thread's CPU time, so
+    the write and the rest of that turn count in neither window.
 - **T4, HTTP/1.1 hooks**, enough for S1 and S2 (S3 needs the field of §2.2):
   - the twelve marks of §2.1 at the sites listed there. The request's first
     three marks go on the first frontend read that returns bytes, not on the
@@ -509,6 +535,8 @@ the fork. The fork has no CI runs (its workflows target the upstream
     - `forward` has one mode, which shows each response was written in one
       pass (§2.2);
     - the minor-fault count stays flat, and nothing is dropped;
+    - the loop totals are divided by all the records of their dump, since
+      they can't be cut by the warm-up (§2.5);
     - on means, `mean(client latency through Sōzu) − mean(baseline client
       latency)` against `mean(total − upstream/running − upstream/sleeping)`,
       with the residual reported as what the trace can't see;
@@ -705,3 +733,9 @@ Items 1–6 on 2026-11-26.
     (`Idle`, `Dispatch`, `Other`, `Metrics`) entered at five points per turn
     for four clock reads; the `AccessLog` activity is left out, since the
     benchmark doesn't log requests.
+11. After a review of T2, on 2026-11-27: the loop accounting is taken, not
+    cleared, by the dump, and T3 never uninstalls the buffer mid-run, so no
+    interval is charged to the wrong window; §2.5 corrects what the thread's
+    CPU time shows and notes that the totals can't be cut offline; the bucket
+    index is `ilog2`, `turns` is the buckets' sum, and a test runs a real TCP
+    worker loop with recording on.

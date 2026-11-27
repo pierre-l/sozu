@@ -1,10 +1,11 @@
 //! Per-request latency trace, behind the `latency-trace` feature.
 //!
-//! The design is `doc/latency_trace.md`; this module is its milestone T1. A
-//! request records the time it reached each [`Mark`], and nothing else
+//! The design is `doc/latency_trace.md`; this module is its milestones T1 and
+//! T2. A request records the time it reached each [`Mark`], and nothing else
 //! happens at run time. The offline analysis turns the differences between
 //! consecutive marks into the breakdown's cells, which add up to the request's
-//! total by construction.
+//! total by construction. The worker loop's wall time is split separately, by
+//! [`LoopAccounting`].
 //!
 //! A worker records once [`install`] has given it a [`RecordBuffer`]. Until
 //! then [`now`] returns the unset tick without reading the clock, and a mark
@@ -95,7 +96,9 @@ pub fn now() -> Tick {
 
 /// The tick of an `Instant` already read, without reading the clock again,
 /// or [`Tick::UNSET`] when this worker doesn't record. The event loop uses it
-/// for the `epoll_wait` return it already reads.
+/// for the `epoll_wait` return it already reads. An `Instant` older than the
+/// process's first clock read maps to tick 1; the loop's `now()` before
+/// `epoll_wait` always reads first, so that never happens there.
 pub fn tick_of(instant: Instant) -> Tick {
     if !is_enabled() {
         return Tick::UNSET;
@@ -126,8 +129,8 @@ pub fn epoll_return() -> Tick {
 }
 
 /// A point in time, in nanoseconds since the process's first clock read.
-/// [`Tick::UNSET`] (zero) means "not reached". Only [`now`] makes one outside
-/// tests.
+/// [`Tick::UNSET`] (zero) means "not reached". Only [`now`] and [`tick_of`]
+/// make one outside tests.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Tick(u64);
 
