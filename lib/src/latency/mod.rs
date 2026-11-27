@@ -1,239 +1,184 @@
 //! Per-request latency trace, behind the `latency-trace` feature.
 //!
-//! The design is `doc/latency_trace.md`; this module is its milestone T1. It
-//! holds the cursor that splits one request's time inside a worker into
-//! (phase, kind) cells that add up exactly to the request's total, the pass
-//! token every transition takes, the per-worker turn state the event loop
-//! feeds, and the fixed-size record buffer finished traces are appended to.
-//! No protocol code calls it yet: the hooks arrive in milestone T4.
+//! The design is `doc/latency_trace.md`; this module is its milestone T1. A
+//! request records the time it reached each [`Mark`], and nothing else
+//! happens at run time. The offline analysis turns the differences between
+//! consecutive marks into the breakdown's cells, which add up to the request's
+//! total by construction.
 //!
-//! The whole module is compiled only with the feature, so a hook site outside
-//! it carries its own `#[cfg(feature = "latency-trace")]`.
-//!
-//! A worker built with the feature traces only after [`set_enabled`]: until
-//! then every pass is disabled and every hook returns at once.
+//! A worker records nothing until [`set_enabled`] is called: until then
+//! [`now`] returns the unset tick without reading the clock, and a mark given
+//! the unset tick is ignored.
 
-mod clock;
+use std::{cell::Cell, sync::OnceLock, time::Instant};
+
 mod record;
-mod trace;
 
-pub use self::{
-    clock::{Pass, PassCounter, Tick, is_enabled, record_epoll_return, set_enabled},
-    record::{RECORD_WORDS, RecordBuffer},
-    trace::{Completed, RequestTrace},
-};
+pub use self::record::{RECORD_WORDS, RecordBuffer, RecordBufferError};
 
-/// Where in a request the time is spent. Declaration order is the request's
-/// order, and a trace's phase only moves forward (`RequestTrace::advance_to`
-/// takes the maximum).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u8)]
-pub enum Phase {
-    /// From the first request byte to the parsed request headers.
-    Receive,
-    /// Routing, authentication, the IP gate and header edits, until a backend
-    /// is chosen.
-    Route,
-    /// Until the backend connection is usable; zero on a reused connection.
-    Connect,
-    /// Until the request is fully written to the backend socket.
-    Send,
-    /// Until the first response byte is read from the backend.
-    Upstream,
-    /// Until the response headers are parsed.
-    ResponseHead,
-    /// Until the last response byte is written to the client socket.
-    Forward,
+/// The instant every tick counts from. Set by the first read.
+static EPOCH: OnceLock<Instant> = OnceLock::new();
+
+thread_local! {
+    /// Whether this worker records; set at worker start (milestone T3).
+    static ENABLED: Cell<bool> = const { Cell::new(false) };
+    /// The latest `epoll_wait` return of this worker's loop. Thread-local
+    /// because a worker is one thread and `ProxySession::ready` carries no
+    /// tick; e2e workers are threads of one process, so each has its own.
+    static EPOLL_RETURN: Cell<Tick> = const { Cell::new(Tick::UNSET) };
 }
 
-impl Phase {
-    pub const COUNT: usize = 7;
-    pub const ALL: [Phase; Phase::COUNT] = [
-        Phase::Receive,
-        Phase::Route,
-        Phase::Connect,
-        Phase::Send,
-        Phase::Upstream,
-        Phase::ResponseHead,
-        Phase::Forward,
-    ];
+/// Turns recording on or off for this worker thread.
+pub fn set_enabled(enabled: bool) {
+    ENABLED.with(|cell| cell.set(enabled));
+}
 
-    pub const fn name(self) -> &'static str {
-        match self {
-            Phase::Receive => "receive",
-            Phase::Route => "route",
-            Phase::Connect => "connect",
-            Phase::Send => "send",
-            Phase::Upstream => "upstream",
-            Phase::ResponseHead => "response_head",
-            Phase::Forward => "forward",
-        }
+/// Whether this worker thread records.
+pub fn is_enabled() -> bool {
+    ENABLED.with(Cell::get)
+}
+
+/// Reads the clock, or returns [`Tick::UNSET`] without reading it when this
+/// worker doesn't record.
+#[inline]
+pub fn now() -> Tick {
+    if !is_enabled() {
+        return Tick::UNSET;
     }
+    let epoch = EPOCH.get_or_init(Instant::now);
+    // Unset is 0, so a real tick is at least 1; `u64` nanoseconds cover 584
+    // years of uptime.
+    Tick((epoch.elapsed().as_nanos() as u64).max(1))
 }
 
-/// Why time passes within a phase.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum Kind {
-    /// Inside a pass of this session.
-    Work,
-    /// The request could progress, but the worker runs something else.
-    Busy,
-    /// The request could progress, but the worker is still waking up. Only
-    /// measurable with kernel receive timestamps (milestone T6), so always
-    /// zero for now.
-    Asleep,
-    /// Waiting on the client.
-    Client,
-    /// Waiting on the backend.
-    Backend,
+/// Records an `epoll_wait` return of this worker's loop, for the hooks that
+/// mark `RequestEpoll` and `ResponseEpoll`.
+pub fn record_epoll_return(tick: Tick) {
+    EPOLL_RETURN.with(|cell| cell.set(tick));
 }
 
-impl Kind {
-    pub const COUNT: usize = 5;
-    pub const ALL: [Kind; Kind::COUNT] = [
-        Kind::Work,
-        Kind::Busy,
-        Kind::Asleep,
-        Kind::Client,
-        Kind::Backend,
-    ];
-
-    pub const fn name(self) -> &'static str {
-        match self {
-            Kind::Work => "work",
-            Kind::Busy => "busy",
-            Kind::Asleep => "asleep",
-            Kind::Client => "client",
-            Kind::Backend => "backend",
-        }
-    }
+/// The latest `epoll_wait` return recorded by this worker's loop.
+pub fn epoll_return() -> Tick {
+    EPOLL_RETURN.with(Cell::get)
 }
 
-/// The side whose event started a pass, decided once per pass by the
-/// session's outer wrapper from the token it serves. A trace's wait before the
-/// pass is charged to that side (`doc/latency_trace.md` §2.4).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Side {
-    Client,
-    Backend,
-}
+/// A point in time, in nanoseconds since the worker's first clock read.
+/// [`Tick::UNSET`] (zero) means "not reached". Only [`now`] makes one outside
+/// tests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Tick(u64);
 
-impl Side {
-    /// The kind a wait on this side is charged to.
-    pub const fn kind(self) -> Kind {
-        match self {
-            Side::Client => Kind::Client,
-            Side::Backend => Kind::Backend,
-        }
-    }
-}
+impl Tick {
+    pub const UNSET: Tick = Tick(0);
 
-/// The path flags a hook may set. `PIPELINED` and `RETRIED` have their own
-/// entry points (`RequestTrace::start_pipelined`, `RequestTrace::note_retry`),
-/// and `CLAMPED` and `SATURATED` are set by the trace itself.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PathFlag {
-    /// A 1xx response came before the final one.
-    Interim,
-    /// The response started while the request body was still uploading.
-    OverlappedBody,
-}
-
-impl PathFlag {
-    pub const fn flags(self) -> Flags {
-        match self {
-            PathFlag::Interim => Flags::INTERIM,
-            PathFlag::OverlappedBody => Flags::OVERLAPPED_BODY,
-        }
-    }
-}
-
-/// The number of (phase, kind) cells in a trace and a record.
-pub const CELLS: usize = Phase::COUNT * Kind::COUNT;
-
-/// The position of a (phase, kind) cell in a trace's cells and in a record.
-/// Phase-major: the five kinds of `Receive` come first.
-pub const fn cell_index(phase: Phase, kind: Kind) -> usize {
-    phase as usize * Kind::COUNT + kind as usize
-}
-
-/// Every cell, in record order (`receive/work`, `receive/busy`, ...). The dump
-/// header (milestone T3) carries their names so the analysis never hard-codes
-/// the layout.
-pub fn cell_names() -> impl Iterator<Item = (Phase, Kind)> {
-    Phase::ALL
-        .into_iter()
-        .flat_map(|phase| Kind::ALL.into_iter().map(move |kind| (phase, kind)))
-}
-
-/// How a request ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum Outcome {
-    /// A complete backend response was delivered.
-    Proxied,
-    /// Sōzu answered itself (400, 404, 408, 503, ...).
-    Answered,
-    /// The client closed or reset before the response was delivered.
-    ClientAborted,
-    /// The backend closed or broke the protocol after the response started.
-    BackendFailed,
-    /// A 101: the trace ends when the 101 is written.
-    Upgraded,
-    /// A soft or hard stop, or an eviction, closed the session mid-request.
-    Shutdown,
-}
-
-/// The flags a record carries alongside its outcome. The first four mark
-/// paths whose time can land in unexpected cells, which the offline analysis
-/// excludes from its main class (`doc/latency_trace.md` §2.5); the last two
-/// say how the cells were computed.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Flags(u16);
-
-impl Flags {
-    pub const NONE: Flags = Flags(0);
-    /// Parsed from bytes pipelined behind the previous request.
-    pub const PIPELINED: Flags = Flags(1 << 0);
-    /// A 1xx response came before the final one.
-    pub const INTERIM: Flags = Flags(1 << 1);
-    /// A connect retry or a replay on a fresh backend happened.
-    pub const RETRIED: Flags = Flags(1 << 2);
-    /// The response started while the request body was still uploading.
-    pub const OVERLAPPED_BODY: Flags = Flags(1 << 3);
-    /// At least one retroactive tick was clamped.
-    pub const CLAMPED: Flags = Flags(1 << 4);
-    /// A cell or `unseen_bound` exceeded a record word (4.29 s) and was
-    /// saturated.
-    pub const SATURATED: Flags = Flags(1 << 5);
-
-    pub const fn bits(self) -> u16 {
+    pub const fn as_nanos(self) -> u64 {
         self.0
     }
 
-    pub const fn contains(self, other: Flags) -> bool {
-        self.0 & other.0 == other.0
+    pub const fn is_set(self) -> bool {
+        self.0 != 0
     }
 
-    pub(in crate::latency) fn insert(&mut self, other: Flags) {
-        self.0 |= other.0;
-    }
-}
-
-impl std::ops::BitOr for Flags {
-    type Output = Flags;
-
-    fn bitor(self, rhs: Flags) -> Flags {
-        Flags(self.0 | rhs.0)
+    #[cfg(test)]
+    const fn from_nanos(nanos: u64) -> Tick {
+        Tick(nanos)
     }
 }
 
-/// Why a record buffer couldn't be allocated.
-#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
-pub enum RecordBufferError {
-    #[error("a buffer of {records} latency-trace records does not fit in memory")]
-    TooLarge { records: usize },
+/// The points a request passes through inside a worker, in the order it
+/// reaches them (`doc/latency_trace.md` §2.1). The record stores them in this
+/// order, and the analysis computes each cell as the difference between two
+/// consecutive marks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum Mark {
+    /// The `epoll_wait` call that reported the request's first bytes returned.
+    RequestEpoll,
+    /// The session was dispatched for that event.
+    RequestDispatch,
+    /// The request headers were parsed.
+    RequestHeaders,
+    /// Routing, authentication, the IP gate and header edits were done.
+    Routed,
+    /// The backend connection was usable.
+    Connected,
+    /// The request was fully written to the backend socket.
+    RequestSent,
+    /// The `epoll_wait` call that reported the first response bytes returned.
+    ResponseEpoll,
+    /// The session was dispatched for that event.
+    ResponseDispatch,
+    /// The response headers were parsed.
+    ResponseHeaders,
+    /// The last response byte was written to the client socket.
+    ResponseSent,
+}
+
+impl Mark {
+    pub const COUNT: usize = 10;
+    pub const ALL: [Mark; Mark::COUNT] = [
+        Mark::RequestEpoll,
+        Mark::RequestDispatch,
+        Mark::RequestHeaders,
+        Mark::Routed,
+        Mark::Connected,
+        Mark::RequestSent,
+        Mark::ResponseEpoll,
+        Mark::ResponseDispatch,
+        Mark::ResponseHeaders,
+        Mark::ResponseSent,
+    ];
+
+    /// The name the dump header lists, so the analysis never hard-codes the
+    /// layout.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Mark::RequestEpoll => "request_epoll",
+            Mark::RequestDispatch => "request_dispatch",
+            Mark::RequestHeaders => "request_headers",
+            Mark::Routed => "routed",
+            Mark::Connected => "connected",
+            Mark::RequestSent => "request_sent",
+            Mark::ResponseEpoll => "response_epoll",
+            Mark::ResponseDispatch => "response_dispatch",
+            Mark::ResponseHeaders => "response_headers",
+            Mark::ResponseSent => "response_sent",
+        }
+    }
+}
+
+/// The marks one request has reached. Lives in the request's `Stream` slot,
+/// and is reset when a new request starts in it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RequestTrace {
+    at: [Tick; Mark::COUNT],
+}
+
+impl RequestTrace {
+    /// Records that the request reached `mark` at `tick`. The first write of
+    /// a mark wins, and an unset tick (from a worker that doesn't record) is
+    /// ignored.
+    pub fn mark(&mut self, mark: Mark, tick: Tick) {
+        let slot = &mut self.at[mark as usize];
+        if tick.is_set() && !slot.is_set() {
+            *slot = tick;
+        }
+        debug_assert!(!tick.is_set() || self.at[mark as usize].is_set());
+    }
+
+    /// When the request reached `mark`, or [`Tick::UNSET`].
+    pub fn at(&self, mark: Mark) -> Tick {
+        self.at[mark as usize]
+    }
+
+    /// Whether the request was traced at all: its first bytes were marked.
+    pub fn is_started(&self) -> bool {
+        self.at(Mark::RequestEpoll).is_set()
+    }
+
+    pub(crate) fn ticks(&self) -> &[Tick; Mark::COUNT] {
+        &self.at
+    }
 }
 
 #[cfg(test)]
@@ -241,27 +186,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cell_index_is_dense_and_follows_cell_names() {
-        let indices: Vec<usize> = cell_names()
-            .map(|(phase, kind)| cell_index(phase, kind))
-            .collect();
-        assert_eq!(indices, (0..CELLS).collect::<Vec<_>>());
-        assert_eq!(cell_index(Phase::Receive, Kind::Work), 0);
-        assert_eq!(cell_index(Phase::Forward, Kind::Backend), CELLS - 1);
-    }
-
-    #[test]
-    fn phase_order_is_the_request_order() {
-        let mut sorted = Phase::ALL;
+    fn marks_are_in_request_order() {
+        let mut sorted = Mark::ALL;
         sorted.sort();
-        assert_eq!(sorted, Phase::ALL);
-        assert!(Phase::Receive < Phase::Forward);
+        assert_eq!(sorted, Mark::ALL);
+        for (index, mark) in Mark::ALL.into_iter().enumerate() {
+            assert_eq!(mark as usize, index);
+        }
     }
 
     #[test]
-    fn path_flags_map_to_their_record_flags() {
-        assert_eq!(PathFlag::Interim.flags(), Flags::INTERIM);
-        assert_eq!(PathFlag::OverlappedBody.flags(), Flags::OVERLAPPED_BODY);
-        assert!(!(Flags::PIPELINED | Flags::INTERIM).contains(Flags::CLAMPED));
+    fn the_first_write_of_a_mark_wins() {
+        let mut trace = RequestTrace::default();
+        trace.mark(Mark::Routed, Tick::from_nanos(10));
+        trace.mark(Mark::Routed, Tick::from_nanos(20));
+        assert_eq!(trace.at(Mark::Routed), Tick::from_nanos(10));
+    }
+
+    #[test]
+    fn an_unset_tick_is_ignored() {
+        let mut trace = RequestTrace::default();
+        trace.mark(Mark::RequestEpoll, Tick::UNSET);
+        assert!(!trace.is_started());
+        trace.mark(Mark::RequestEpoll, Tick::from_nanos(5));
+        assert!(trace.is_started());
+    }
+
+    #[test]
+    fn a_worker_that_does_not_record_reads_no_clock() {
+        set_enabled(false);
+        assert_eq!(now(), Tick::UNSET);
+        set_enabled(true);
+        let first = now();
+        let second = now();
+        set_enabled(false);
+        assert!(first.is_set() && second >= first);
+    }
+
+    #[test]
+    fn the_epoll_return_is_per_thread() {
+        record_epoll_return(Tick::from_nanos(42));
+        assert_eq!(epoll_return(), Tick::from_nanos(42));
+        let other = std::thread::spawn(epoll_return)
+            .join()
+            .expect("the thread runs");
+        assert_eq!(other, Tick::UNSET);
     }
 }

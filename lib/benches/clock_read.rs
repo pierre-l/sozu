@@ -1,5 +1,5 @@
 //! The cost of one clock read, for the TSC rule of `doc/latency_trace.md` §7:
-//! the latency trace reads the clock about 12 times per request, and moves
+//! the latency trace reads the clock about 8 times per request, and moves
 //! from `Instant` to the TSC only if that is measured to matter.
 //!
 //! `cargo bench -p sozu-lib --features latency-trace --bench clock_read`, on
@@ -13,9 +13,12 @@ fn clock_read(c: &mut Criterion) {
     let mut group = c.benchmark_group("clock_read");
     group.bench_function("instant_now", |b| b.iter(|| black_box(Instant::now())));
     #[cfg(feature = "latency-trace")]
-    group.bench_function("tick_now", |b| {
-        b.iter(|| black_box(sozu_lib::latency::Tick::now()))
-    });
+    {
+        sozu_lib::latency::set_enabled(true);
+        group.bench_function("latency_now", |b| {
+            b.iter(|| black_box(sozu_lib::latency::now()))
+        });
+    }
     #[cfg(target_arch = "x86_64")]
     group.bench_function("rdtsc", |b| {
         b.iter(|| {
