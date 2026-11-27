@@ -55,11 +55,8 @@ const _: () = {
     }
 };
 
-/// Where the worker loop's wall time went. One per worker thread.
-///
-/// It is never cleared in place: the dump takes it and leaves a fresh one
-/// (`with_loop_accounting(std::mem::take)`), so the interval the dump runs in,
-/// and the rest of that turn, count nowhere rather than in the next window.
+/// Where the worker loop's wall time went. One per worker thread, for the
+/// whole run: the dump, written once when the worker exits, copies it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoopAccounting {
     /// The activity the loop is in, and since when; `None` before the first
@@ -75,15 +72,8 @@ pub struct LoopAccounting {
     busy_buckets: [u64; 64],
 }
 
-impl Default for LoopAccounting {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl LoopAccounting {
-    // A `const fn`, not `Default`: `Default` stops at 32-element arrays, and
-    // the thread-local is `const`-initialised.
+    // A `const fn`, so the thread-local is `const`-initialised.
     const fn new() -> Self {
         LoopAccounting {
             current: None,
@@ -146,8 +136,7 @@ pub fn enter_activity(activity: Activity, tick: Tick) {
     }
 }
 
-/// Runs `f` on this worker's loop accounting. The dump (milestone T3) takes
-/// it with `with_loop_accounting(std::mem::take)`.
+/// Runs `f` on this worker's loop accounting; the dump reads it through this.
 pub fn with_loop_accounting<R>(f: impl FnOnce(&mut LoopAccounting) -> R) -> R {
     LOOP.with_borrow_mut(f)
 }
@@ -162,7 +151,7 @@ mod tests {
 
     #[test]
     fn each_interval_goes_to_the_activity_the_loop_was_in() {
-        let mut accounting = LoopAccounting::default();
+        let mut accounting = LoopAccounting::new();
         // Turn 1: idle 100, dispatch 30, other 5, metrics 10, other 2.
         accounting.enter(Activity::Idle, t(1_000));
         accounting.enter(Activity::Dispatch, t(1_100));
@@ -188,7 +177,7 @@ mod tests {
     /// a `Dispatch`: no turn is counted, and the time stays `Idle`.
     #[test]
     fn idle_after_idle_counts_no_turn() {
-        let mut accounting = LoopAccounting::default();
+        let mut accounting = LoopAccounting::new();
         accounting.enter(Activity::Idle, t(10));
         accounting.enter(Activity::Idle, t(25));
         accounting.enter(Activity::Idle, t(40));
@@ -198,32 +187,21 @@ mod tests {
 
     #[test]
     fn a_turn_longer_than_any_bucket_lands_in_the_last() {
-        let mut accounting = LoopAccounting::default();
+        let mut accounting = LoopAccounting::new();
         accounting.enter(Activity::Dispatch, t(1));
         accounting.enter(Activity::Idle, t(u64::MAX));
         assert_eq!(accounting.busy_buckets()[63], 1);
     }
 
-    /// The thread-local path `Server::run` uses: unset ticks are ignored, and
-    /// taking the accounting leaves a fresh one, so the interval the take
-    /// runs in counts nowhere.
+    /// The thread-local path `Server::run` uses: unset ticks are ignored, set
+    /// ones are accounted.
     #[test]
-    fn the_thread_local_ignores_unset_ticks_and_restarts_when_taken() {
+    fn the_thread_local_ignores_unset_ticks() {
         enter_activity(Activity::Idle, Tick::UNSET);
         assert_eq!(with_loop_accounting(|a| a.clone()), LoopAccounting::new());
 
         enter_activity(Activity::Idle, t(100));
         enter_activity(Activity::Dispatch, t(150));
-        let taken = with_loop_accounting(std::mem::take);
-        assert_eq!(taken.total(Activity::Idle), 50);
-
-        enter_activity(Activity::Idle, t(900));
-        let after = with_loop_accounting(|a| a.clone());
-        assert_eq!(
-            after.total(Activity::Dispatch),
-            0,
-            "the take's interval counts nowhere"
-        );
-        assert_eq!(after.turns(), 0, "the turn the take ran in counts nowhere");
+        assert_eq!(with_loop_accounting(|a| a.total(Activity::Idle)), 50);
     }
 }

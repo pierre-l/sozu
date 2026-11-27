@@ -54,6 +54,10 @@ fn main() {
         // polish crates were linked in (it materially changes the binary
         // size and dep graph).
         ("TUI", "tui"),
+        // `latency-trace` records per-request marks for diagnostic benchmark
+        // runs (`doc/latency_trace.md`). Surfaced so a run's metadata tells a
+        // traced binary from an untraced one.
+        ("LATENCY_TRACE", "latency-trace"),
     ];
 
     // Crypto-provider features follow the runtime precedence chain

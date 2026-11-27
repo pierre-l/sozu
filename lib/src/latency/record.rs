@@ -120,13 +120,6 @@ impl RecordBuffer {
         }
         Ok(())
     }
-
-    /// Forgets every record and the drop count; the memory stays allocated
-    /// and faulted in.
-    pub fn clear(&mut self) {
-        self.len = 0;
-        self.dropped = 0;
-    }
 }
 
 #[cfg(test)]
@@ -210,13 +203,7 @@ mod tests {
         }
         assert_eq!((buffer.len(), buffer.dropped()), (2, 2));
         assert_eq!(words(&buffer).len(), 2 * RECORD_WORDS);
-
-        buffer.clear();
-        assert_eq!(
-            (buffer.len(), buffer.dropped(), buffer.capacity()),
-            (0, 0, 2)
-        );
-        assert!(buffer.push(&traced(5), ulid, ulid));
+        assert_eq!(buffer.capacity(), 2);
     }
 
     #[test]

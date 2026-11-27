@@ -14,7 +14,6 @@
 
 use std::{
     ffi::OsString,
-    fmt::Write as _,
     fs::{self, File},
     io::{self, BufWriter, Write as _},
     path::{Path, PathBuf},
@@ -62,7 +61,8 @@ pub struct TraceSettings {
 impl TraceSettings {
     /// Builds the settings from the values of `SOZU_LATENCY_TRACE_DIR` and
     /// `SOZU_LATENCY_TRACE_CAPACITY`. No directory (or an empty one) means the
-    /// worker doesn't trace; no capacity means [`DEFAULT_CAPACITY`].
+    /// worker doesn't trace; no capacity (or an empty one) means
+    /// [`DEFAULT_CAPACITY`].
     pub fn parse(
         dir: Option<OsString>,
         capacity: Option<OsString>,
@@ -75,6 +75,9 @@ impl TraceSettings {
         }
         let capacity = match capacity {
             None => DEFAULT_CAPACITY,
+            Some(value) if value.to_str().is_some_and(|text| text.trim().is_empty()) => {
+                DEFAULT_CAPACITY
+            }
             Some(value) => value
                 .to_str()
                 .and_then(|text| text.trim().parse::<usize>().ok())
@@ -102,61 +105,41 @@ impl TraceSettings {
 
 /// Writes this worker's dump to `path`: the header line, then the records. It
 /// is written to `path` with a `.tmp` extension first, then renamed. Call it
-/// after the event loop returns, while the channel to the main process is
-/// still open (the main process kills a worker whose channel closes).
+/// on the worker's thread, which holds the buffer, after the event loop
+/// returns and while the channel to the main process is still open (the main
+/// process kills a worker whose channel closes).
 pub fn write_dump(path: &Path) -> io::Result<()> {
-    let header = with_buffer(|buffer| header_line(buffer))
-        .ok_or_else(|| io::Error::other("no latency-trace buffer is installed"))?;
     let temporary = path.with_extension("tmp");
-    let mut out = BufWriter::with_capacity(1 << 20, File::create(&temporary)?);
-    out.write_all(header.as_bytes())?;
-    with_buffer(|buffer| buffer.write_to(&mut out))
-        .ok_or_else(|| io::Error::other("the latency-trace buffer was removed"))??;
-    out.into_inner().map_err(io::IntoInnerError::into_error)?;
-    fs::rename(&temporary, path)
+    with_buffer(|buffer| {
+        let mut out = BufWriter::with_capacity(1 << 20, File::create(&temporary)?);
+        out.write_all(header_line(buffer).as_bytes())?;
+        buffer.write_to(&mut out)?;
+        out.into_inner().map_err(io::IntoInnerError::into_error)?;
+        fs::rename(&temporary, path)
+    })
+    .ok_or_else(|| io::Error::other("no latency-trace buffer is installed"))?
 }
 
-/// The dump's header, as one JSON line. Every string in it is a fixed
-/// identifier, so nothing needs escaping.
+/// The dump's header, as one JSON line. Its strings are fixed identifiers and
+/// its arrays numbers, so `Debug` formatting already prints them as JSON.
 fn header_line(buffer: &RecordBuffer) -> String {
     let accounting = with_loop_accounting(|accounting| accounting.clone());
+    let loop_ns = Activity::ALL.map(|activity| accounting.total(activity));
     // Adjacent reads, so the analysis can place ticks on the wall clock.
     let tick = now().as_nanos();
     let wall = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos() as u64);
-
-    let names = |names: &mut dyn Iterator<Item = &'static str>| {
-        names
-            .map(|name| format!("\"{name}\""))
-            .collect::<Vec<_>>()
-            .join(",")
-    };
-    let numbers = |numbers: &mut dyn Iterator<Item = u64>| {
-        numbers
-            .map(|number| number.to_string())
-            .collect::<Vec<_>>()
-            .join(",")
-    };
-
-    let mut line = String::new();
-    // Writing to a `String` cannot fail.
-    let _ = writeln!(
-        line,
+    let line = format!(
         "{{\"format\":{FORMAT_VERSION},\"record_words\":{RECORD_WORDS},\
-         \"marks\":[{}],\"records\":{},\"dropped\":{},\
-         \"activities\":[{}],\"loop_ns\":[{}],\"busy_buckets\":[{}],\
-         \"tick_ns\":{tick},\"wall_ns\":{wall}}}",
-        names(&mut Mark::ALL.iter().map(|mark| mark.name())),
+         \"marks\":{:?},\"records\":{},\"dropped\":{},\
+         \"activities\":{:?},\"loop_ns\":{loop_ns:?},\"busy_buckets\":{:?},\
+         \"tick_ns\":{tick},\"wall_ns\":{wall}}}\n",
+        Mark::ALL.map(Mark::name),
         buffer.len(),
         buffer.dropped(),
-        names(&mut Activity::ALL.iter().map(|activity| activity.name())),
-        numbers(
-            &mut Activity::ALL
-                .iter()
-                .map(|&activity| accounting.total(activity))
-        ),
-        numbers(&mut accounting.busy_buckets().iter().copied()),
+        Activity::ALL.map(Activity::name),
+        accounting.busy_buckets(),
     );
     debug_assert!(line.ends_with('\n') && !line[..line.len() - 1].contains('\n'));
     line
@@ -199,7 +182,7 @@ mod tests {
             TraceSettings::parse(Some(missing.into()), None),
             Err(TraceSettingsError::NotADirectory { .. })
         ));
-        for capacity in ["many", "-1", ""] {
+        for capacity in ["many", "-1"] {
             assert!(
                 matches!(
                     TraceSettings::parse(Some(dir.path().into()), some(capacity)),
@@ -217,6 +200,13 @@ mod tests {
                 "{capacity:?}"
             );
         }
+        assert_eq!(
+            TraceSettings::parse(Some(dir.path().into()), some(" "))
+                .unwrap()
+                .map(|settings| settings.capacity),
+            Some(DEFAULT_CAPACITY),
+            "an empty capacity means the default, as an empty directory means off"
+        );
         assert_eq!(
             TraceSettings::parse(Some(dir.path().into()), some(" 12 "))
                 .unwrap()

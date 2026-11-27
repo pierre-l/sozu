@@ -385,8 +385,23 @@ line. The benchmark runs without access logs, so there the session id and the
   channel closing), `latency::write_dump` writes the file while `server`, and
   its channel to the main process, is still alive, next to the log flush. The
   main process exits without waiting for its worker, which writes its dump as
-  an orphan; `run.py` gives it 10 s (`wait_gone`) before a kill. A panic
-  unwinds past the dump, but a run that panics is invalid anyway.
+  an orphan; `run.py` gives it 10 s (`wait_gone`) before a kill. A release
+  build writes a full 3M-record buffer in about 0.2 s; a debug build is about
+  seven times slower, so a debug build with a large buffer can run close to
+  that allowance.
+- The dump is lost when the worker dies with the main process rather than
+  after it: a Ctrl-C in a terminal (SIGINT reaches the whole process group,
+  and workers ignore only SIGTERM), or a main process running as PID 1 of a
+  container, whose exit kills the rest of the namespace. A panic also unwinds
+  past the dump, but a run that panics is invalid anyway. `run.py` sends
+  SIGTERM to the main process only and runs Sōzu outside a container.
+- A bad setting fails the worker's start, but with `worker_automatic_restart`
+  on (its default) the main process restarts the worker in a loop rather than
+  stop. The benchmark's config turns it off, and `run.py`'s `check_worker`
+  then sees no worker.
+- `sozu --version` lists `+latency-trace` in a build with the feature
+  (`bin/build.rs`), so a run's metadata tells a traced binary from an
+  untraced one; an untraced binary ignores `SOZU_LATENCY_TRACE_DIR`.
 - The file is `latency-<pid>.bin`, written under a `.tmp` name and renamed,
   so a dump cut short by a kill shows up as a missing file, never as a
   truncated one. It is one JSON header line (`format`, `record_words`,
@@ -404,8 +419,9 @@ line. The benchmark runs without access logs, so there the session id and the
   too.
 - **CPU, page faults and preemption come from `/proc`, not from the dump.**
   `run.py` already samples the worker's `/proc/<pid>/stat` every second, so
-  it can read the CPU time and the minor-fault count over exactly the
-  measured window, which the dump couldn't. `/proc/<pid>/schedstat` gives the
+  it can read the CPU time and the minor-fault count over its CPU window (from
+  the warm-up's end to one second before the step's end, on its one-second
+  sampling grid), which the dump couldn't. `/proc/<pid>/schedstat` gives the
   on-CPU time and the run-queue wait in nanoseconds, and `/proc/<pid>/status`
   the involuntary context switches, which show preemption directly. All three
   are readable for the hardened worker without root.
@@ -432,7 +448,7 @@ memory; T5 measures it again on this one. It computes:
 Sketch of its report:
 
 ```text
-latency-trace  worker=0  records=1 800 000 (incomplete 0, out of order 0)  window=60.0 s
+latency-trace  pid=12345  records=1 800 000 (incomplete 0, out of order 0)  window=60.0 s
 
 aggregate                p50      p90      p99    p99.9      max
 total                    …
@@ -532,9 +548,10 @@ the fork. The fork has no CI runs (its workflows target the upstream
     run's `latency-<pid>.bin`. The untraced reference runs of the overhead
     comparison also start the proxy once per step, so the comparison doesn't
     mix the feature with the fresh-start effect;
-  - a traced step fails if the worker didn't stop by itself (`run.py`'s
-    `worker_stopped`), if its dump is missing, or if the dump's length doesn't
-    match its `records`;
+  - a traced step fails before it starts if `sozu --version` lacks
+    `+latency-trace`, and after it if the worker didn't stop by itself
+    (`run.py`'s `worker_stopped`), its dump is missing, or the dump's length
+    doesn't match its `records`;
   - `run.py` reads the worker's CPU time, minor faults, run-queue wait and
     involuntary context switches from `/proc` at the measured window's start
     and end (§4);
@@ -657,7 +674,7 @@ half of it. If it is, it goes behind the same `Tick` type:
 - on `cfg(all(target_os = "linux", target_arch = "x86_64"))` only, with
   `Instant` everywhere else and in tests;
 - gated at worker start on CPUID's invariant TSC and the kernel's clock source
-  being `tsc`, re-checked at each dump;
+  being `tsc`, re-checked when the dump is written;
 - hand-rolled: `_rdtsc` is `unsafe` on Rust 1.95, so one `unsafe` block with an
   invariant comment and a test. `quanta` lacks the clock-source check, and
   `minstant` and `fastant` fall back to the wall clock and calibrate before
@@ -760,3 +777,10 @@ Items 1–6 on 2026-11-26.
     rather than on `sozu metrics clear`, after an independent review of the two
     options: one traced step per proxy start, CPU, faults and preemption read by
     `run.py` from `/proc`, and a fixed maximum capacity.
+13. After a review of T3, on 2026-11-27: `sozu --version` lists
+    `latency-trace`; §4 lists the ways a dump is lost (Ctrl-C in a terminal, a
+    main process as PID 1 of a container, a panic) and the restart loop a bad
+    setting causes with `worker_automatic_restart` on; the code left over from
+    the on-demand dump (`RecordBuffer::clear`, `LoopAccounting`'s `Default`) is
+    removed; `write_dump` takes the buffer once, and the header's arrays are
+    printed with `Debug`; an empty capacity means the default.
