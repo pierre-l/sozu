@@ -75,6 +75,8 @@ python3 -I run.py --rate 50000 100000 150000  # one step per rate, in order, on 
 python3 -I run.py --rate 50000 100000 --client oha oha-prealloc --repetitions 3
                                               # at each rate one step per client; the order rotates per repetition
 python3 -I run.py --rate 20000 --dry-run      # only check the machine and print the CPU split
+python3 -I run.py --rate 20000 --proxy baseline sozu --trace --sozu-bin <traced sozu>
+                                              # Sōzu's latency trace, see below
 python3 -I run.py --help                      # --connections, --path, --duration, --warmup, --backend-bin, ...
 python3 -I -m unittest                        # unit tests of run.py and analyze.py
 ```
@@ -249,6 +251,49 @@ Each run writes `results/<UTC time>-<git sha>[-dirty]/` (gitignored):
 | `steps/.../oha.csv.gz` | oha's csv (both oha clients), gzipped, one row per successful request (about 20 MB for 70 s at 20,000 req/s, 200 MB at 200,000); left as `oha.csv` if oha failed or its csv is not oha's |
 | `steps/.../oha.stderr` | the client's stderr |
 
+### Sōzu's latency trace
+
+`--trace` runs Sōzu with its per-request latency trace
+([`doc/latency_trace.md`](https://github.com/pierre-l/sozu/blob/feat/latency-trace-core/doc/latency_trace.md),
+milestone T5), which says where each request's time went inside Sōzu. It
+needs a Sōzu built with the feature, from the `feat/latency-trace-core`
+branch, in a worktree outside this repository (inside it, the worktree
+would make every run's git state `-dirty`):
+
+```bash
+git worktree add ~/sozu-trace feat/latency-trace-core
+(cd ~/sozu-trace && cargo build -p sozu --release --locked --features latency-trace)
+python3 -I run.py --rate 20000 50000 --proxy baseline sozu --trace --sozu-bin ~/sozu-trace/target/release/sozu
+```
+
+Traced runs are diagnostic: the trace's clock reads cost a little latency,
+so their numbers are never published next to the other proxies'. `--trace`
+refuses the other proxies (the baseline is allowed, for the residual below),
+and a binary whose `--version` does not list `+latency-trace`.
+
+- Every step gets its own Sōzu start, in `proxies/r<rep>-sozu-s<NNN>/`
+  (`--restart-per-step`, which `--trace` implies, does the same for an
+  untraced run: the reference of the overhead comparison). The worker gets
+  `SOZU_LATENCY_TRACE_DIR` (that directory) and
+  `SOZU_LATENCY_TRACE_CAPACITY` (the step's rate × duration, plus 10% and
+  10,000 records), and writes `latency-<worker pid>.bin` there when it stops.
+- After the step, its `step.json` gets `trace` (the dump, its records and
+  drops) and a `trace_dump` check, which fails when the worker did not stop
+  by itself, the dump is missing, its header is not format 1, its length
+  does not match its record count, or records were dropped. A traced step
+  outside the smoke test also has a `trace_page_faults` check: the worker's
+  minor faults over the CPU window stay under 1 per 100 requests, since its
+  buffer is faulted in at start. (A smoke step has no warm-up, so its window
+  holds the connections' setup and hundreds of faults of Sōzu's own.)
+- Every step, traced or not, now records the proxy's minor faults, run-queue
+  wait (`/proc/<pid>/schedstat`) and involuntary context switches over the
+  CPU window in `cpu`. The last two are its main thread's only: the whole
+  worker for Sōzu, HAProxy and nginx, not for Traefik's goroutine threads.
+  Each step also records when the client was launched
+  (`client_launched_wall_ns`) and first seen (`client.client_seen_wall_ns`):
+  the analysis counts the step's records from the first and cuts the
+  warm-up from the second.
+
 ## Analysing a run
 
 ```bash
@@ -310,6 +355,12 @@ dropped), and checks that it finds as many as `step.json`'s `rows_window`.
 | `analysis.json` | Whether the run is usable for measurement and why not, notes (an older run format, a failed run), its host, its proxies, every excluded step and why, the chart files, and the definitions above |
 | `charts/rate-p<p>-<path>-c<conns>.svg` | p50, p99 and p99.9 against the target rate, one line per proxy (dashed for a second client), the median of the valid repetitions with min–max bars, a hollow marker when the spread is over 10%; the rates without a valid step are named under the legend |
 | `charts/spectrum-<path>-c<conns>-q<rate>.svg` | Latency against percentile, on a log 1/(1 − p) axis, one line per proxy, at each rate |
+| `trace.csv` | Traced runs only: one row per traced step. The dump's records and drops; the records before oha's launch (the route checks), in the step, incomplete, out of order, and in the window; how many records had a negative `Ti`; the share of records whose `forward` took over 4 times its median; `failed_checks` (below); the means of `total`, `sozu_own` and `waiting_on_peers`; the queueing bound (the share of responses whose `epoll_wait` slept, ≥ 5 µs; the mean `upstream/running + upstream/sleeping` of those, the backend's time plus the worker's wake-up; the same mean of the others; and the others' excess over the first, per request: a lower bound on the queueing in the worker); the client's mean latency, the baseline's at the same load, their difference and its `residual` beyond `sozu_own`, which the trace can't see; the worker loop's activities and turns per request (divided by every record of the dump, warm-up included, since they can't be cut); the worker's minor faults, run-queue wait per request, involuntary switches and CPU |
+| `trace_cells.csv` | Per traced step, every cell of the trace (`receive/busy` … `forward`), the aggregates, and HAProxy's `TR` (the receive cells) and `Tr` (`send` to `response_head/work`): count, mean and p50 … p99.99 and max in µs, under the sample rule above. `haproxy` names HAProxy's timer for a quantity that is one (`Tw` is `route`, `Tc` `connect`, `Td` `forward`, `Ta` the total; naming only, doc/latency_trace.md §2.6) |
+| `trace_bands.csv` | Per traced step, the breakdown by band of `total` (≤ p50, p50–p90, p90–p99, p99–p99.9, > p99.9): count, mean total, each cell's mean (they add up to the mean total) and the cell largest in the most requests |
+| `trace_exemplars.csv` | Per traced step, three records evenly spread over each band, then the ten slowest: their request id (the ULID of Sōzu's access logs), session (its id's low 64 bits), total and cells |
+| `trace_forward.csv` | Per traced step, `forward` in quarter-octave bins: one mode means each response was written in one pass |
+| `charts/trace-<step>.svg` | Per traced step, one bar per band, split into the cells' shares of its mean total (`route`, `connect` and `send`, near zero on a reused connection, share one segment) |
 
 Columns keep their order; latencies are in ms rounded to 0.1 µs, spreads in
 percent, empty cells mean "not available" (the reason is in `withheld`,
@@ -318,6 +369,18 @@ percent, empty cells mean "not available" (the reason is in `withheld`,
 proxy in a fixed colour and marker shape, a hover tooltip on every point,
 and a dark variant that follows the viewer's colour scheme. A second
 analysis replaces the outputs and the charts of the first.
+
+The trace's records are kept when all twelve marks are set and in order,
+and cut to the window by their `request_epoll` on the wall clock, from the
+client's first sighting (within a tenth of a second of oha's start). Its
+`failed_checks` are `irregular_records` (S1 has none), `record_count` (one
+record per oha row exactly: oha's `-w` waits for the requests in flight),
+`negative_ti`, `forward_one_mode` (more than 1% of the records with a
+`forward` over 4 times its median, which a response written in two passes
+gives; S3's large responses always fail it), and `run.py`'s `trace_dump` and
+`trace_page_faults`; a failed check flags the chart but does not stop the
+analysis. A step of 1.5 million records takes about 20 s and 550 MiB to
+analyse.
 
 Older result directories are read too: runs before milestone 5 have no
 `usable_for_measurement`, which is then inferred from the governor (and

@@ -479,7 +479,8 @@ class CpuAccountingTest(unittest.TestCase):
         self.assertEqual(run.cpu_summary(record, 10, 70), {
             "window_s": [10, 69], "client_percent": 200.0, "client_user_percent": 100.0,
             "client_system_percent": 100.0, "backend_percent": None, "proxy_percent": None,
-            "proxy_rss_max_kib": None, "host_cpu_busy_percent": {"4": 99.0},
+            "proxy_rss_max_kib": None, "proxy_minor_faults": None, "proxy_runqueue_wait_ns": None,
+            "proxy_nonvoluntary_switches": None, "host_cpu_busy_percent": {"4": 99.0},
         })
         # The proxy's CPU like the backend's; its largest RSS within the window only.
         record["samples"][0].update(proxy_usec=0, proxy_rss_kib=900)
@@ -487,6 +488,14 @@ class CpuAccountingTest(unittest.TestCase):
         record["samples"].append({"k": 70, "t": 70.0, "proxy_rss_kib": 5000})
         summary = run.cpu_summary(record, 10, 70)
         self.assertEqual((summary["proxy_percent"], summary["proxy_rss_max_kib"]), (50.0, 1200))
+        # Page faults, run-queue wait and preemption: their growth over the window.
+        record["samples"][0].update(proxy_minflt=100, proxy_runqueue_ns=5_000, proxy_nonvoluntary=3)
+        record["samples"][1].update(proxy_minflt=104, proxy_runqueue_ns=9_000, proxy_nonvoluntary=10)
+        summary = run.cpu_summary(record, 10, 70)
+        self.assertEqual(
+            (summary["proxy_minor_faults"], summary["proxy_runqueue_wait_ns"], summary["proxy_nonvoluntary_switches"]),
+            (4, 4_000, 7),
+        )
 
     def test_window_max(self):
         samples = [{"k": 0, "x": 9}, {"k": 1, "x": None}, {"k": 2, "x": 3}, {"k": 3}, {"k": 4, "x": 7}]
@@ -716,7 +725,9 @@ class SampleStepTest(unittest.TestCase):
                 record = run.sample_step(proc, "c", None, 0, 2, time.monotonic() + 0.5)
         self.assertEqual(record["samples"], [{"k": 0, "t": record["samples"][0]["t"], "client_usage_usec": None,
                                              "client_user_usec": None, "client_system_usec": None,
-                                             "backend_usec": None, "proxy_usec": None, "proxy_rss_kib": None}])
+                                             "backend_usec": None, "proxy_usec": None, "proxy_rss_kib": None,
+                                             "proxy_minflt": None, "proxy_runqueue_ns": None,
+                                             "proxy_nonvoluntary": None}])
         self.assertEqual(record["client_cgroup"], str(stat))
 
     def test_read_parsed(self):
@@ -975,6 +986,138 @@ class CommandsTest(unittest.TestCase):
             ["--rate", "1", "--duration", "5", "--warmup", "5"],
             ["--rate", "1", "--warmup", "-1"],
             ["--rate", "1", "--client", "ab"], ["--rate", "1", "--client"], ["--rate", "1", "--repetitions", "0"],
+        )
+        with mock.patch("sys.stderr"):
+            for bad in bads:
+                with self.subTest(argv=bad), self.assertRaises(SystemExit):
+                    run.parse_args(bad)
+
+
+class LatencyTraceTest(unittest.TestCase):
+    """The latency trace's pieces in run.py: the extra /proc reads, the capacity, the dump check, the steps."""
+
+    STAT = "1234 (latency) S 1 1234 1234 0 -1 4194560 17 0 0 0 5 3 0 0 20 0 1 0 100 0 0"
+
+    def test_minor_faults(self):
+        self.assertEqual(run.parse_proc_pid_minflt(self.STAT), 17)
+        # A command name with spaces and parentheses doesn't shift the fields.
+        self.assertEqual(run.parse_proc_pid_minflt(self.STAT.replace("(latency)", "(a ) b)")), 17)
+        self.assertGreater(run.parse_proc_pid_minflt(Path("/proc/self/stat").read_text()), 0)
+        with self.assertRaises(BenchError):
+            run.parse_proc_pid_minflt("1 (x) S")
+
+    def test_runqueue_wait(self):
+        self.assertEqual(run.parse_runqueue_wait("12345 678 9\n"), 678)
+        self.assertGreaterEqual(run.parse_runqueue_wait(Path("/proc/self/schedstat").read_text()), 0)
+        for bad in ("", "1 2", "a b c"):
+            with self.subTest(text=bad), self.assertRaises(BenchError):
+                run.parse_runqueue_wait(bad)
+
+    def test_nonvoluntary_switches(self):
+        status = "voluntary_ctxt_switches:\t5\nnonvoluntary_ctxt_switches:\t12\n"
+        self.assertEqual(run.parse_nonvoluntary_switches(status), 12)
+        self.assertGreaterEqual(run.parse_nonvoluntary_switches(Path("/proc/self/status").read_text()), 0)
+        with self.assertRaises(BenchError):
+            run.parse_nonvoluntary_switches("voluntary_ctxt_switches:\t5\n")
+
+    def test_window_delta(self):
+        samples = [{"k": 10, "x": 3}, {"k": 20, "x": None}, {"k": 30, "x": 10}]
+        self.assertEqual(run.window_delta(samples, "x", 10, 30), 7)
+        self.assertIsNone(run.window_delta(samples, "x", 10, 20))  # unread
+        self.assertIsNone(run.window_delta(samples, "x", 10, 40))  # no sample
+        self.assertIsNone(run.window_delta(samples, "x", 30, 10))
+        self.assertIsNone(run.window_delta(samples, "y", 10, 30))
+
+    def test_capacity(self):
+        # Every request oha may send, with 10% and 10,000 records of margin.
+        self.assertEqual(run.trace_capacity(20_000, 70), 1_550_000)
+        self.assertEqual(run.trace_capacity(100, 5), 10_550)
+        with self.assertRaisesRegex(BenchError, "needs 19260000 records, more than Sōzu's 16000000"):
+            run.trace_capacity(250_000, 70)
+
+    def test_feature(self):
+        self.assertTrue(run.has_trace_feature("+jemallocator +crypto-ring -tui +latency-trace"))
+        self.assertFalse(run.has_trace_feature("+jemallocator +crypto-ring -latency-trace"))
+        self.assertFalse(run.has_trace_feature(None))
+
+    def write_dump(self, directory: Path, records: int, extra: bytes = b"", **header: object) -> Path:
+        fields = {"format": 1, "record_words": 15, "records": records, "dropped": 0, **header}
+        path = directory / "latency-42.bin"
+        path.write_bytes(json.dumps(fields).encode() + b"\n" + bytes(records * 15 * 8) + extra)
+        return path
+
+    def test_a_good_dump_has_no_problem(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.write_dump(Path(tmp), 3)
+            header, offset = run.read_trace_header(path)
+            self.assertEqual((header["records"], offset), (3, len(path.read_bytes()) - 3 * 15 * 8))
+            self.assertEqual(run.check_trace_dump(path, True),
+                             {"path": "latency-42.bin", "records": 3, "dropped": 0, "problems": []})
+
+    def test_dump_problems(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            missing = run.check_trace_dump(directory / "latency-1.bin", False)
+            self.assertEqual(missing["problems"], ["the worker did not stop by itself", "no dump"])
+            cases = {
+                "truncated": (dict(records=3, extra=b""), 2, "bytes, the header announces"),
+                "longer": (dict(records=1, extra=b"x"), 1, "bytes, the header announces"),
+                "dropped": (dict(records=1, dropped=5), 1, "5 records dropped"),
+                "format": (dict(records=1, format=2), 1, "format 2 with 15 words per record"),
+                "words": (dict(records=1, record_words=13), 1, "with 13 words per record"),
+                "count": (dict(records=-1), 0, "bad record count -1"),
+            }
+            for name, (fields, written, message) in cases.items():
+                with self.subTest(case=name):
+                    fields = dict(fields)
+                    extra = fields.pop("extra", b"")
+                    path = self.write_dump(directory, written, extra)
+                    header = {"format": 1, "record_words": 15, "dropped": 0, **fields}
+                    path.write_bytes(json.dumps(header).encode() + b"\n" + bytes(written * 15 * 8) + extra)
+                    problems = run.check_trace_dump(path, True)["problems"]
+                    self.assertTrue(any(message in problem for problem in problems), problems)
+            for garbage in (b"no newline", b"[1, 2]\n", b"not json\n"):
+                with self.subTest(garbage=garbage):
+                    path = directory / "latency-42.bin"
+                    path.write_bytes(garbage)
+                    self.assertEqual(len(run.check_trace_dump(path, True)["problems"]), 1)
+
+    def test_faults_check(self):
+        self.assertTrue(run.trace_faults_check(0, 1_000_000)["passed"])
+        self.assertTrue(run.trace_faults_check(10_000, 1_000_000)["passed"])
+        # A buffer faulting in as it fills: one fault per 34 records.
+        self.assertFalse(run.trace_faults_check(1_000_000 // 34, 1_000_000)["passed"])
+        self.assertFalse(run.trace_faults_check(None, 1_000_000)["passed"])
+
+    def test_one_start_per_step(self):
+        specs = run.plan_steps([1000, 2000], ["oha"], 2, ["baseline", "sozu"], ["/1kib"], 64, 70, 10)
+        self.assertEqual([len(block) for block in run.proxy_blocks(specs, False)], [2, 2, 2, 2])
+        self.assertEqual([len(block) for block in run.proxy_blocks(specs, True)], [1] * 8)
+        # A rate given twice still gets two starts.
+        specs = run.plan_steps([1000, 1000], ["oha"], 1, ["sozu"], ["/1kib"], 64, 70, 10)
+        self.assertEqual([len(block) for block in run.proxy_blocks(specs, True)], [1, 1])
+        self.assertEqual(run.instance_name(2, "sozu", None), "proxies/r2-sozu")
+        self.assertEqual(run.instance_name(2, "sozu", 7), "proxies/r2-sozu-s007")
+
+    def test_attach_trace(self):
+        meta = {"checks": {"client_cpu": {"passed": True}}, "valid": True, "invalid_reasons": []}
+        run.attach_trace(meta, {"path": "latency-9.bin", "records": 5, "dropped": 0, "problems": []},
+                         "proxies/r1-sozu-s001")
+        self.assertEqual(meta["trace"]["dump"], "proxies/r1-sozu-s001/latency-9.bin")
+        self.assertEqual((meta["valid"], meta["checks"]["trace_dump"]["passed"]), (True, True))
+        run.attach_trace(meta, {"path": "latency-9.bin", "problems": ["no dump"]}, "proxies/r1-sozu-s001")
+        self.assertEqual((meta["valid"], meta["invalid_reasons"]), (False, ["trace_dump"]))
+
+    def test_trace_arguments(self):
+        args = run.parse_args(["--rate", "1", "--proxy", "baseline", "sozu", "--sozu-bin", "/s", "--trace"])
+        self.assertEqual((args.trace, args.restart_per_step), (True, True))
+        args = run.parse_args(["--rate", "1", "--proxy", "haproxy", "--restart-per-step"])
+        self.assertEqual((args.trace, args.restart_per_step), (False, True))
+        self.assertFalse(run.parse_args(["--rate", "1"]).restart_per_step)
+        bads = (
+            ["--rate", "1", "--proxy", "sozu", "--trace"],  # no --sozu-bin
+            ["--rate", "1", "--proxy", "baseline", "--sozu-bin", "/s", "--trace"],  # no Sōzu to trace
+            ["--rate", "1", "--proxy", "sozu", "haproxy", "--sozu-bin", "/s", "--trace"],
         )
         with mock.patch("sys.stderr"):
             for bad in bads:
@@ -1378,9 +1521,10 @@ http.server.ThreadingHTTPServer((listen_host, int(listen_port)), Handler).serve_
 # SIGTERM stops the worker, then the main process; in "orphan" mode it kills
 # the main process alone.
 FAKE_SOZU = """\
-import os, signal, subprocess, sys, time, tomllib
+import json, os, signal, subprocess, sys, time, tomllib
 if sys.argv[1:] == ["--version"]:
-    sys.exit(print("sozu 9.9.9 (fake bench/http-latency)\\n+jemallocator +crypto-ring"))
+    features = os.environ.get("FAKE_SOZU_FEATURES", "+jemallocator +crypto-ring")
+    sys.exit(print(f"sozu 9.9.9 (fake bench/http-latency)\\n{features}"))
 assert sys.argv[1:3] == ["start", "--config"], sys.argv
 with open(sys.argv[3], "rb") as f:
     config = tomllib.load(f)
@@ -1395,6 +1539,13 @@ worker = subprocess.Popen([sys.executable, "-I", os.environ["FAKE_FORWARDER"], c
 def stop(*_):
     worker.terminate()
     worker.wait()
+    # A traced worker dumps two empty records when it stops, and says what
+    # capacity it was given.
+    if os.environ.get("SOZU_LATENCY_TRACE_DIR"):
+        header = {"format": 1, "record_words": 15, "records": 2, "dropped": 0,
+                  "capacity": os.environ["SOZU_LATENCY_TRACE_CAPACITY"]}
+        with open(os.path.join(os.environ["SOZU_LATENCY_TRACE_DIR"], f"latency-{worker.pid}.bin"), "wb") as f:
+            f.write(json.dumps(header).encode() + b"\\n" + bytes(2 * 15 * 8))
     sys.exit(0)
 if mode != "orphan":
     signal.signal(signal.SIGTERM, stop)
@@ -2538,6 +2689,41 @@ class MainRunTest(FakeToolsTest):
             if instance["proxy"] in ("haproxy", "nginx", "traefik"):
                 self.assertEqual(identity["image"], {"reference": meta["proxies"][instance["proxy"]]["image"]["run"],
                                                      "id": "sha256:id"})
+
+    def test_traced_steps_each_get_a_sozu_start_and_a_dump(self):
+        os.environ.update(FAKE_DOCKER_RUN_S="1.4", FAKE_SOZU_FEATURES="+jemallocator +latency-trace")
+        # The same rate twice: still two starts, two dumps.
+        run_dir = self.main("20000", "20000", extra=["--duration", "2", "--proxy", "baseline", "sozu",
+                                                     "--sozu-bin", str(self.sozu), "--trace"])  # fmt: skip
+        meta = json.loads((run_dir / "run.json").read_text())
+        self.assertEqual((meta["status"], meta["trace"], meta["restart_per_step"]), ("completed", True, True))
+        self.assertFalse(meta["usable_for_measurement"])
+        self.assertIn("latency trace", meta["not_usable_reasons"][-1])
+        instances = meta["proxy_instances"]
+        self.assertEqual([i["instance"] for i in instances],
+                         [None, None, "proxies/r1-sozu-s003", "proxies/r1-sozu-s004"])
+        for step, instance in zip(meta["steps"], instances):
+            step_meta = json.loads((run_dir / step / "step.json").read_text())
+            self.assertLessEqual(step_meta["client_launched_wall_ns"], step_meta["client"]["client_seen_wall_ns"])
+            if instance["proxy"] == "baseline":
+                self.assertNotIn("trace", step_meta)
+                self.assertFalse(step_meta["traced"])
+                continue
+            dump = f"latency-{instance['worker_pid']}.bin"
+            self.assertTrue(step_meta["traced"])
+            self.assertEqual(step_meta["trace"], {"path": dump, "records": 2, "dropped": 0, "problems": [],
+                                                  "dump": f"{instance['instance']}/{dump}"})  # fmt: skip
+            self.assertTrue(step_meta["checks"]["trace_dump"]["passed"])
+            self.assertIn("trace_page_faults", step_meta["checks"])
+            header = json.loads((run_dir / instance["instance"] / dump).read_bytes().split(b"\n")[0])
+            self.assertEqual(header["capacity"], str(run.trace_capacity(20000, 2)))
+            self.assertEqual(instance["trace_capacity"], run.trace_capacity(20000, 2))
+
+    def test_trace_refuses_a_sozu_without_the_feature(self):
+        with contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(BenchError, "built without the latency-trace feature"):
+            run.main(self.argv(extra=["--proxy", "sozu", "--sozu-bin", str(self.sozu), "--trace"]))
+        self.assertFalse(self.results.exists())
 
     SMOKE = ["--smoke", "--rate", "2", "--duration", "2", "--warmup", "0"]
     # 4 rows of 2 s at 2 req/s, and the client alive past the CPU window's end.
