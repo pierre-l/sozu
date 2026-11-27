@@ -154,6 +154,32 @@ PROC = Path("/proc")
 
 GOVERNOR_REQUIRED = "performance"
 
+# The latency trace (`doc/latency_trace.md` on Sōzu's `feat/latency-trace-core`
+# branch, milestone T5): with --trace, each step runs on its own start of a
+# Sōzu built with the `latency-trace` feature, whose worker writes a dump of
+# per-request marks to its instance directory when it exits.
+TRACE_FEATURE = "+latency-trace"
+TRACE_DIR_ENV = "SOZU_LATENCY_TRACE_DIR"
+TRACE_CAPACITY_ENV = "SOZU_LATENCY_TRACE_CAPACITY"
+# The dump format this runner and analyze.py read (Sōzu's `FORMAT_VERSION`
+# and `RECORD_WORDS`, `lib/src/latency/`), and the largest capacity Sōzu
+# accepts (`MAX_CAPACITY`).
+TRACE_FORMAT = 1
+TRACE_RECORD_WORDS = 15
+TRACE_MAX_CAPACITY = 16_000_000
+# A step's buffer holds every request oha may send in it, with a margin for
+# the routing checks and for oha catching up a backlog.
+TRACE_CAPACITY_MARGIN_PERCENT = 10
+TRACE_CAPACITY_EXTRA = 10_000
+# The header line is short; a longer first line is not a dump.
+TRACE_HEADER_MAX_BYTES = 64 * 1024
+# A traced worker's record buffer is prefaulted at start, so it takes no page
+# fault while it fills. If it did, each 4 KiB page of records (34 of them)
+# would fault once: about 3% of the requests. One fault per 100 requests in
+# the CPU window is far below that and far above the worker's own occasional
+# faults.
+TRACE_MAX_FAULTS_PER_REQUEST = 0.01
+
 
 class BenchError(Exception):
     """A condition that stops the run, with a message for the user."""
@@ -536,6 +562,41 @@ def parse_vm_rss_kib(status: str) -> int:
     return int(match.group(1))
 
 
+def parse_proc_pid_minflt(text: str) -> int:
+    """Minor page faults of a process, all threads: ``/proc/<pid>/stat`` field 10."""
+    try:
+        return int(text[text.rindex(")") + 1 :].split()[7])
+    except (ValueError, IndexError):
+        raise BenchError(f"unexpected /proc/<pid>/stat: {text!r}") from None
+
+
+def parse_runqueue_wait(text: str) -> int:
+    """Run-queue wait of a process's main thread, in nanoseconds, from ``/proc/<pid>/schedstat``.
+
+    Its three fields are the time spent on a CPU, the time spent runnable but
+    waiting for one, and the number of time slices. A single-threaded Sōzu
+    or HAProxy worker's main thread is the whole worker; a multi-threaded
+    proxy's other threads are not counted.
+    """
+    try:
+        _on_cpu, waiting, _slices = (int(field) for field in text.split())
+    except ValueError:
+        raise BenchError(f"unexpected /proc/<pid>/schedstat: {text!r}") from None
+    return waiting
+
+
+def parse_nonvoluntary_switches(status: str) -> int:
+    """Involuntary context switches of a process's main thread, from ``/proc/<pid>/status``.
+
+    The scheduler took the CPU away this many times: preemption. Like the
+    run-queue wait, the main thread's only.
+    """
+    match = re.search(r"^nonvoluntary_ctxt_switches:\s+(\d+)$", status, re.MULTILINE)
+    if not match:
+        raise BenchError("no nonvoluntary_ctxt_switches line in /proc/<pid>/status")
+    return int(match.group(1))
+
+
 def parse_proc_stat_cpus(text: str) -> dict[int, tuple[int, int]]:
     """Per-CPU ``(busy, total)`` clock ticks from ``/proc/stat``.
 
@@ -585,16 +646,33 @@ def window_cpu_percent(
     over the actual time between the two samples; None when either sample, or
     ``key`` in it, is missing (the container exited early, or a read failed).
     """
+    pair = window_samples(samples, key, start_s, end_s)
+    if pair is None:
+        return None
+    first, last = pair
+    elapsed = last["t"] - first["t"]
+    if elapsed <= 0:
+        return None
+    return round((last[key] - first[key]) / 1e4 / elapsed, 1)
+
+
+def window_samples(
+    samples: Sequence[dict[str, float]], key: str, start_s: float, end_s: float
+) -> tuple[dict[str, float], dict[str, float]] | None:
+    """The samples taken at ``start_s`` and ``end_s``; None when either, or ``key`` in it, is missing."""
     by_k = {sample["k"]: sample for sample in samples}
     first, last = by_k.get(start_s), by_k.get(end_s)
     if first is None or last is None or end_s <= start_s:
         return None
     if first.get(key) is None or last.get(key) is None:
         return None
-    elapsed = last["t"] - first["t"]
-    if elapsed <= 0:
-        return None
-    return round((last[key] - first[key]) / 1e4 / elapsed, 1)
+    return first, last
+
+
+def window_delta(samples: Sequence[dict[str, float]], key: str, start_s: float, end_s: float) -> float | None:
+    """How much the cumulative ``key`` grew between the samples taken at ``start_s`` and ``end_s``, or None."""
+    pair = window_samples(samples, key, start_s, end_s)
+    return None if pair is None else pair[1][key] - pair[0][key]
 
 
 def cpu_window(warmup_s: int, duration_s: int) -> tuple[int, int]:
@@ -779,6 +857,102 @@ def shortfall_check(shortfall: int) -> dict[str, object]:
         "unit": "requests scheduled without a row, exactly",
         "passed": shortfall == 0,
     }
+
+
+def trace_faults_check(minor_faults: float | None, rows_window: int) -> dict[str, object]:
+    """A traced step's worker takes almost no page fault in the CPU window (``TRACE_MAX_FAULTS_PER_REQUEST``).
+
+    Unmeasured counts as failed: the step then cannot show that the trace's
+    buffer was prefaulted.
+    """
+    limit = round(TRACE_MAX_FAULTS_PER_REQUEST * rows_window, 6)
+    return {
+        "value": minor_faults,
+        "limit": limit,
+        "unit": "minor page faults of the worker in the CPU window, at most",
+        "passed": minor_faults is not None and minor_faults <= limit,
+    }
+
+
+# --------------------------------------------------------------------------
+# The latency trace's dump
+
+
+def trace_capacity(rate: int, duration_s: int) -> int:
+    """The record capacity for one traced step: every request oha may send, with a margin.
+
+    BenchError when the step needs more than Sōzu accepts (``TRACE_MAX_CAPACITY``).
+    """
+    requests = rate * duration_s
+    # Integers throughout: a float margin rounds 20,000 × 70 × 1.1 up by one.
+    margin = -(-requests * TRACE_CAPACITY_MARGIN_PERCENT // 100)
+    capacity = requests + margin + TRACE_CAPACITY_EXTRA
+    if capacity > TRACE_MAX_CAPACITY:
+        raise BenchError(
+            f"a traced step at {rate} req/s for {duration_s} s needs {capacity} records,"
+            f" more than Sōzu's {TRACE_MAX_CAPACITY}"
+        )
+    return capacity
+
+
+def has_trace_feature(features: str | None) -> bool:
+    """Whether ``sozu --version``'s feature line lists the latency trace as built in."""
+    return features is not None and TRACE_FEATURE in features.split()
+
+
+def read_trace_header(path: Path) -> tuple[dict[str, object], int]:
+    """A dump's JSON header line and the offset its records start at; BenchError if it has none."""
+    with path.open("rb") as dump:
+        first = dump.readline(TRACE_HEADER_MAX_BYTES)
+    if not first.endswith(b"\n"):
+        raise BenchError(f"{path}: no header line")
+    try:
+        header = json.loads(first)
+    except ValueError as err:
+        raise BenchError(f"{path}: the header is not JSON: {err}") from None
+    if not isinstance(header, dict):
+        raise BenchError(f"{path}: the header is not a JSON object")
+    return header, len(first)
+
+
+def check_trace_dump(path: Path, worker_stopped: bool | None) -> dict[str, object]:
+    """What a traced step's dump holds, and the problems that make the step invalid.
+
+    The worker must have stopped by itself (``worker_stopped``): a killed
+    worker never wrote its dump, or wrote part of it under a temporary name.
+    The header must be this runner's format, and the file exactly the header
+    and the records it announces.
+    """
+    record: dict[str, object] = {"path": path.name, "records": None, "dropped": None, "problems": []}
+    problems: list[str] = record["problems"]  # type: ignore[assignment]
+    if not worker_stopped:
+        problems.append("the worker did not stop by itself")
+    if not path.is_file():
+        problems.append("no dump")
+        return record
+    try:
+        header, offset = read_trace_header(path)
+    except BenchError as err:
+        problems.append(str(err))
+        return record
+    record.update(records=header.get("records"), dropped=header.get("dropped"))
+    if header.get("format") != TRACE_FORMAT or header.get("record_words") != TRACE_RECORD_WORDS:
+        problems.append(
+            f"format {header.get('format')} with {header.get('record_words')} words per record,"
+            f" expected {TRACE_FORMAT} with {TRACE_RECORD_WORDS}"
+        )
+        return record
+    records = header.get("records")
+    if not isinstance(records, int) or records < 0:
+        problems.append(f"bad record count {records!r}")
+        return record
+    expected = offset + records * TRACE_RECORD_WORDS * 8
+    size = path.stat().st_size
+    if size != expected:
+        problems.append(f"{size} bytes, the header announces {expected}")
+    if header.get("dropped"):
+        problems.append(f"{header['dropped']} records dropped: the buffer was full")
+    return record
 
 
 def measurement_blockers(governor_problems: Sequence[str], governor: dict[str, str], smoke: bool) -> list[str]:
@@ -1483,12 +1657,12 @@ class ProxyTarget(Target):
         self.info["configs"] = records
         return paths
 
-    def spawn(self, command: list[str]) -> None:
+    def spawn(self, command: list[str], env: dict[str, str] | None = None) -> None:
         self.info["command"] = command
         with self.log_path.open("wb") as log, signals_deferred():
             self.proc = self.recorder.popen(
                 command, f"{self.proxy.name} {self.instance}", stdin=subprocess.DEVNULL, stdout=log,
-                stderr=subprocess.STDOUT,
+                stderr=subprocess.STDOUT, env=env,
             )  # fmt: skip
 
     def died(self, what: str) -> BenchError:
@@ -1532,6 +1706,11 @@ class SozuTarget(ProxyTarget):
     then moved to the proxy CPU before the first request. The main process
     only answers the command socket, so it stays off the measured CPU, where
     it would compete with the worker.
+
+    With ``trace_capacity``, the latency trace is on: the worker inherits
+    ``SOZU_LATENCY_TRACE_DIR`` (this instance's directory) and the capacity,
+    and writes ``latency-<worker pid>.bin`` there when it exits. ``stop``
+    checks that dump (``check_trace_dump``) into ``info["trace"]``.
     """
 
     def __init__(
@@ -1545,11 +1724,13 @@ class SozuTarget(ProxyTarget):
         cpus: Sequence[int],
         binary: Path,
         os_cpus: Sequence[int],
+        trace_capacity: int | None = None,
     ) -> None:
         super().__init__(recorder, proxy, identity, backend_address, run_dir, instance, cpus)
         self.binary = binary
         self.os_cpus = tuple(os_cpus)
         self.socket_dir: Path | None = None
+        self.trace_capacity = trace_capacity
 
     def start(self) -> None:
         self.dir.mkdir(parents=True)
@@ -1561,7 +1742,11 @@ class SozuTarget(ProxyTarget):
         host = self.backend_address[0]
         self.address = (host, free_port(host))
         (config,) = self.write_configs(str(socket_path))
-        self.spawn(sozu_command(self.binary, config, self.os_cpus))
+        env = None
+        if self.trace_capacity is not None:
+            env = {**os.environ, TRACE_DIR_ENV: str(self.dir), TRACE_CAPACITY_ENV: str(self.trace_capacity)}
+            self.info["trace_capacity"] = self.trace_capacity
+        self.spawn(sozu_command(self.binary, config, self.os_cpus), env=env)
         assert self.proc is not None
         self.info["main_pid"] = self.proc.pid
         self.worker_pid = self.wait_worker(self.proc.pid, "exited")
@@ -1588,6 +1773,9 @@ class SozuTarget(ProxyTarget):
                 self.info["worker_stopped"] = wait_gone(self.worker_pid, self.proc.pid, PROXY_STOP_TIMEOUT_S)
             for pid in sorted(workers - {self.worker_pid}):
                 wait_gone(pid, self.proc.pid, PROXY_STOP_TIMEOUT_S)
+            if self.trace_capacity is not None and self.worker_pid is not None:
+                stopped: bool | None = self.info.get("worker_stopped")  # type: ignore[assignment]
+                self.info["trace"] = check_trace_dump(self.dir / f"latency-{self.worker_pid}.bin", stopped)
         if self.socket_dir is not None:
             shutil.rmtree(self.socket_dir, ignore_errors=True)
             self.socket_dir = None
@@ -1757,6 +1945,24 @@ def plan_steps(
     ]
 
 
+def proxy_blocks(specs: Sequence[StepSpec], restart_per_step: bool) -> list[list[StepSpec]]:
+    """The steps each start of a proxy serves: a repetition's block of steps, or one step each.
+
+    With ``restart_per_step`` (--restart-per-step, implied by --trace) every
+    step gets its own start: a traced Sōzu dumps once per start, and the
+    untraced reference runs of the overhead comparison start the same way.
+    """
+    if restart_per_step:
+        return [[spec] for spec in specs]
+    return [list(block) for _, block in itertools.groupby(specs, key=lambda s: (s.repetition, s.proxy))]
+
+
+def instance_name(repetition: int, proxy: str, step_index: int | None) -> str:
+    """A proxy start's directory, relative to the run's: one per block, or per step with --restart-per-step."""
+    base = f"proxies/r{repetition}-{proxy}"
+    return base if step_index is None else f"{base}-s{step_index:03d}"
+
+
 def smoke_proxies(proxies: Sequence[str]) -> list[str]:
     """The smoke test's targets: the baseline first, then each proxy asked for, once."""
     return list(dict.fromkeys(["baseline", *proxies]))
@@ -1792,7 +1998,11 @@ def read_parsed(path: Path, parse: Callable[[str], object]) -> object | None:
     Sampling must not abort a step: a value it cannot read is recorded as
     missing, and the check that needs it then fails.
     """
-    text = read_text(path)
+    return parse_or_none(read_text(path), parse)
+
+
+def parse_or_none(text: str | None, parse: Callable[[str], object]) -> object | None:
+    """``parse`` of a file's text already read; None if there was none or it is unexpected."""
     if text is None:
         return None
     try:
@@ -1836,6 +2046,10 @@ def sample_step(
         record["error"] = "the client container was never seen running"
         return record
     t0 = time.monotonic()
+    # oha's start on the wall clock, within about a tenth of a second: the
+    # latency trace's records carry wall-clock marks, and analyze.py cuts them
+    # to the measured window from this.
+    record["client_seen_wall_ns"] = time.time_ns()
     record["client_pid"] = pid
     cgroup = read_parsed(PROC / str(pid) / "cgroup", parse_proc_cgroup)
     cgroup_dir = CGROUP_ROOT / str(cgroup).lstrip("/") if cgroup is not None else None
@@ -1851,14 +2065,26 @@ def sample_step(
         stat = read_parsed(cgroup_dir / "cpu.stat", parse_cgroup_cpu_stat) if cgroup_dir else None
         for key in ("usage_usec", "user_usec", "system_usec"):
             sample[f"client_{key}"] = stat[key] if isinstance(stat, dict) else None
-        for name, sampled_pid in (("backend", backend_pid), ("proxy", proxy_pid)):
-            sample[f"{name}_usec"] = (
-                read_parsed(PROC / str(sampled_pid) / "stat", lambda text: parse_proc_pid_stat(text, clock_ticks))
-                if sampled_pid is not None
-                else None
-            )  # type: ignore[assignment]
-        sample["proxy_rss_kib"] = (
-            read_parsed(PROC / str(proxy_pid) / "status", parse_vm_rss_kib) if proxy_pid is not None else None
+        def cpu_usec(text: str) -> int:
+            return parse_proc_pid_stat(text, clock_ticks)
+
+        sample["backend_usec"] = (
+            read_parsed(PROC / str(backend_pid) / "stat", cpu_usec) if backend_pid is not None else None
+        )  # type: ignore[assignment]
+        proxy_dir = PROC / str(proxy_pid) if proxy_pid is not None else None
+        proxy_stat = read_text(proxy_dir / "stat") if proxy_dir else None
+        proxy_status = read_text(proxy_dir / "status") if proxy_dir else None
+        sample["proxy_usec"] = parse_or_none(proxy_stat, cpu_usec)  # type: ignore[assignment]
+        sample["proxy_rss_kib"] = parse_or_none(proxy_status, parse_vm_rss_kib)  # type: ignore[assignment]
+        # Page faults, run-queue wait and preemption of the proxy: whether a
+        # traced worker's buffer was faulted in at start, and how much of its
+        # latency the scheduler adds (doc/latency_trace.md §4).
+        sample["proxy_minflt"] = parse_or_none(proxy_stat, parse_proc_pid_minflt)  # type: ignore[assignment]
+        sample["proxy_runqueue_ns"] = (
+            read_parsed(proxy_dir / "schedstat", parse_runqueue_wait) if proxy_dir else None
+        )  # type: ignore[assignment]
+        sample["proxy_nonvoluntary"] = parse_or_none(
+            proxy_status, parse_nonvoluntary_switches
         )  # type: ignore[assignment]
         if k in window:
             host.append(read_parsed(PROC / "stat", parse_proc_stat_cpus))
@@ -1882,6 +2108,9 @@ def cpu_summary(record: dict[str, object], warmup_s: int, duration_s: int) -> di
         "backend_percent": window_cpu_percent(samples, "backend_usec", start, end),
         "proxy_percent": window_cpu_percent(samples, "proxy_usec", start, end),
         "proxy_rss_max_kib": window_max(samples, "proxy_rss_kib", start, end),
+        "proxy_minor_faults": window_delta(samples, "proxy_minflt", start, end),
+        "proxy_runqueue_wait_ns": window_delta(samples, "proxy_runqueue_ns", start, end),
+        "proxy_nonvoluntary_switches": window_delta(samples, "proxy_nonvoluntary", start, end),
         "host_cpu_busy_percent": record.get("host_cpu_busy_percent"),
     }
 
@@ -1933,6 +2162,7 @@ def run_step(
     backend_pid: int | None = None,
     proxy_pid: int | None = None,
     proxy: dict[str, object] | None = None,
+    traced: bool = False,
 ) -> dict[str, object]:
     """Runs one client step; its output, stderr and step.json go to ``steps/<name>``.
 
@@ -1975,6 +2205,7 @@ def run_step(
         "path": spec.path,
         "url": url,
         "keepalive": spec.keepalive,
+        "traced": traced,
         "duration_s": spec.duration_s,
         "warmup_s": spec.warmup_s,
         "client_cpus": format_cpu_list(client_cpus),
@@ -1996,6 +2227,9 @@ def run_step(
             stderr_path.open("wb") as err,
             signals_deferred(),
         ):
+            # Every request a proxy saw before this is a route check: the
+            # latency trace's analysis counts the step's records from here.
+            meta["client_launched_wall_ns"] = time.time_ns()
             proc = recorder.popen(
                 command, f"{client.name} step {name}", stdin=subprocess.DEVNULL, stdout=out, stderr=err
             )
@@ -2023,6 +2257,13 @@ def run_step(
             len(client_cpus),
         )
         checks["correctness"] = correctness
+        # A smoke step has no warm-up: its window holds the connections'
+        # setup and the buffer pool's growth, hundreds of faults that have
+        # nothing to do with the trace's buffer.
+        if traced and not spec.smoke:
+            checks["trace_page_faults"] = trace_faults_check(
+                cpu["proxy_minor_faults"], requests["rows_window"]  # type: ignore[arg-type]
+            )
         if spec.smoke:
             checks["shortfall"] = shortfall_check(requests["shortfall"])  # type: ignore[arg-type]
         valid, failed = validity(checks)
@@ -2344,6 +2585,14 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument("--sozu-bin", type=Path,
                         help="use this Sōzu binary instead of building this branch"
                              " (cargo build -p sozu --release --locked)")
+    parser.add_argument("--restart-per-step", action="store_true",
+                        help="start each proxy afresh for every step instead of once per block of steps: the"
+                             " untraced reference of the latency trace's overhead comparison")
+    parser.add_argument("--trace", action="store_true",
+                        help="run Sōzu with its latency trace (doc/latency_trace.md): one step per Sōzu start,"
+                             " each writing a dump that analyze.py breaks down. Needs --sozu-bin built with the"
+                             " latency-trace feature; implies --restart-per-step; the other proxies are not traced"
+                             " and are refused, the baseline is allowed")
     parser.add_argument("--results-dir", type=Path, default=RESULTS_DIR, help="default: results/ here")
     parser.add_argument("--dry-run", action="store_true",
                         help="check the test bed and print the CPU allocation, then exit")
@@ -2363,6 +2612,13 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         args.path = DEFAULT_PATH
     if not 0 <= args.warmup < args.duration:
         parser.error(f"--warmup must be at least 0 and below --duration ({args.duration} s)")
+    if args.trace:
+        if args.sozu_bin is None:
+            parser.error("--trace needs --sozu-bin: a Sōzu built with the latency-trace feature")
+        others = [proxy for proxy in args.proxy if proxy not in ("sozu", "baseline")]
+        if others or "sozu" not in args.proxy:
+            parser.error("--trace traces Sōzu: --proxy must list sozu, and may add the baseline only")
+        args.restart_per_step = True
     return args
 
 
@@ -2379,19 +2635,47 @@ def make_target(
     repetition: int,
     allocation: Allocation,
     sozu_path: Path | None,
+    step_index: int | None = None,
+    trace_capacity: int | None = None,
 ) -> Target:
-    """The target of one block of steps; a proxy gets a fresh start in ``proxies/r<rep>-<name>/``."""
+    """The target of one block of steps; a proxy gets a fresh start in ``instance_name``'s directory.
+
+    ``step_index`` is set when every step has its own start (--restart-per-step),
+    ``trace_capacity`` when Sōzu runs with the latency trace (--trace).
+    """
     proxy = PROXIES[proxy_name]
     if proxy.kind == "none":
         return Target(proxy, identity, backend_address, None)
-    instance = f"proxies/r{repetition}-{proxy_name}"
+    instance = instance_name(repetition, proxy_name, step_index)
     args = (recorder, proxy, identity, backend_address, run_dir, instance, allocation.proxy)
     if proxy.kind == "native":
         assert proxy.name == "sozu" and sozu_path is not None
-        return SozuTarget(*args, binary=sozu_path, os_cpus=allocation.os)
+        return SozuTarget(*args, binary=sozu_path, os_cpus=allocation.os, trace_capacity=trace_capacity)
     image: dict[str, object] = identity["image"]  # type: ignore[assignment]
     container = f"latency-{proxy_name}-{run_dir.name}-r{repetition}"
+    if step_index is not None:
+        container += f"-s{step_index:03d}"
     return ContainerTarget(*args, image=str(image["run"]), container=container)
+
+
+def attach_trace(meta: dict[str, object], trace: dict[str, object], instance: str) -> None:
+    """Adds a completed traced step's dump check (``check_trace_dump``) to its step.json.
+
+    A dump with problems makes the step invalid, as a failed client check
+    does. ``meta["trace"]["dump"]`` is the dump's path relative to the run
+    directory, for analyze.py.
+    """
+    problems: list[str] = list(trace["problems"])  # type: ignore[call-overload]
+    meta["trace"] = {**trace, "dump": f"{instance}/{trace['path']}"}
+    checks: dict[str, dict[str, object]] = meta.setdefault("checks", {})  # type: ignore[assignment]
+    checks["trace_dump"] = {
+        "value": problems,
+        "limit": [],
+        "unit": "problems with the latency-trace dump, none allowed",
+        "passed": not problems,
+    }
+    valid, failed = validity(checks)
+    meta.update(valid=valid, invalid_reasons=failed)
 
 
 def smoke_verdict(steps: Sequence[tuple[str, dict[str, object]]]) -> dict[str, object]:
@@ -2429,6 +2713,8 @@ def main(argv: Sequence[str]) -> int:
     not_usable = measurement_blockers(problems, governor, args.smoke)
     if problems:
         print(f"warning: {not_usable[-1]}; allowed for the smoke test only")
+    if args.trace:
+        not_usable.append("latency trace: a diagnostic run, its clock reads add latency (doc/latency_trace.md §7)")
     if boost.state != "off":
         print(f"warning: boost is {boost.state}; PLAN.md §3 wants it the same for every run, ideally off")
     if args.dry_run:
@@ -2456,6 +2742,16 @@ def main(argv: Sequence[str]) -> int:
             "image": resolve_image(recorder, images[client.image]),
         }
     proxy_records, sozu_path = proxy_identities(recorder, proxies, images, args.sozu_bin, git)
+    if args.trace:
+        sozu_binary_info: dict[str, object] = proxy_records["sozu"]["binary"]  # type: ignore[assignment]
+        if not has_trace_feature(sozu_binary_info.get("features")):  # type: ignore[arg-type]
+            raise BenchError(
+                f"--trace: {sozu_binary_info.get('path')} was built without the latency-trace feature"
+                f" (its --version lists: {sozu_binary_info.get('features')})"
+            )
+        for spec in specs:
+            if spec.proxy == "sozu":
+                trace_capacity(spec.rate, spec.duration_s)  # refuses a step too large before any runs
     binary, backend_info = backend_binary(recorder, args.backend_bin)
 
     started = utc_now()
@@ -2486,6 +2782,8 @@ def main(argv: Sequence[str]) -> int:
         "proxies": proxy_records,
         "proxy_instances": [],
         "repetitions": args.repetitions,
+        "restart_per_step": args.restart_per_step,
+        "trace": args.trace,
         "steps": [],
         "commands": recorder.commands,
     }
@@ -2501,10 +2799,14 @@ def main(argv: Sequence[str]) -> int:
             assert backend.address is not None and backend.proc is not None
             backend_info["address"] = format_address(backend.address)
             index = 0
-            for (repetition, proxy_name), block in itertools.groupby(specs, key=lambda s: (s.repetition, s.proxy)):
+            for block in proxy_blocks(specs, args.restart_per_step):
+                repetition, proxy_name = block[0].repetition, block[0].proxy
+                traced = args.trace and proxy_name == "sozu"
                 target = make_target(
                     recorder, proxy_name, proxy_records[proxy_name], backend.address, run_dir, repetition,
                     allocation, sozu_path,
+                    step_index=index + 1 if args.restart_per_step else None,
+                    trace_capacity=trace_capacity(block[0].rate, block[0].duration_s) if traced else None,
                 )  # fmt: skip
                 instances.append(target.info)
                 with target:
@@ -2518,12 +2820,22 @@ def main(argv: Sequence[str]) -> int:
                         meta = run_step(
                             recorder, run_dir, name, index, spec, target.base_url, str(image["run"]),
                             allocation.client, backend_pid=backend.proc.pid, proxy_pid=target.cpu_pid,
-                            proxy=target.step_record(),
+                            proxy=target.step_record(), traced=traced,
                         )  # fmt: skip
                         done.append((name, meta))
                         backend.check_alive()
                         target.check_alive()
                         write_json(run_dir / "run.json", run)
+                if traced:
+                    # The dump exists only once the worker has exited, so the
+                    # step's own check is added after its proxy stopped.
+                    name, meta = done[-1]
+                    attach_trace(meta, target.info["trace"], target.instance)  # type: ignore[arg-type]
+                    write_json(run_dir / "steps" / name / "step.json", meta)
+                    problems = meta["checks"]["trace_dump"]["value"]  # type: ignore[index]
+                    if problems:
+                        print(f"step {name}: INVALID: trace_dump: {'; '.join(problems)}")
+                    write_json(run_dir / "run.json", run)
         run["status"] = "completed"
         if args.smoke:
             run["smoke"] = smoke_verdict(done)

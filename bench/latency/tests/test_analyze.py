@@ -14,11 +14,14 @@ import gzip
 import io
 import json
 import math
+import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+from array import array
 from fractions import Fraction
 from pathlib import Path
+from typing import Sequence
 
 import analyze
 import run
@@ -776,3 +779,286 @@ class EndToEndTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# The latency trace: a worker started 500 s before it dumped, at wall clock
+# 1,000 s; oha launched at its tick 100 s, was seen 0.5 s later.
+TICK_NS, WALL_NS = 500 * 10**9, 1000 * 10**9
+LAUNCHED_TICK, SEEN_TICK = 100 * 10**9, 100 * 10**9 + 5 * 10**8
+
+
+def to_wall(tick: int) -> int:
+    return WALL_NS - TICK_NS + tick
+
+
+def traced_marks(start: int, cells: Sequence[int] = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10), wait: int = 1) -> list[int]:
+    """The twelve marks of a request whose first epoll_wait returned at ``start``, with these cells (ns)."""
+    marks = [start - wait, start]
+    for value in cells:
+        marks.append(marks[-1] + value)
+    return marks
+
+
+def dump_bytes(records: Sequence[tuple[int, Sequence[int]]], **header: object) -> bytes:
+    """A dump as Sōzu writes it, from (session, marks) records."""
+    fields = {
+        "format": 1, "record_words": 15, "marks": list(analyze.TRACE_MARKS), "records": len(records), "dropped": 0,
+        "activities": ["idle", "dispatch", "other", "metrics"], "loop_ns": [4000, 2000, 600, 400],
+        "busy_buckets": [0] * 10 + [len(records) * 2] + [0] * 53, "tick_ns": TICK_NS, "wall_ns": WALL_NS,
+        **header,
+    }  # fmt: skip
+    words = array("Q")
+    for session, marks in records:
+        words.extend([session, 7, 9, *marks])
+    if sys.byteorder == "big":
+        words.byteswap()
+    return json.dumps(fields).encode() + b"\n" + words.tobytes()
+
+
+def window_of_cells(cells: dict[str, array]) -> analyze.TraceWindow:
+    """A trace window from its cells: the aggregates' spans are their sums, record i's ids are (i, 0, i)."""
+    n = len(cells[analyze.CELL_NAMES[0]])
+    total = array("q", (sum(cells[name][i] for name in analyze.CELL_NAMES) for i in range(n)))
+    waiting = array("q", (cells["upstream/running"][i] + cells["upstream/sleeping"][i] for i in range(n)))
+    return analyze.TraceWindow(cells, total, waiting, array("Q", [w for i in range(n) for w in (i, 0, i)]))
+
+
+class TraceTest(unittest.TestCase):
+    WINDOW = (to_wall(SEEN_TICK + 10**9), to_wall(SEEN_TICK + 3 * 10**9))
+
+    def dump(self, records, **header) -> analyze.TraceDump:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "latency-1.bin"
+            path.write_bytes(dump_bytes(records, **header))
+            return analyze.read_trace_dump(path)
+
+    def test_read_dump(self):
+        dump = self.dump([(1, traced_marks(10**9))])
+        self.assertEqual((dump.records, dump.words[0], list(dump.words[3:6])), (1, 1, [10**9 - 1, 10**9, 10**9 + 1]))
+        self.assertEqual(dump.positions, tuple(range(3, 15)))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "latency-1.bin"
+            cases = {
+                "marks": (dump_bytes([], marks=["a"]), "analyze.py needs"),
+                "words": (dump_bytes([], record_words=16), "in 16 words"),
+                "format": (dump_bytes([], format=2), "format 2"),
+                "truncated": (dump_bytes([(1, traced_marks(10**9))])[:-8], "112 bytes of records"),
+                "header": (b"{}", "no header line"),
+            }
+            for name, (data, message) in cases.items():
+                with self.subTest(case=name):
+                    path.write_bytes(data)
+                    with self.assertRaisesRegex(analyze.AnalysisError, message):
+                        analyze.read_trace_dump(path)
+
+    def test_marks_are_found_by_name(self):
+        # A later format's extra mark, outside the fixed order, moves the others.
+        marks = list(analyze.TRACE_MARKS)
+        names = [*marks[:1], "request_arrival", *marks[1:]]
+        record = traced_marks(SEEN_TICK + 2 * 10**9)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "latency-1.bin"
+            header = {"format": 1, "record_words": 16, "marks": names, "records": 1, "dropped": 0,
+                      "tick_ns": TICK_NS, "wall_ns": WALL_NS}  # fmt: skip
+            words = array("Q", [5, 7, 9, record[0], 42, *record[1:]])
+            if sys.byteorder == "big":
+                words.byteswap()
+            path.write_bytes(json.dumps(header).encode() + b"\n" + words.tobytes())
+            dump = analyze.read_trace_dump(path)
+        self.assertEqual(dump.positions, (3, *range(5, 16)))
+        counts, window = analyze.trace_window(dump, to_wall(LAUNCHED_TICK), self.WINDOW)
+        self.assertEqual((counts.window_records, list(window.cells["forward"])), (1, [10]))
+
+    def test_records_are_counted_and_cut(self):
+        in_window = SEEN_TICK + 2 * 10**9
+        regular = traced_marks(in_window)
+        records = [
+            (1, traced_marks(LAUNCHED_TICK - 10**6)),  # a route check: before the step
+            (2, traced_marks(SEEN_TICK + 10**8)),  # the warm-up: in the step, not the window
+            (3, regular[:6] + [0] * 6),  # incomplete
+            (4, regular[:5] + [regular[4] - 1] + regular[6:]),  # out of order
+            (5, regular),
+            (5, traced_marks(in_window + 100)),  # the same session: ``Ti`` is 45 ns
+            (6, traced_marks(in_window + 1000)),
+            (6, traced_marks(in_window + 1000 + 30)),  # ``Ti`` is negative: before the previous response_sent
+            (7, traced_marks(SEEN_TICK + 3 * 10**9)),  # after the window
+        ]
+        counts, window = analyze.trace_window(self.dump(records), to_wall(LAUNCHED_TICK), self.WINDOW)
+        self.assertEqual(counts, analyze.TraceCounts(before_step=1, step_records=8, incomplete=1, out_of_order=1,
+                                                     window_records=4, negative_ti=1))  # fmt: skip
+        self.assertEqual([list(window.cells[name]) for name in analyze.CELL_NAMES], [[k] * 4 for k in range(1, 11)])
+        # The aggregates' spans are the cells' sums: 55 in all, 13 waiting on peers.
+        self.assertEqual((list(window.total), list(window.waiting)), ([55] * 4, [13] * 4))
+        self.assertEqual(list(window.ids[:3]), [5, 7, 9])
+
+    def test_distribution(self):
+        row = analyze.trace_distribution(list(range(1000, 101_000, 1000)))
+        self.assertEqual((row["count"], row["mean_us"], row["p50_us"], row["p99_us"], row["max_us"]),
+                         (100, 50.5, 50.0, 99.0, 100.0))  # fmt: skip
+        self.assertNotIn("p99.9_us", row)  # 100 values: the tail is withheld, as in steps.csv
+        self.assertIn("p99.9 needs 100000", row["withheld"])
+        self.assertEqual(analyze.trace_distribution([]), {"count": 0, "withheld": ""})
+
+    def test_quantities_carry_haproxy_names(self):
+        cells = {name: array("q", [1000 * (k + 1)]) for k, name in enumerate(analyze.CELL_NAMES)}
+        rows = {row["quantity"]: row for row in analyze.trace_quantities(window_of_cells(cells))}
+        self.assertEqual(list(rows), [*analyze.CELL_NAMES, *analyze.TRACE_AGGREGATES, "TR", "Tr"])
+        self.assertEqual({name: row["haproxy"] for name, row in rows.items() if row["haproxy"]},
+                         {"route": "Tw", "connect": "Tc", "forward": "Td", "total": "Ta", "TR": "TR", "Tr": "Tr"})
+        self.assertEqual((rows["total"]["mean_us"], rows["sozu_own"]["mean_us"], rows["waiting_on_peers"]["mean_us"]),
+                         (55.0, 42.0, 13.0))  # fmt: skip
+        # TR is the receive cells (1 + 2), Tr from send to the response head (5 + ... + 9).
+        self.assertEqual((rows["TR"]["mean_us"], rows["Tr"]["mean_us"]), (3.0, 35.0))
+
+    def slow_tail(self) -> analyze.TraceWindow:
+        """1,000 records whose forward grows with their rank, the slowest 1% waiting on the backend."""
+        cells = {name: array("q") for name in analyze.CELL_NAMES}
+        for i in range(1000):
+            slow = i >= 990
+            for name in analyze.CELL_NAMES:
+                cells[name].append(5000 if slow and name == "upstream/running" else 100 + (name == "forward") * i)
+        return window_of_cells(cells)
+
+    def test_bands_add_up_and_name_the_dominant_cell(self):
+        window = self.slow_tail()
+        order, ranges = analyze.band_ranges(window.total)
+        bands = analyze.trace_bands(window, order, ranges)
+        self.assertEqual([band["band"] for band in bands], ["<=p50", "p50-p90", "p90-p99", "p99-p99.9", ">p99.9"])
+        self.assertEqual([band["count"] for band in bands], [500, 400, 90, 9, 1])
+        for band in bands:
+            parts = sum(band[f"{name}_us"] for name in analyze.CELL_NAMES)
+            self.assertAlmostEqual(parts, band["total_mean_us"], places=2)
+        self.assertEqual([band["dominant"] for band in bands],
+                         ["forward", "forward", "forward", "upstream/running", "upstream/running"])
+        # Ties of totals stay together, which can leave a band empty.
+        flat = window_of_cells({name: array("q", [100] * 10) for name in analyze.CELL_NAMES})
+        bands = analyze.trace_bands(flat, *analyze.band_ranges(flat.total))
+        self.assertEqual([band["count"] for band in bands], [10, 0, 0, 0, 0])
+        self.assertNotIn("dominant", bands[1])
+
+    def test_exemplars(self):
+        window = self.slow_tail()
+        exemplars = analyze.trace_exemplars(window, *analyze.band_ranges(window.total))
+        kinds = [row["kind"] for row in exemplars]
+        # Three per band, but the one record above p99.9 only once; then the ten slowest.
+        self.assertEqual(kinds, ["<=p50"] * 3 + ["p50-p90"] * 3 + ["p90-p99"] * 3 + ["p99-p99.9"] * 3
+                         + [">p99.9"] + ["slowest"] * 10)  # fmt: skip
+        slowest = [row["total_us"] for row in exemplars if row["kind"] == "slowest"]
+        self.assertEqual(slowest, sorted(slowest, reverse=True))
+        self.assertEqual(exemplars[-10]["request_id"], analyze.ulid(999))  # record i's request id is i
+        self.assertEqual(exemplars[-10]["session"], f"{999:016x}")
+        self.assertEqual(exemplars[0]["total_us"], analyze.us(window.total[83]))  # rank 83 of the lowest 500
+
+    def test_ulid(self):
+        self.assertEqual(analyze.ulid(0), "0" * 26)
+        self.assertEqual(analyze.ulid(2**128 - 1), "7" + "Z" * 25)
+        # Base 32, most significant digit first, in Crockford's alphabet.
+        value = 0x0123_4567_89AB_CDEF_0011_2233_4455_6677
+        text = analyze.ulid(value)
+        self.assertEqual(len(text), 26)
+        decoded = 0
+        for char in text:
+            decoded = decoded * 32 + "0123456789ABCDEFGHJKMNPQRSTVWXYZ".index(char)
+        self.assertEqual(decoded, value)
+
+    def test_queueing(self):
+        cells = {"upstream/running": array("q", [30_000, 30_000, 50_000, 20_000]),
+                 "upstream/sleeping": array("q", [9000, 6000, 1000, 1000])}
+        self.assertEqual(analyze.trace_queueing(cells), {
+            # The slept records' running + sleeping is the backend's time (and the wake-up): 37.5 µs.
+            "slept_share": 0.5, "backend_slept_mean_us": 37.5, "waiting_awake_mean_us": 36.0,
+            # Only the awake records' excess over it counts: 13.5 µs over four requests.
+            "queueing_lower_bound_us": 3.375,
+        })  # fmt: skip
+        nobody_slept = {"upstream/running": array("q", [1]), "upstream/sleeping": array("q", [1])}
+        self.assertNotIn("queueing_lower_bound_us", analyze.trace_queueing(nobody_slept))
+
+    def test_forward(self):
+        self.assertEqual(analyze.forward_slow_share([10] * 98 + [40, 41]), 0.01)
+        self.assertEqual(analyze.forward_slow_share([10] * 90 + [400] * 10), 0.1)  # two passes for 10%
+        self.assertIsNone(analyze.forward_slow_share([]))
+        bins = analyze.forward_histogram([0, 1000, 1000, 1100, 4000])
+        self.assertEqual(bins[0], (0, 1, 1))
+        for low, high, _ in bins[1:]:
+            self.assertLess(low, high)
+        self.assertEqual([count for _, _, count in bins], [1, 2, 1, 1])
+
+    def test_loop_per_request(self):
+        header = {"records": 4, "activities": ["idle", "dispatch", "other", "metrics"],
+                  "loop_ns": [4000, 2000, 600, 400], "busy_buckets": [1, 5, 0, 2]}  # fmt: skip
+        self.assertEqual(analyze.loop_per_request(header), {
+            "idle_us_per_request": 1.0, "dispatch_us_per_request": 0.5, "other_us_per_request": 0.15,
+            "metrics_us_per_request": 0.1, "turns_per_request": 2.0,
+        })  # fmt: skip
+
+    def test_runqueue_per_request(self):
+        # 59 s of CPU window against 60 s of rows: 59,000 requests in the CPU window.
+        cpu, requests = {"proxy_runqueue_wait_ns": 59_000_000, "window_s": [10, 69]}, {"rows_window": 60_000,
+                                                                                       "window_s": [10, 70]}
+        self.assertEqual(analyze.runqueue_per_request(cpu, requests), 1.0)
+        self.assertIsNone(analyze.runqueue_per_request({**cpu, "proxy_runqueue_wait_ns": None}, requests))
+
+    def test_checks(self):
+        counts = analyze.TraceCounts(step_records=1000)
+        self.assertEqual(analyze.trace_checks(counts, 1000, 0.0), [])
+        for rows in (999, 1001, None):  # exactly one record per row
+            self.assertEqual(analyze.trace_checks(counts, rows, None), ["record_count"])
+        bad = analyze.TraceCounts(step_records=1000, incomplete=1, negative_ti=2)
+        self.assertEqual(analyze.trace_checks(bad, 1000, 0.02),
+                         ["irregular_records", "negative_ti", "forward_one_mode"])
+
+    def test_end_to_end(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = make_run(Path(tmp), "r")
+            add_step(run_dir, 1, proxy="baseline", latencies_ms=[0.1, 0.1, 0.1, 0.1])
+            step = add_step(run_dir, 2, proxy="sozu", latencies_ms=[0.2, 0.2, 0.2, 0.2])
+            meta = json.loads((step / "step.json").read_text())
+            records = [(n, traced_marks(SEEN_TICK + 10**9 + n * 10**8, cells=(1000,) * 10)) for n in range(7)]
+            instance = run_dir / "proxies" / "r1-sozu-s002"
+            instance.mkdir(parents=True)
+            (instance / "latency-9.bin").write_bytes(dump_bytes(records))
+            meta["requests"].update(rows=7, window_s=[1, 3])
+            meta["traced"] = True
+            meta["checks"].update(trace_dump={"passed": True}, trace_page_faults={"passed": True})
+            meta.update(client={"client_seen_wall_ns": to_wall(SEEN_TICK)}, client_launched_wall_ns=to_wall(
+                LAUNCHED_TICK), trace={"path": "latency-9.bin", "records": 7, "dropped": 0, "problems": [],
+                                       "dump": "proxies/r1-sozu-s002/latency-9.bin"})  # fmt: skip
+            meta["cpu"].update(proxy_minor_faults=0, proxy_runqueue_wait_ns=3500, proxy_nonvoluntary_switches=1,
+                               window_s=[1, 2])  # fmt: skip
+            write_json(step / "step.json", meta)
+            status, out, err = run_main(str(run_dir))
+            self.assertEqual(status, 0, err)
+            (trace,) = read_csv(run_dir / "trace.csv")
+            self.assertEqual((trace["step_records"], trace["window_records"], trace["failed_checks"],
+                              trace["excluded"]), ("7", "7", "", ""))  # fmt: skip
+            self.assertEqual((trace["total_mean_us"], trace["sozu_own_mean_us"], trace["waiting_on_peers_mean_us"]),
+                             ("10", "8", "2"))  # fmt: skip
+            # The client saw 100 µs more through Sōzu than direct; the trace accounts for 8 of them.
+            self.assertEqual((trace["client_delta_us"], trace["residual_us"]), ("100", "92"))
+            # 3.5 µs of run-queue wait over half the window's 4 rows.
+            self.assertEqual((trace["turns_per_request"], trace["proxy_runqueue_wait_us_per_request"]), ("2", "1.75"))
+            cells = read_csv(run_dir / "trace_cells.csv")
+            self.assertEqual([row["quantity"] for row in cells],
+                             [*analyze.CELL_NAMES, *analyze.TRACE_AGGREGATES, "TR", "Tr"])
+            self.assertEqual(len(read_csv(run_dir / "trace_bands.csv")), 5)
+            self.assertEqual(read_csv(run_dir / "trace_exemplars.csv")[-1]["kind"], "slowest")
+            chart = (run_dir / "charts" / f"trace-{step.name}.svg").read_text()
+            ET.fromstring(chart)  # well-formed
+            report = json.loads((run_dir / "analysis.json").read_text())
+            self.assertEqual((report["traced_steps"], report["traced_steps_excluded"]), (1, {}))
+            # The traced step is diagnostic: never in the aggregates.
+            sozu = [row for row in read_csv(run_dir / "steps.csv") if row["proxy"] == "sozu"]
+            self.assertIn("traced", sozu[0]["excluded"])
+            # A smoke step has no fault check; a failed dump check is reported.
+            del meta["checks"]["trace_page_faults"]
+            meta["checks"]["trace_dump"] = {"passed": False}
+            write_json(step / "step.json", meta)
+            self.assertEqual(run_main(str(run_dir))[0], 0)
+            (trace,) = read_csv(run_dir / "trace.csv")
+            self.assertEqual(trace["failed_checks"], "trace_dump")
+            # A damaged dump excludes the traced step, not the run.
+            (instance / "latency-9.bin").write_bytes(b"{}")
+            status, _, err = run_main(str(run_dir))
+            self.assertEqual(status, 0, err)
+            (trace,) = read_csv(run_dir / "trace.csv")
+            self.assertIn("not analysed", trace["excluded"])

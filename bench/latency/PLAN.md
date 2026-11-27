@@ -412,6 +412,10 @@ A step is marked **invalid** and excluded from the curves when any of these fail
   p99.99 needs 1,000,000 (milestone 7). Percentiles are nearest rank, exact,
   over every measured row ([`README.md`](README.md#analysing-a-run)).
 
+Steps run with Sōzu's latency trace (`run.py --trace`,
+[`README.md`](README.md#sōzus-latency-trace)) are diagnostic and never on
+the curves; they add their own checks (the dump, page faults, record counts).
+
 A step is shown **with a warning** when the spread of its p99 between the 3
 repetitions, (max − min) / median, is over 10%. `analyze.py` computes the
 spread of every percentile and lists those over 10%; the warning is p99's.
