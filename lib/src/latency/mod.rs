@@ -3,17 +3,21 @@
 //! The design is `doc/latency_trace.md`; this module is its milestone T1. It
 //! holds the cursor that splits one request's time inside a worker into
 //! (phase, kind) cells that add up exactly to the request's total, the pass
-//! token every mutation needs, and the fixed-size record buffer finished
-//! traces are appended to. No protocol code calls it yet: the hooks arrive in
-//! milestone T4.
+//! token every transition takes, the per-worker turn state the event loop
+//! feeds, and the fixed-size record buffer finished traces are appended to.
+//! No protocol code calls it yet: the hooks arrive in milestone T4.
 //!
-//! The vocabulary ([`Phase`], [`Kind`], [`Outcome`], [`Flags`]) is compiled in
-//! every build. The stateful types ([`Tick`], [`Pass`], [`PassCounter`],
-//! [`RequestTrace`], [`Completed`], [`RecordBuffer`]) have two
+//! The vocabulary ([`Phase`], [`Kind`], [`Side`], [`PathFlag`], [`Outcome`],
+//! [`Flags`], [`RecordBufferError`]) is compiled in every build. The stateful
+//! types ([`Tick`], [`Pass`], [`PassCounter`], [`RequestTrace`],
+//! [`Completed`], [`RecordBuffer`]) and the turn functions have two
 //! implementations with the same signatures: the real one with the feature,
 //! and zero-sized no-ops without it, so a hook site needs no `cfg` of its own.
-//! The const block at the bottom of this file proves the no-op versions add
-//! nothing to the structs that will embed them.
+//! `tests::the_public_api_is_the_same_in_both_builds` calls every public item
+//! and is compiled in both builds, so the two can't drift apart.
+//!
+//! A worker built with the feature traces only after [`set_enabled`]: until
+//! then every pass is disabled and every hook returns at once.
 
 #[cfg(feature = "latency-trace")]
 mod clock;
@@ -25,10 +29,13 @@ mod record;
 mod trace;
 
 #[cfg(not(feature = "latency-trace"))]
-pub use self::off::{Completed, Pass, PassCounter, RecordBuffer, RequestTrace, Tick};
+pub use self::off::{
+    Completed, Pass, PassCounter, RecordBuffer, RequestTrace, Tick, is_enabled,
+    record_epoll_return, set_enabled,
+};
 #[cfg(feature = "latency-trace")]
 pub use self::{
-    clock::{Pass, PassCounter, Tick},
+    clock::{Pass, PassCounter, Tick, is_enabled, record_epoll_return, set_enabled},
     record::{RECORD_WORDS, RecordBuffer},
     trace::{Completed, RequestTrace},
 };
@@ -90,7 +97,8 @@ pub enum Kind {
     /// The request could progress, but the worker runs something else.
     Busy,
     /// The request could progress, but the worker is still waking up. Only
-    /// measurable with kernel receive timestamps (milestone T6).
+    /// measurable with kernel receive timestamps (milestone T6), so always
+    /// zero for now.
     Asleep,
     /// Waiting on the client.
     Client,
@@ -117,10 +125,44 @@ impl Kind {
             Kind::Backend => "backend",
         }
     }
+}
 
-    /// A kind that can close a wait: anything but [`Kind::Work`].
-    pub const fn is_wait(self) -> bool {
-        !matches!(self, Kind::Work)
+/// The side whose event started a pass, decided once per pass by the
+/// session's outer wrapper from the token it serves. A trace's wait before the
+/// pass is charged to that side (`doc/latency_trace.md` §2.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Side {
+    Client,
+    Backend,
+}
+
+impl Side {
+    /// The kind a wait on this side is charged to.
+    pub const fn kind(self) -> Kind {
+        match self {
+            Side::Client => Kind::Client,
+            Side::Backend => Kind::Backend,
+        }
+    }
+}
+
+/// The path flags a hook may set. `PIPELINED` and `RETRIED` have their own
+/// entry points (`RequestTrace::start_pipelined`, `RequestTrace::note_retry`),
+/// and `CLAMPED` and `SATURATED` are set by the trace itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PathFlag {
+    /// A 1xx response came before the final one.
+    Interim,
+    /// The response started while the request body was still uploading.
+    OverlappedBody,
+}
+
+impl PathFlag {
+    pub const fn flags(self) -> Flags {
+        match self {
+            PathFlag::Interim => Flags::INTERIM,
+            PathFlag::OverlappedBody => Flags::OVERLAPPED_BODY,
+        }
     }
 }
 
@@ -133,9 +175,9 @@ pub const fn cell_index(phase: Phase, kind: Kind) -> usize {
     phase as usize * Kind::COUNT + kind as usize
 }
 
-/// The name of every cell, in record order (`receive/work`, `receive/busy`,
-/// ...). The dump header (milestone T3) carries these so the analysis never
-/// hard-codes the layout.
+/// Every cell, in record order (`receive/work`, `receive/busy`, ...). The dump
+/// header (milestone T3) carries their names so the analysis never hard-codes
+/// the layout.
 pub fn cell_names() -> impl Iterator<Item = (Phase, Kind)> {
     Phase::ALL
         .into_iter()
@@ -160,12 +202,10 @@ pub enum Outcome {
     Shutdown,
 }
 
-/// Flags a record carries alongside its outcome.
-///
-/// The first four mark paths whose time can land in unexpected cells; a
-/// record carrying any of them is outside the main class the analysis reports
-/// (`doc/latency_trace.md` §2.5). The last two say how the cells were
-/// computed.
+/// The flags a record carries alongside its outcome. The first four mark
+/// paths whose time can land in unexpected cells, which the offline analysis
+/// excludes from its main class (`doc/latency_trace.md` §2.5); the last two
+/// say how the cells were computed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Flags(u16);
 
@@ -184,27 +224,17 @@ impl Flags {
     /// A cell or `unseen_bound` exceeded a record word (4.29 s) and was
     /// saturated.
     pub const SATURATED: Flags = Flags(1 << 5);
-    /// The flags that put a record outside the main class.
-    pub const EXCLUDING: Flags =
-        Flags(Flags::PIPELINED.0 | Flags::INTERIM.0 | Flags::RETRIED.0 | Flags::OVERLAPPED_BODY.0);
 
     pub const fn bits(self) -> u16 {
         self.0
-    }
-
-    pub const fn from_bits(bits: u16) -> Flags {
-        Flags(bits)
     }
 
     pub const fn contains(self, other: Flags) -> bool {
         self.0 & other.0 == other.0
     }
 
-    pub const fn intersects(self, other: Flags) -> bool {
-        self.0 & other.0 != 0
-    }
-
-    pub fn insert(&mut self, other: Flags) {
+    #[cfg_attr(not(feature = "latency-trace"), allow(dead_code))]
+    pub(in crate::latency) fn insert(&mut self, other: Flags) {
         self.0 |= other.0;
     }
 }
@@ -217,23 +247,30 @@ impl std::ops::BitOr for Flags {
     }
 }
 
+/// Why a record buffer couldn't be allocated.
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
+pub enum RecordBufferError {
+    #[error("a buffer of {records} latency-trace records does not fit in memory")]
+    TooLarge { records: usize },
+}
+
 // Without the feature, the types a hook site embeds must add nothing to the
 // structs that hold them. Alignment matters as much as size: a zero-length
 // array of 8-byte words is zero-sized but 8-aligned, and would pad `Stream`.
 #[cfg(not(feature = "latency-trace"))]
 const _: () = {
-    assert!(size_of::<RequestTrace>() == 0);
-    assert!(align_of::<RequestTrace>() == 1);
-    assert!(size_of::<Tick>() == 0);
-    assert!(align_of::<Tick>() == 1);
-    assert!(size_of::<Pass>() == 0);
-    assert!(align_of::<Pass>() == 1);
-    assert!(size_of::<PassCounter>() == 0);
-    assert!(align_of::<PassCounter>() == 1);
+    assert!(size_of::<RequestTrace>() == 0 && align_of::<RequestTrace>() == 1);
+    assert!(size_of::<Tick>() == 0 && align_of::<Tick>() == 1);
+    assert!(size_of::<Pass>() == 0 && align_of::<Pass>() == 1);
+    assert!(size_of::<PassCounter>() == 0 && align_of::<PassCounter>() == 1);
+    assert!(size_of::<Completed>() == 0 && align_of::<Completed>() == 1);
+    assert!(size_of::<RecordBuffer>() == 0 && align_of::<RecordBuffer>() == 1);
 };
 
 #[cfg(test)]
 mod tests {
+    use rusty_ulid::Ulid;
+
     use super::*;
 
     #[test]
@@ -255,30 +292,65 @@ mod tests {
     }
 
     #[test]
-    fn excluding_flags_are_the_four_path_flags() {
-        assert!(Flags::EXCLUDING.contains(Flags::PIPELINED | Flags::INTERIM));
-        assert!(Flags::EXCLUDING.contains(Flags::RETRIED | Flags::OVERLAPPED_BODY));
-        assert!(!Flags::EXCLUDING.intersects(Flags::CLAMPED | Flags::SATURATED));
+    fn path_flags_map_to_their_record_flags() {
+        assert_eq!(PathFlag::Interim.flags(), Flags::INTERIM);
+        assert_eq!(PathFlag::OverlappedBody.flags(), Flags::OVERLAPPED_BODY);
+        assert!(!(Flags::PIPELINED | Flags::INTERIM).contains(Flags::CLAMPED));
     }
 
-    /// Without the feature the whole API is inert: a trace never opens and
-    /// finishing it yields nothing to record.
-    #[cfg(not(feature = "latency-trace"))]
+    /// Calls every public item of the module the way a hook site, the event
+    /// loop or the dump would. It is compiled in both builds, so a signature
+    /// that exists in only one of them fails to compile here. With tracing
+    /// left disabled the run is inert in both builds.
     #[test]
-    fn disabled_api_is_inert() {
-        let mut counter = PassCounter::default();
-        let pass = counter.begin(None, false);
-        let now = pass.now();
+    fn the_public_api_is_the_same_in_both_builds() {
+        assert!(!is_enabled());
+        record_epoll_return(Tick::now());
+        let _: Tick = Tick::default();
+        let _: u64 = Tick::now().as_nanos();
+
+        let mut passes = PassCounter::default();
+        passes.note_yield();
+        let pass: Pass = passes.begin(Side::Client);
+        let timer: Pass = passes.begin_unprompted(Side::Backend);
+        assert!(!pass.is_active() && !timer.is_active());
+        let _: Tick = pass.entry();
+        let now: Tick = pass.now();
+        let stored: Pass = pass.outside();
+        let _ = (Pass::OUTSIDE, stored);
+
         let mut trace = RequestTrace::idle();
-        trace.start(&pass, now, now);
-        trace.advance_to(&pass, now, Phase::Forward, Kind::Client);
+        trace.start(&pass);
+        trace.start_pipelined(&pass, now);
+        trace.touch(&pass);
+        trace.advance_to(&pass, now, Phase::Forward);
+        trace.note_unseen_read(&pass);
+        trace.note_retry(&pass);
+        trace.set_flag(&pass, PathFlag::Interim);
+        trace.leave(&pass, now);
         assert!(!trace.is_open());
-        assert!(
-            trace
-                .finish(&pass, now, Outcome::Proxied, Kind::Client)
-                .is_none()
+        let finished: Option<Completed> = trace.finish(&pass, now, Outcome::Proxied);
+        assert!(finished.is_none());
+        let _ = RequestTrace::default();
+
+        let mut buffer = RecordBuffer::try_with_capacity(4).expect("a small buffer fits");
+        if let Some(done) = finished {
+            let _: bool = buffer.push(done, Ulid::from(1u128), Ulid::from(2u128));
+        }
+        let _: (usize, usize, u64, u64, bool) = (
+            buffer.len(),
+            buffer.capacity(),
+            buffer.dropped(),
+            buffer.clamps(),
+            buffer.is_empty(),
         );
-        let buffer = RecordBuffer::with_capacity(16);
-        assert_eq!(buffer.len(), 0);
+        let _: &[u32] = buffer.words();
+        let mut bytes = Vec::new();
+        buffer
+            .write_to(&mut bytes)
+            .expect("writing to a Vec succeeds");
+        assert!(bytes.is_empty());
+        buffer.clear();
+        let _ = format!("{buffer:?}");
     }
 }

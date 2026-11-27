@@ -1,8 +1,8 @@
 # Latency trace: a per-stage breakdown of request latency
 
 **Status:** in progress. T1, the core module (`lib/src/latency/`), is
-implemented; nothing calls it yet. Written 2026-11-26 and revised the same day
-after three independent reviews (§10). It lives on the `pierre-l/sozu`
+implemented and reviewed; nothing calls it yet. Written 2026-11-26 and revised
+after four independent reviews (§10). It lives on the `pierre-l/sozu`
 fork; whether to propose it upstream will be decided once it is complete.
 
 This document is the design for a `latency-trace` build feature. The feature
@@ -111,17 +111,17 @@ flagged `pipelined`. That start hook is required even though pipelined
 requests are excluded (§2.5): the same pass routes the request, and without it
 the routing hooks would land on an idle trace.
 
-**Where a trace ends.** The end is stamped when the final response's `Forward`
-completes. The stamp sits after the 1xx and 101 handling of
-`ConnectionH1::writable`, next to the access-log call: the interim arms return
-from inside the response-completed block, and a stamp before them would end the
-trace on the interim response. The trace is *finished* in
+**Where a trace ends.** A trace ends where it is *finished*, in
 `Stream::generate_access_log` (`lib/src/protocol/mux/stream.rs`), which every
 way a request ends reaches: normal completion, the timeouts of
 `Mux::timeout_inner`, `Mux::close` through `Mux::log_and_recycle_open_streams`,
-and every early `Close` or `Upgrade` return of `Mux::ready_inner`. If no end
-was stamped (an abort), the end is the finishing tick. Hence the invariant
-**one trace record per access-log line**.
+and every early `Close` or `Upgrade` return of `Mux::ready_inner`. On normal
+completion that call comes right after the final response's last byte is
+written: it sits after the 1xx and 101 handling of `ConnectionH1::writable`,
+whose interim arms return from inside the response-completed block, so the
+trace never ends on an interim response. Hence the invariant **one trace record
+per access-log line**. `generate_access_log` also runs for streams that were
+never traced; finishing an idle trace returns nothing, silently.
 
 ### 2.3 Kinds
 
@@ -138,24 +138,46 @@ response path.
 
 ### 2.4 How kinds are applied
 
-The mux `Context` holds the session's pass state: the current pass id, the
-`epoll_wait` return tick that started the pass (none for a timer pass), and the
-previous pass's exit tick. The outer wrappers (`Mux::ready`, `Mux::timeout`,
-`Mux::close`) stamp the exit after the inner call returns, which covers every
-early return of `Mux::ready_inner`.
+**The turn.** The event loop records each `epoll_wait` return
+(`latency::record_epoll_return`, called by `Server::run` from T2). The state is
+thread-local, because a worker is one thread and `ProxySession::ready` carries
+no tick; e2e workers are threads of one process, so each has its own.
 
-A stream applies the pass state lazily, when one of its hooks fires:
+**The pass.** Each of the session's outer wrappers (`Mux::ready`,
+`Mux::timeout`, `Mux::close` and `Mux::shutting_down`, the last of which drives
+reads and writes through `Mux::drive_frontend_shutdown_io`) starts a `Pass`
+from the session's `PassCounter` and stores it in the mux `Context` for the
+hooks:
 
-1. If it was last touched in an earlier pass, close its `Work` cell at that
-   pass's exit tick.
-2. Pick the wait kind from the stream's state, unchanged while it waited:
-   `Busy` if the session yielded on the loop budget, otherwise `Client` or
-   `Backend` by the side whose readiness the stream waits for.
-3. Close that wait at this pass's `epoll_wait` return (or kernel timestamp).
-4. Open `Busy` from there to the dispatch, then `Work`.
+- `PassCounter::begin(side)` for a pass serving an `epoll_wait` event: the pass
+  carries this turn's return and the previous one;
+- `PassCounter::begin_unprompted(side)` for a timer, a resumed yield or a
+  shutdown drive: no return, so the whole wait goes to `side`;
+- `PassCounter::note_yield` records a loop-budget yield (the mux clears
+  `loop_budget_yielded` right after the pass), so the next pass's waits are
+  `Busy`.
 
-Every tick goes through the clamp. A stream no hook touches keeps waiting. On
-H2 (T10), touched means that a hook fired for that stream.
+The side is decided once per pass, by the wrapper, from the token it serves:
+the frontend's is `Client`, a backend's is `Backend`. Its blind spot: a pass
+woken by one side while a stream waits on the other charges that stream's wait
+to the wrong side. Kept-alive H1 requests don't produce it, since only the side
+being waited on sends; H2 (T10) may need the side per stream.
+
+When the inner call returns, the wrapper calls `leave` on every trace of the
+session (an H1 session has one stream; H2 can add a touched list later), then
+stores `Pass::outside()` back, so a hook running between passes is caught.
+That covers every early return of `Mux::ready_inner`.
+
+**A trace** applies the pass when one of its hooks first runs in it (it is
+*touched*):
+
+1. The wait since the previous pass's exit is closed at this pass's
+   `epoll_wait` return (or kernel timestamp, with T6) and charged to the
+   pass's side, or to `Busy` after a yield.
+2. `Busy` runs from there to the dispatch, then `Work` until `leave` closes it
+   at the pass's exit.
+
+Every tick goes through the clamp. A trace no hook touches keeps waiting.
 
 ### 2.5 Outcomes, flags and the unseen window
 
@@ -255,32 +277,44 @@ interval lands in the right cell: attribution rests on about 20 hook sites, and
 only tests (§6) guard it.
 
 - **No stray durations.** `Tick` is a newtype holding nanoseconds since the
-  worker started, read from `Instant` (§7 for the TSC). Only the loop clock
-  creates one, and it has no public `Sub`.
-- **No second open cell.** `RequestTrace` holds a single cursor. Its cells are
-  private and change only through `advance_to`, `set_kind` and `note_retry`.
-  It is not generic: the connection trace (T8) may not need a cursor at all,
-  and generalizing then is mechanical.
-- **Mutations need a pass.** Every mutation takes a `&Pass`, which only the
-  outer wrappers of §2.4 create and which carries the pass's ticks, so "a
-  transition outside any pass" and "a stale tick" are unrepresentable. Hooks
-  reach it through the mux `Context`.
-- **Recording takes a finished trace.** `finish(t) -> Completed` is the only
-  way to get a `Completed`, which is `#[must_use]`, and the sink accepts
-  nothing else. The sink is a seam: the record buffer of §4 is one sink, and a
-  histogram sink could return later.
+  worker started, read from `Instant` (§7 for the TSC). Only the clock creates
+  one, and it has no public `Sub`.
+- **No second open cell.** `RequestTrace` holds a single cursor (idle,
+  working, or waiting between passes). Its cells are private, and `close_as`
+  is their only writer. It is not generic: the connection trace (T8) may not
+  need a cursor at all, and generalizing then is mechanical.
+- **Every transition takes the `&Pass` it runs in.** A pass is one of three
+  states. *Disabled*, on a worker that doesn't trace, makes every method
+  return at once without reading the clock. *Active* is a real pass. *Outside*
+  is what the wrappers store back between passes. A hook given an outside
+  pass, a stale pass (older than the trace's last), or used on an idle trace
+  is misplaced: it fails a `debug_assert!` and is ignored in release, so a
+  misplaced hook can't charge a wait to `Work`.
+- **Recording takes a finished trace.**
+  `finish(&pass, now, outcome) -> Option<Completed>` is `#[must_use]` and the
+  only way to get a `Completed`, which is not `Clone`. `RecordBuffer::push`
+  takes it by value, so a trace is recorded at most once. `Completed`'s fields
+  are read inside the module only. The buffer is a seam: a histogram sink
+  could return later.
 - **The cursor is independent** of the sink and the clock. The trace doesn't
   feed the access log (§8); this keeps that reversible.
-- **Recycled slots.** The trace lives in a recycled `Stream` slot, so finishing
-  is `mem::replace` with an idle trace. A hook on an idle trace is a
-  `debug_assert!` failure.
+- **Recycled slots.** The trace lives in a recycled `Stream` slot. Finishing
+  resets it to idle but keeps the request's end, so the next request in the
+  slot (kept alive or pipelined) can't start before it.
 - **Phase order** comes from `#[derive(Ord)]`, and `advance_to` takes the
   maximum.
 - **Invariants.** A private `check_invariants()` runs as the post-condition of
-  every public entry point, as `doc/testing.md` requires: Σ cells ==
-  `end − origin`, exactly one open cell, `since` not before `origin`.
-- **Zero cost when off.** Without the feature, `Tick`, `Pass` and
-  `RequestTrace` are zero-sized and the clock is never read:
+  every public entry point, early returns included, as `doc/testing.md`
+  requires: Σ cells == `since − origin`, `since` not before `origin`, the
+  origin not before the previous end, and the negative space (no time in a
+  phase the trace hasn't reached, none in `Asleep` before T6, nothing in an
+  idle trace).
+- **The same API in both builds.** One test, compiled with and without the
+  feature, calls every public item, so a signature that exists in only one
+  build fails to compile.
+- **Zero cost when off.** Without the feature, `Tick`, `Pass`, `PassCounter`,
+  `RequestTrace`, `Completed` and `RecordBuffer` are zero-sized and the clock is
+  never read:
 
   ```rust
   #[cfg(not(feature = "latency-trace"))]
@@ -328,10 +362,16 @@ without access logs, so there the origin tick and the session id are the keys.
 - A 70 s benchmark step at 30k req/s is 2.1M records, about 370 MB. Sōzu's
   resident memory in a traced run therefore goes from about 14 MB to several
   hundred.
-- It is anonymous memory, prefaulted by writing to every page at start, not
-  merely zeroed (a zeroed allocation isn't faulted in). The dump reports the
-  worker's minor-fault count, which must stay flat over a step.
-- When it is full, recording stops and drops are counted.
+- It is anonymous memory, prefaulted by writing every word at start
+  (`RecordBuffer::try_with_capacity`): a zeroed allocation isn't faulted in,
+  and since the allocation isn't page-aligned, one write per page could miss
+  the last. The dump reports the worker's minor-fault count, which must stay
+  flat over a step.
+- `RecordBuffer::try_with_capacity` returns an error for a capacity that
+  can't be allocated, so T3 can reject a bad environment value.
+- When it is full, recording stops and drops are counted. The buffer also adds
+  up the clamps of its records for the dump header, and writes its words
+  little-endian (`RecordBuffer::write_to`).
 
 **The dump.**
 
@@ -426,8 +466,10 @@ the fork. The fork has no CI runs (its workflows target the upstream
 
 - **T0, this document.**
 - **T1, core module** (`lib/src/latency/`, feature `latency-trace` in `lib`
-  and `bin`, off by default): `Tick` from `Instant`, `Pass`, `RequestTrace`,
-  `Completed`, outcomes and flags, the record sink and buffer. The feature
+  and `bin`, off by default): `Tick` from `Instant`, the turn state
+  (`record_epoll_return`, `set_enabled`), `PassCounter` and `Pass`,
+  `RequestTrace`, `Completed`, outcomes and flags, the record buffer. The
+  feature
   tables in `CLAUDE.md` and `doc/getting_started.md` gain the feature, with
   the `--all-features` warning. It also adds a 20-line measurement of the cost
   per clock read (`Instant::now` and a raw `rdtsc`), run on the benchmark host,
@@ -437,10 +479,13 @@ the fork. The fork has no CI runs (its workflows target the upstream
     negative cell, and count every clamp;
   - an earlier-phase `advance_to` is a no-op;
   - the zero-size and alignment checks in a build without the feature;
-  - a full buffer stops recording and counts drops.
-- **T2, worker-loop accounting** in `Server::run` (`lib/src/server.rs`).
-- **T3, switch and dump**: the environment variables, `sozu metrics clear`,
-  the shutdown dump, the file format (§4).
+  - a full buffer stops recording and counts drops;
+  - misplaced hooks (outside a pass, a stale pass, an idle trace) are caught;
+  - the same public API in both builds.
+- **T2, worker-loop accounting** in `Server::run` (`lib/src/server.rs`), which
+  also calls `record_epoll_return`.
+- **T3, switch and dump**: the environment variables (`set_enabled` at worker
+  start), `sozu metrics clear`, the shutdown dump, the file format (§4).
 - **T4, HTTP/1.1 request hooks**, enough for S1–S3:
   - request start: `ConnectionH1::readable` (`lib/src/protocol/mux/h1.rs`),
     and the keep-alive recycle branch of `ConnectionH1::writable`;
@@ -448,15 +493,17 @@ the fork. The fork has no CI runs (its workflows target the upstream
     `Mux::consult_ip_gate`;
   - connected: `Router::decide_after_gate` and the
     `BackendStatus::Connecting` arm of `Mux::ready_inner`;
-  - request sent, first response byte, response headers parsed, response
-    forwarded: `ConnectionH1::writable` and `ConnectionH1::readable`, with the
-    end stamp after the 1xx and 101 handling;
+  - request sent, first response byte, response headers parsed:
+    `ConnectionH1::writable` and `ConnectionH1::readable`;
   - flags: `note_retry` where `ReplayOnFreshBackend` and the connect retry
-    relink the stream, `interim` in the 1xx arms, `pipelined` in the recycle
-    branch;
-  - finish: `Stream::generate_access_log`;
-  - pass state: the outer wrappers `Mux::ready`, `Mux::timeout` and
-    `Mux::close`.
+    relink the stream, `set_flag(PathFlag::Interim)` in the 1xx arms,
+    `start_pipelined` in the recycle branch;
+  - unseen windows: `note_unseen_read` on the reads that bring a request's
+    first bytes and the backend's first response bytes;
+  - finish: `Stream::generate_access_log`, after the 1xx and 101 handling;
+  - pass state: the outer wrappers `Mux::ready`, `Mux::timeout`, `Mux::close`
+    and `Mux::shutting_down`, with the side taken from the token served, and
+    `PassCounter::note_yield` where the session yields on its loop budget.
 
   End-to-end tests: `sozu-e2e` gets an opt-in `latency-trace` feature that
   forwards to `sozu-lib`, so `cargo test --workspace` keeps compiling the
@@ -626,7 +673,7 @@ None at the moment.
 
 ## 10. Revision history
 
-All on 2026-11-26.
+Items 1–6 on 2026-11-26.
 
 1. First draft.
 2. After a first review: clamped ticks, "at least this phase" hooks, traces
@@ -643,3 +690,11 @@ All on 2026-11-26.
    `RequestTrace`, a flat loop accounting with a `Metrics` activity, no
    generation counter, no reachable-kinds map, no debug `Drop` check, and a
    shorter document.
+7. After a review of T1's code, on 2026-11-27: the pass gains disabled and
+   outside states, so a worker that doesn't trace pays one branch per hook and
+   a hook between passes is caught; the `epoll_wait` returns reach passes
+   through a thread-local turn state; the side a wait is charged to is decided
+   once per pass, by the wrapper; `Mux::shutting_down` joins the wrappers;
+   `start` derives the origin and the trace keeps the previous end; finishing
+   an idle trace is silent; `push` takes the trace by value; the end stamp
+   (`mark_end`) is gone, since the trace ends where it is finished.
