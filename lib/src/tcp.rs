@@ -3973,13 +3973,14 @@ mod tests {
     }
 }
 
-/// The latency trace's loop accounting (`doc/latency_trace.md` §2.5), run
-/// for real: a TCP worker with a record buffer installed accepts a few
-/// connections and is soft-stopped. Only what must hold whatever the timing
-/// is asserted.
+/// The latency trace run for real (`doc/latency_trace.md` §2.5, §4): a TCP
+/// worker with a record buffer installed accepts a few connections, is
+/// soft-stopped, and writes its dump after its event loop returns, as
+/// `begin_worker_process` (`bin/src/worker.rs`) does. Only what must hold
+/// whatever the timing is asserted.
 #[cfg(all(test, feature = "latency-trace"))]
 mod latency_trace_tests {
-    use std::{net::TcpStream, thread, time::Instant};
+    use std::{fs, net::TcpStream, thread, time::Instant};
 
     use sozu_command::{
         channel::Channel,
@@ -3989,28 +3990,35 @@ mod latency_trace_tests {
 
     use super::testing::start_tcp_worker;
     use crate::{
-        latency::{self, Activity, RecordBuffer, Tick},
+        latency::{self, RECORD_WORDS, TraceSettings},
         testing::provide_port,
     };
 
     #[test]
-    fn a_real_worker_loop_splits_its_wall_time() {
+    fn a_real_worker_loop_dumps_its_split_at_exit() {
         let port = provide_port();
         let config = ListenerBuilder::new_tcp(SocketAddress::new_v4(127, 0, 0, 1, port))
             .to_tcp(None)
             .expect("a TCP listener config");
         let (mut command, channel) = Channel::generate(1000, 10000).expect("a command channel");
         command.blocking().expect("a blocking command channel");
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let settings = TraceSettings {
+            dir: dir.path().into(),
+            capacity: 16,
+        };
+        let path = settings.dump_path(1);
 
+        let dump = path.clone();
         let worker = thread::spawn(move || {
-            latency::install(RecordBuffer::try_with_capacity(16).expect("a small buffer"));
+            settings.install().expect("a small buffer");
             let started = latency::now();
             start_tcp_worker(config, 16, 16384, channel).expect("the worker runs");
             let wall = latency::now().as_nanos() - started.as_nanos();
-            let accounting = latency::with_loop_accounting(std::mem::take);
+            latency::write_dump(&dump).expect("the dump is written");
             let epoll_wait = (latency::epoll_wait_entry(), latency::epoll_return());
             let _ = latency::uninstall();
-            (wall, accounting, epoll_wait)
+            (wall, epoll_wait)
         });
 
         // A few connections give the loop events to dispatch; with no
@@ -4031,18 +4039,40 @@ mod latency_trace_tests {
                 content: RequestType::SoftStop(SoftStop {}).into(),
             })
             .expect("the soft stop is sent");
+        let (wall, (entry, returned)) = worker.join().expect("the worker thread");
+        assert!(entry.is_set() && entry <= returned);
 
-        let (wall, accounting, (entry, returned)) = worker.join().expect("the worker thread");
-        let attributed: u64 = Activity::ALL.iter().map(|&a| accounting.total(a)).sum();
-        for activity in Activity::ALL {
-            assert!(accounting.total(activity) > 0, "{activity:?} was measured");
-        }
+        let bytes = fs::read(&path).expect("the dump exists");
+        let newline = bytes
+            .iter()
+            .position(|&b| b == b'\n')
+            .expect("a header line");
+        let header: serde_json::Value =
+            serde_json::from_slice(&bytes[..newline]).expect("the header is JSON");
+        let loop_ns: Vec<u64> = header["loop_ns"]
+            .as_array()
+            .expect("the loop totals")
+            .iter()
+            .map(|total| total.as_u64().expect("a total"))
+            .collect();
         assert!(
-            attributed <= wall,
-            "{attributed} ns attributed within {wall} ns"
+            loop_ns.iter().all(|&total| total > 0),
+            "every activity: {loop_ns:?}"
         );
-        assert!(accounting.turns() >= 1);
-        assert!(entry.is_set() && entry <= returned && returned != Tick::UNSET);
+        assert!(
+            loop_ns.iter().sum::<u64>() <= wall,
+            "{loop_ns:?} within {wall} ns"
+        );
+        let turns: u64 = header["busy_buckets"]
+            .as_array()
+            .expect("the busy buckets")
+            .iter()
+            .map(|count| count.as_u64().expect("a count"))
+            .sum();
+        assert!(turns >= 1);
+        // TCP sessions write no request records; the length must still match.
+        let records = header["records"].as_u64().expect("a record count") as usize;
+        assert_eq!(bytes.len() - newline - 1, records * RECORD_WORDS * 8);
     }
 }
 

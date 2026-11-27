@@ -82,6 +82,9 @@ pub enum WorkerError {
     /// process is a copy of the main process (see [`fork_main_into_worker`]).
     #[error("could not spawn child process: {0}")]
     SpawnChild(std::io::Error),
+    #[cfg(feature = "latency-trace")]
+    #[error("could not set up the latency trace: {0}")]
+    LatencyTrace(sozu_lib::latency::TraceSettingsError),
 }
 
 /// Called within a worker process, this starts the actual proxy.
@@ -243,6 +246,38 @@ pub fn begin_worker_process(
             scm_err,
         })?;
 
+    // Latency trace (`doc/latency_trace.md` §4): a worker started with
+    // `SOZU_LATENCY_TRACE_DIR` installs its prefaulted record buffer before its
+    // event loop, and a bad setting fails the start rather than run untraced.
+    // The reason is logged here: returning drops the channel to the main
+    // process, which kills a worker whose channel closes before `main` could
+    // print the error.
+    #[cfg(feature = "latency-trace")]
+    let latency_trace = match sozu_lib::latency::TraceSettings::parse(
+        std::env::var_os("SOZU_LATENCY_TRACE_DIR"),
+        std::env::var_os("SOZU_LATENCY_TRACE_CAPACITY"),
+    )
+    .and_then(|settings| {
+        if let Some(settings) = &settings {
+            settings.install()?;
+        }
+        Ok(settings)
+    }) {
+        Ok(settings) => settings,
+        Err(error) => {
+            error!("could not set up the latency trace: {}", error);
+            LOGGER.with(|logger| logger.borrow_mut().flush());
+            return Err(WorkerError::LatencyTrace(error));
+        }
+    };
+    #[cfg(feature = "latency-trace")]
+    if let Some(settings) = &latency_trace {
+        info!(
+            "latency trace on: {} records, dumped to {:?} at exit",
+            settings.capacity, settings.dir
+        );
+    }
+
     let mut server = Server::try_new_from_config(
         worker_to_main_channel,
         worker_to_main_scm_socket,
@@ -255,6 +290,16 @@ pub fn begin_worker_process(
     info!("starting event loop");
     server.run();
     info!("ending event loop");
+    // The latency trace's dump, while `server` and its channel to the main
+    // process are still alive, for the same reason as the log flush below.
+    #[cfg(feature = "latency-trace")]
+    if let Some(settings) = &latency_trace {
+        let path = settings.dump_path(std::process::id());
+        match sozu_lib::latency::write_dump(&path) {
+            Ok(()) => info!("latency trace dumped to {:?}", path),
+            Err(error) => error!("could not dump the latency trace to {:?}: {}", path, error),
+        }
+    }
     // Drain the log buffers while `server`, and with it the channel to the
     // main process, is still alive. The main process answers that channel
     // closing with `SIGKILL` (`Server::close_worker`), and the channel closes

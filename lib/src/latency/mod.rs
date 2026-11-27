@@ -1,7 +1,7 @@
 //! Per-request latency trace, behind the `latency-trace` feature.
 //!
-//! The design is `doc/latency_trace.md`; this module is its milestones T1 and
-//! T2. A request records the time it reached each [`Mark`], and nothing else
+//! The design is `doc/latency_trace.md`; this module is its milestones T1 to
+//! T3. A request records the time it reached each [`Mark`], and nothing else
 //! happens at run time. The offline analysis turns the differences between
 //! consecutive marks into the breakdown's cells, which add up to the request's
 //! total by construction. The worker loop's wall time is split separately, by
@@ -22,10 +22,15 @@ use std::{
 
 use rusty_ulid::Ulid;
 
+mod dump;
 mod event_loop;
 mod record;
 
 pub use self::{
+    dump::{
+        DEFAULT_CAPACITY, FORMAT_VERSION, MAX_CAPACITY, TraceSettings, TraceSettingsError,
+        write_dump,
+    },
     event_loop::{Activity, LoopAccounting, enter_activity, with_loop_accounting},
     record::{RECORD_WORDS, RecordBuffer, RecordBufferError},
 };

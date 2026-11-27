@@ -1,7 +1,8 @@
 # Latency trace: a per-stage breakdown of request latency
 
-**Status:** in progress. T1, the core module (`lib/src/latency/`), and T2,
-the worker-loop accounting, are implemented; no request hook exists yet.
+**Status:** in progress. T1 (the core module, `lib/src/latency/`), T2 (the
+worker-loop accounting) and T3 (the switch and the dump) are implemented; no
+request hook exists yet.
 Written 2026-11-26, revised after six independent reviews, and simplified on
 2026-11-27 (§10). It lives on the `pierre-l/sozu` fork; whether to propose it
 upstream will be decided once it is complete.
@@ -247,21 +248,17 @@ Each activity keeps cumulative nanoseconds, and each turn's non-idle time
 power-of-two buckets: bucket `i` holds `[2^i, 2^(i+1))` nanoseconds, and
 bucket 0 also holds 0. The buckets' sum is the number of turns.
 
-The dump also reads the thread's CPU time (`CLOCK_THREAD_CPUTIME_ID`). It
-doesn't isolate preemption: `Idle` is wall time, and the `epoll_wait` call's
-own CPU (entering and leaving the syscall, the scan for ready events) is in
-it. So the non-idle time per request comes out below the 34–38 µs of CPU per
-request, by about the cost of the calls, and the thread's CPU minus the
-non-idle time is "CPU spent inside `epoll_wait` minus preemption". If
-preemption matters, the dump can add the thread's involuntary context
-switches (`ru_nivcsw` from `getrusage(RUSAGE_THREAD)`), which show it
-directly.
+`Idle` is wall time, and the `epoll_wait` call's own CPU (entering and leaving
+the syscall, the scan for ready events) is in it. So the non-idle time per
+request comes out below the 34–38 µs of CPU per request that `run.py`
+measures from `/proc`, by about the cost of the calls. Preemption is read
+directly from `/proc` too (§4).
 
 **The totals can't be cut offline.** Records drop the warm-up by their
-`RequestEpoll`; the loop accounting is one set of totals for everything since
-the previous dump, the 10 s warm-up, the time between steps and idle turns
-included. A per-request split divides by all the records of the same dump, not
-by the ones kept after the warm-up cut.
+`RequestEpoll`; the loop accounting is one set of totals for the whole proxy
+run, the 10 s warm-up, `run.py`'s route checks and the idle time before and
+after the step included. A per-request split divides by all the records of the
+same dump, not by the ones kept after the warm-up cut.
 
 This explains the `busy` cells (what the worker did while a ready request
 waited) and splits the 34–38 µs of CPU per request. Access-log rendering has
@@ -353,52 +350,65 @@ line. The benchmark runs without access logs, so there the session id and the
 
 **The buffer.**
 
-- Its capacity is a parameter, set with the directory
-  (`SOZU_LATENCY_TRACE_CAPACITY`, in records). E2E workers are threads of the
-  test process (`Worker::start_new_worker`, `e2e/src/sozu/worker.rs`), so each
-  test sets a small capacity.
-- A 70 s benchmark step at 30k req/s is 2.1M records, about 250 MB. Sōzu's
-  resident memory in a traced run therefore goes from about 14 MB to a few
-  hundred.
+- Its capacity is `SOZU_LATENCY_TRACE_CAPACITY` records, `DEFAULT_CAPACITY`
+  (3M, about 360 MB) when unset, at most `MAX_CAPACITY` (16M, about 1.9 GB).
+  The maximum is a fixed constant rather than a bound derived from the host:
+  with memory overcommit, a buffer too large for the host would be accepted
+  and then fail while it is prefaulted. A traced benchmark run holds one step,
+  70 s at up to about 40k req/s.
+- Sōzu's resident memory in a traced run therefore goes from about 14 MB to a
+  few hundred.
 - It is anonymous memory, prefaulted by writing every word at start
   (`RecordBuffer::try_with_capacity`): a zeroed allocation isn't faulted in,
   and since the allocation isn't page-aligned, one write per page could miss
-  the last. The dump reports the worker's minor-fault count, which must stay
-  flat over a step.
-- `RecordBuffer::try_with_capacity` returns an error for a capacity whose
-  size overflows or that the allocator refuses. With memory overcommit, a
-  capacity too large for the host can still be accepted and then fail while
-  it is prefaulted, so T3 also caps the environment value.
-- When it is full, recording stops and drops are counted. It writes its words
-  little-endian (`RecordBuffer::write_to`).
+  the last.
+- When it is full, recording stops and drops are counted.
 
-**The dump.**
+**The dump: once, when the worker exits.**
 
-- `SOZU_LATENCY_TRACE_DIR` and `SOZU_LATENCY_TRACE_CAPACITY` are read once, in
-  `begin_worker_process` (`bin/src/worker.rs`), and passed into `Server`; `lib`
-  never reads the environment. Workers inherit them: `fork_main_into_worker`
+- `begin_worker_process` (`bin/src/worker.rs`) reads `SOZU_LATENCY_TRACE_DIR`
+  and `SOZU_LATENCY_TRACE_CAPACITY` and hands them to `TraceSettings::parse`
+  (`lib/src/latency/dump.rs`); `lib` never reads the environment. No
+  directory means no trace. A directory that doesn't exist, or a capacity that
+  isn't a number between 1 and `MAX_CAPACITY`, fails the worker's start, so a
+  traced run never silently runs untraced. The reason is logged before the
+  worker returns, since the main process kills a worker whose channel closes
+  before `main` could print it.
+- Workers inherit the variables: `fork_main_into_worker`
   (`bin/src/worker.rs`) and `fork_main_into_new_main` (`bin/src/upgrade.rs`)
-  exec without clearing
-  the environment. A hot upgrade keeps the old master's environment, so
-  changing them takes a master restart.
-- A worker built with the feature handles `sozu metrics clear`
-  (`MetricsConfiguration::Clear`, already handled by `LocalDrain::configure` in
-  `lib/src/metrics/local_drain.rs`) by writing its buffer and loop accounting
-  to a file, then resetting both. It also writes the file when it shuts down.
-  No command, protobuf message or configuration key is added.
-- The file is `latency-<pid>-<worker id>-<sequence>.bin`, written under a
-  temporary name and renamed, so several dumps from one proxy start never
-  overwrite each other. Its header holds a format version, the mark names, the
-  record and drop counts, the loop accounting, the fault and
-  CPU-time readings, and one (tick, wall-clock) pair.
-- **The benchmark dumps only at the end of a step.** A step is one 70 s oha
-  run whose first 10 s are discarded, so a "clear after warm-up" would fire
-  under load and write about 30 MB inside the measured window. The warm-up is
-  cut offline by each record's `RequestEpoll` instead, as `analyze.py` already
-  does for oha's rows.
-- A dump of several hundred MB takes a fraction of a second on tmpfs, against
-  a CLI timeout of 1 s by default (`ctl_command_timeout`), so `run.py` passes
-  `--timeout`.
+  exec without clearing the environment. A hot upgrade keeps the old master's
+  environment, so changing them takes a master restart.
+- The buffer is installed before `Server::run`, on the worker's thread, and
+  never uninstalled: an uninstall and reinstall would charge the whole gap to
+  the activity the loop was in.
+- After `Server::run` returns (a soft stop, a hard stop, or the command
+  channel closing), `latency::write_dump` writes the file while `server`, and
+  its channel to the main process, is still alive, next to the log flush. The
+  main process exits without waiting for its worker, which writes its dump as
+  an orphan; `run.py` gives it 10 s (`wait_gone`) before a kill. A panic
+  unwinds past the dump, but a run that panics is invalid anyway.
+- The file is `latency-<pid>.bin`, written under a `.tmp` name and renamed,
+  so a dump cut short by a kill shows up as a missing file, never as a
+  truncated one. It is one JSON header line (`format`, `record_words`,
+  `marks`, `records`, `dropped`, `activities`, `loop_ns`, `busy_buckets`,
+  and an adjacent `tick_ns`/`wall_ns` pair to place ticks on the wall clock),
+  then the records as little-endian `u64` words. The analysis checks the
+  file's length against `records`.
+- No command, protobuf message or configuration key is added, and nothing
+  runs inside the event loop.
+- **One traced step per proxy start.** The dump covers the whole proxy run,
+  so the benchmark starts Sōzu once per traced step (about a second, against
+  a 70 s step). Each traced step then also starts from a fresh worker. The
+  records are cut to the step's measured window by their `RequestEpoll`, not
+  by position: `run.py`'s route checks before the step land in the buffer
+  too.
+- **CPU, page faults and preemption come from `/proc`, not from the dump.**
+  `run.py` already samples the worker's `/proc/<pid>/stat` every second, so
+  it can read the CPU time and the minor-fault count over exactly the
+  measured window, which the dump couldn't. `/proc/<pid>/schedstat` gives the
+  on-CPU time and the run-queue wait in nanoseconds, and `/proc/<pid>/status`
+  the involuntary context switches, which show preemption directly. All three
+  are readable for the hardened worker without root.
 
 **The analysis** (`analyze.py`, standard library only, as today). A review run
 on 1.8M records of an earlier, larger format took about 23 s and 1.3 GB of
@@ -485,18 +495,13 @@ the fork. The fork has no CI runs (its workflows target the upstream
 - **T2, worker-loop accounting** in `Server::run` (`lib/src/server.rs`), which
   also calls `record_epoll_wait` with the ticks around `epoll_wait` (§2.5).
   Done; it records nothing until T3 installs the buffer.
-- **T3, switch and dump**: the environment variables, read at worker start;
-  the record buffer installed there (`latency::install`, with the capacity
-  capped below what the host can hold, since overcommit would otherwise accept
-  it); `sozu metrics clear`; the shutdown dump; the file format (§4). Two
-  rules keep the loop accounting honest:
-  - the buffer is installed at worker start and never uninstalled before the
-    worker exits; the dump reaches it through `latency::with_buffer`. An
-    uninstall and reinstall would charge the whole gap to the activity the loop
-    was in;
-  - the dump writes the file first, then takes the loop accounting with
-    `with_loop_accounting(std::mem::take)` and reads the thread's CPU time, so
-    the write and the rest of that turn count in neither window.
+- **T3, switch and dump**, done: `TraceSettings` and `write_dump`
+  (`lib/src/latency/dump.rs`), and their use in `begin_worker_process`
+  (`bin/src/worker.rs`): the environment variables are read at worker start,
+  the buffer is installed before the event loop, and the dump is written once
+  after it returns (§4). Tests: the settings' parsing and rejections, the dump
+  format, and a real TCP worker loop that writes and reads back its dump
+  (`tcp::latency_trace_tests`).
 - **T4, HTTP/1.1 hooks**, enough for S1 and S2 (S3 needs the field of §2.2):
   - the twelve marks of §2.1 at the sites listed there. The request's first
     three marks go on the first frontend read that returns bytes, not on the
@@ -522,9 +527,17 @@ the fork. The fork has no CI runs (its workflows target the upstream
   - one record per access-log line, matched by request id.
 - **T5, benchmark plumbing** (branch `bench/http-latency`), before kernel
   timestamps, so T6's own perturbation has a reference:
-  - `run.py` runs traced steps separately from the published ones, sets the
-    two environment variables, dumps at the end of each step with `--timeout`,
-    and keeps the files;
+  - `run.py` runs traced steps separately from the published ones, one step
+    per proxy start, with the two environment variables set, and keeps each
+    run's `latency-<pid>.bin`. The untraced reference runs of the overhead
+    comparison also start the proxy once per step, so the comparison doesn't
+    mix the feature with the fresh-start effect;
+  - a traced step fails if the worker didn't stop by itself (`run.py`'s
+    `worker_stopped`), if its dump is missing, or if the dump's length doesn't
+    match its `records`;
+  - `run.py` reads the worker's CPU time, minor faults, run-queue wait and
+    involuntary context switches from `/proc` at the measured window's start
+    and end (§4);
   - `analyze.py` reads the dumps (§4), cuts the warm-up by `RequestEpoll`,
     computes the cells, and draws the band breakdown as stacked bars per rate
     with every cell (`asleep` as its own segment once T6 exists);
@@ -534,7 +547,8 @@ the fork. The fork has no CI runs (its workflows target the upstream
     - no negative `Ti` on any session;
     - `forward` has one mode, which shows each response was written in one
       pass (§2.2);
-    - the minor-fault count stays flat, and nothing is dropped;
+    - the minor-fault count stays flat over the measured window, and nothing
+      is dropped;
     - the loop totals are divided by all the records of their dump, since
       they can't be cut by the warm-up (§2.5);
     - on means, `mean(client latency through Sōzu) − mean(baseline client
@@ -664,6 +678,8 @@ half of it. If it is, it goes behind the same `Tick` type:
 - **`Instant` first; the TSC only above a measured threshold** (§7).
 - **No outcomes or flags.** Incomplete and out-of-order records are excluded
   and counted (§2.3).
+- **One dump, when the worker exits**, one traced step per proxy start, with
+  CPU, faults and preemption read from `/proc` (§4).
 - **S1 and S2 first, then each piece before the scenario that needs it** (§6).
   S3 needs the in-pass time field of §2.2.
 
@@ -683,6 +699,7 @@ These reverse earlier decisions of this document:
 | Zero-sized stand-ins for a build without the feature | The module and its hook sites are `#[cfg(feature = "latency-trace")]` | Less code, and nothing is compiled without the feature |
 | A `Recorder` loop activity measuring the trace's bookkeeping | Dropped | Its two clock reads cost more than the record write they would time |
 | A separate on/off switch (`set_enabled`) | Installing the record buffer turns recording on | One switch instead of two that must agree |
+| A dump on each `sozu metrics clear`, with sequence numbers, a reset rule, CPU and fault readings inside Sōzu, and `--timeout` on the CLI | One dump when the worker exits; one traced step per proxy start; CPU, faults and preemption from `/proc` | About half the code and nothing inside the event loop. The on-demand dump's loop totals also included the warm-up, and `/proc` covers exactly the measured window, which the dump couldn't |
 
 ## 9. Open questions
 
@@ -739,3 +756,7 @@ Items 1–6 on 2026-11-26.
     CPU time shows and notes that the totals can't be cut offline; the bucket
     index is `ilog2`, `turns` is the buckets' sum, and a test runs a real TCP
     worker loop with recording on.
+12. T3 landed, on 2026-11-27, as a dump written once when the worker exits
+    rather than on `sozu metrics clear`, after an independent review of the two
+    options: one traced step per proxy start, CPU, faults and preemption read by
+    `run.py` from `/proc`, and a fixed maximum capacity.
