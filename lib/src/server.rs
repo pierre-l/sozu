@@ -1904,6 +1904,13 @@ impl Server {
 
             let timeout = self.reset_loop_time_and_get_timeout();
 
+            // Latency trace (`doc/latency_trace.md` §2.5): the loop enters
+            // `epoll_wait`. A no-op on a worker that doesn't record.
+            #[cfg(feature = "latency-trace")]
+            let wait_entry = crate::latency::now();
+            #[cfg(feature = "latency-trace")]
+            crate::latency::enter_activity(crate::latency::Activity::Idle, wait_entry);
+
             match self.poll.poll(&mut events, timeout) {
                 Ok(_) => self.current_poll_errors = 0,
                 Err(error) => {
@@ -1924,6 +1931,15 @@ impl Server {
                 (after_epoll - self.loop_start).as_millis()
             );
             self.loop_start = after_epoll;
+
+            // Latency trace: the `epoll_wait` call's entry and return, for
+            // the request marks that need them, and the start of dispatch.
+            #[cfg(feature = "latency-trace")]
+            {
+                let wait_return = crate::latency::tick_of(after_epoll);
+                crate::latency::record_epoll_wait(wait_entry, wait_return);
+                crate::latency::enter_activity(crate::latency::Activity::Dispatch, wait_return);
+            }
 
             // Before `send_queue`, so an expiry event leaves on this turn.
             tick_metric_detail_leases(after_epoll);
@@ -2013,6 +2029,11 @@ impl Server {
                 }
             }
             self.handle_remaining_readiness();
+
+            // Latency trace: the turn's events are served.
+            #[cfg(feature = "latency-trace")]
+            crate::latency::enter_activity(crate::latency::Activity::Other, crate::latency::now());
+
             self.create_sessions();
 
             self.should_poll_at = TIMER.with(|timer| timer.borrow().next_poll_date());
@@ -2024,6 +2045,13 @@ impl Server {
             // fail-open). Non-blocking; no-op when no UDP cluster has health
             // configured.
             self.udp.borrow_mut().health_poll();
+
+            // Latency trace: the per-turn gauges and the metrics send.
+            #[cfg(feature = "latency-trace")]
+            crate::latency::enter_activity(
+                crate::latency::Activity::Metrics,
+                crate::latency::now(),
+            );
 
             // Frontend session gauges. `client.connections` keeps the
             // per-event signal from `SessionManager::incr/decr`; the rest
@@ -2107,6 +2135,11 @@ impl Server {
             METRICS.with(|metrics| {
                 (*metrics.borrow_mut()).send_data();
             });
+
+            // Latency trace: back to the loop's own bookkeeping until the next
+            // `epoll_wait`.
+            #[cfg(feature = "latency-trace")]
+            crate::latency::enter_activity(crate::latency::Activity::Other, crate::latency::now());
 
             if self.shutting_down.is_some() && self.shut_down_sessions() {
                 return;

@@ -21,9 +21,13 @@ use std::{
 
 use rusty_ulid::Ulid;
 
+mod event_loop;
 mod record;
 
-pub use self::record::{RECORD_WORDS, RecordBuffer, RecordBufferError};
+pub use self::{
+    event_loop::{Activity, LoopAccounting, enter_activity, with_loop_accounting},
+    record::{RECORD_WORDS, RecordBuffer, RecordBufferError},
+};
 
 /// The instant every tick counts from. Set by the process's first read.
 static EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -87,6 +91,17 @@ pub fn now() -> Tick {
     // Unset is 0, so a real tick is at least 1; `u64` nanoseconds cover 584
     // years of uptime.
     Tick((epoch.elapsed().as_nanos() as u64).max(1))
+}
+
+/// The tick of an `Instant` already read, without reading the clock again,
+/// or [`Tick::UNSET`] when this worker doesn't record. The event loop uses it
+/// for the `epoll_wait` return it already reads.
+pub fn tick_of(instant: Instant) -> Tick {
+    if !is_enabled() {
+        return Tick::UNSET;
+    }
+    let epoch = EPOCH.get_or_init(Instant::now);
+    Tick((instant.saturating_duration_since(*epoch).as_nanos() as u64).max(1))
 }
 
 /// Records an `epoll_wait` call of this worker's loop, for the hooks that
@@ -311,6 +326,18 @@ mod tests {
         trace.mark(Mark::Routed, Tick::from_nanos(40));
         assert!(!record(&mut trace, ulid, ulid));
         assert!(!trace.is_started());
+    }
+
+    #[test]
+    fn an_instant_already_read_converts_without_a_new_read() {
+        assert_eq!(tick_of(Instant::now()), Tick::UNSET, "not recording");
+        install(small_buffer());
+        let before = now();
+        let instant = Instant::now();
+        let after = now();
+        let converted = tick_of(instant);
+        let _ = uninstall();
+        assert!(before <= converted && converted <= after);
     }
 
     #[test]

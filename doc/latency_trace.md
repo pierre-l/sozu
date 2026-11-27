@@ -1,7 +1,7 @@
 # Latency trace: a per-stage breakdown of request latency
 
-**Status:** in progress. T1, the core module (`lib/src/latency/`), is
-implemented; nothing calls it yet. Written 2026-11-26, revised after five
+**Status:** in progress. T1, the core module (`lib/src/latency/`), and T2,
+the worker-loop accounting, are implemented; no request hook exists yet. Written 2026-11-26, revised after five
 independent reviews, and simplified on 2026-11-27 (§10). It lives on the `pierre-l/sozu`
 fork; whether to propose it upstream will be decided once it is complete.
 
@@ -223,25 +223,34 @@ The two add up to `R − A`, and the request's total then starts at
 ### 2.5 The worker-loop accounting
 
 The worker thread's wall time is split separately from requests, since loop
-activities recur every turn and never finish. `Server::run` stamps three
-loop-level boundaries per turn; the rest are leaf accumulators measured where
-they happen and subtracted from `Dispatch`:
+activities recur every turn and never finish (`LoopAccounting`,
+`lib/src/latency/event_loop.rs`). `Server::run` tells it which activity the
+loop enters at five points of each turn, and the time since the previous point
+goes to the activity the loop was in:
 
-| Activity | Covers |
-|---|---|
-| `Idle` | blocked in `epoll_wait`, bounded by the clock read `Server::reset_loop_time_and_get_timeout` already makes and the existing `after_epoll` read; the same two ticks feed `latency::record_epoll_wait` |
-| `Dispatch` | sessions' passes |
-| `Metrics` | the dozen-odd `gauge!` updates and the metrics send of each turn, a per-turn fixed cost that is a prime suspect for Sōzu's CPU per request at low rates |
-| `AccessLog` | rendering and writing access-log records (off in the benchmark, which runs `log_level = "warn"`) |
-| `Other` | the rest: accept queue, timers, command channel, housekeeping |
+| Activity | Covers | Entered |
+|---|---|---|
+| `Idle` | blocked in `epoll_wait` | just before `epoll_wait` |
+| `Dispatch` | the turn's events: sessions' passes, timers, resumed yields, remaining readiness, the command channel, the health checkers | at the `epoll_wait` return |
+| `Other` | the accept queue, the zombie check, health polls; then, after the metrics, shutdown and closing sessions and the loop's own bookkeeping | after `Server::handle_remaining_readiness`, and again after the metrics send |
+| `Metrics` | the dozen-odd `gauge!` updates and the metrics send of each turn, a per-turn fixed cost that is a prime suspect for Sōzu's CPU per request at low rates | before the gauges |
 
-Each activity keeps cumulative nanoseconds and a count. Each turn's non-idle
-time goes into a fixed array of 64 power-of-two buckets. The dump also reads
-the thread's CPU time (`CLOCK_THREAD_CPUTIME_ID`): wall time outside `Idle` is
-not CPU time, and the difference shows preemption.
+The two `epoll_wait` points also feed `latency::record_epoll_wait`, for the
+request marks. The return reuses the `Instant` the loop already reads after
+`epoll_wait` (`latency::tick_of`), so the accounting costs four clock reads
+per turn.
+
+Each activity keeps cumulative nanoseconds, the turns are counted, and each
+turn's non-idle time (from the `epoll_wait` return to the next `epoll_wait`)
+goes into one of 64 power-of-two buckets. The dump also reads the thread's CPU
+time (`CLOCK_THREAD_CPUTIME_ID`): wall time outside `Idle` is not CPU time, and
+the difference shows preemption.
 
 This explains the `busy` cells (what the worker did while a ready request
-waited) and splits the 34–38 µs of CPU per request.
+waited) and splits the 34–38 µs of CPU per request. Access-log rendering has
+no activity of its own: the benchmark runs `log_level = "warn"`, so it costs
+nothing there; a leaf accumulator inside `Dispatch` can be added if a scenario
+logs.
 
 ### 2.6 HAProxy's timer names
 
@@ -456,7 +465,8 @@ the fork. The fork has no CI runs (its workflows target the upstream
   traces, the record layout, and a full buffer that stops recording and counts
   drops.
 - **T2, worker-loop accounting** in `Server::run` (`lib/src/server.rs`), which
-  also calls `record_epoll_wait` with the clock reads around `epoll_wait`.
+  also calls `record_epoll_wait` with the ticks around `epoll_wait` (§2.5).
+  Done; it records nothing until T3 installs the buffer.
 - **T3, switch and dump**: the environment variables, read at worker start;
   the record buffer installed there (`latency::install`, with the capacity
   capped below what the host can hold, since overcommit would otherwise accept
@@ -587,13 +597,13 @@ Estimates; T5 measures the real figure.
   desktop), that is about 0.23 µs.
 - One 120-byte record per request, a few tens of nanoseconds (a review
   measured 5–50 ns for a 176-byte record of an earlier format).
-- About 6 clock reads per loop turn for the loop accounting, at about two turns
-  per request at low rates: about 0.34 µs, shared by more requests per turn as
-  the rate rises.
+- Four clock reads per loop turn for the loop accounting (§2.5), at about two
+  turns per request at low rates: about 0.23 µs, shared by more requests per
+  turn as the rate rises.
 - With T6: `recvmsg` and a control-message parse instead of `recv`, and one
   realtime read per turn.
 
-That makes roughly 0.6 µs per request at low rates before T6, about 2 % of
+That makes roughly 0.5 µs per request at low rates before T6, about 1.5 % of
 Sōzu's 34–38 µs, almost all of it clock reads.
 
 **The TSC, only if measured.** A TSC read cost 11.1 ns in the same review, so
@@ -691,3 +701,7 @@ Items 1–6 on 2026-11-26.
    installing it is the on switch. §2.3's lists are corrected, S3 is out of
    T4's scope until the in-pass time field exists, the `Recorder` activity is
    dropped, and §4 and §7's figures are updated.
+10. T2 landed, on 2026-11-27: the loop accounting has four activities
+    (`Idle`, `Dispatch`, `Other`, `Metrics`) entered at five points per turn
+    for four clock reads; the `AccessLog` activity is left out, since the
+    benchmark doesn't log requests.
