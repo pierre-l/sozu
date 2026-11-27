@@ -148,6 +148,10 @@ replaces it, and its baseline sweep is rerun first.
 
 - The SMT siblings of the proxy, backend and client cores stay idle. Sibling pairs
   are read from `lscpu -e` at startup, not hard-coded.
+- The split is the default of `run.py --proxy-cores`, `--backend-cores` and
+  `--client-cores`; a multi-worker run (§4, S1-W) gives each component more
+  cores, in the same order after the OS's core 0, and `setup-host.sh
+  --bench-cores` isolates as many.
 - CPU governor `performance`, and the same boost setting for every run (ideally off).
   `run.py` checks both and records them; it refuses to start if the governor is wrong.
 - The kernel, CPU model, governor, boost state and the git SHA go into every result.
@@ -337,6 +341,33 @@ results.
 The S1 step sizes are set from a first coarse pass per proxy, then refined around
 the knee.
 
+**S1-W, S1 with N Sōzu workers.** The same rate sweep with Sōzu running one
+worker per proxy core (`run.py --proxy-cores N`), each worker pinned alone to
+its core, the main process on the OS CPUs, and the backend and client given
+cores enough not to be the bottleneck. The first layout is a 16-core Ryzen 9
+9950X (two CCDs, cores 0–7 and 8–15): four workers on cores 1–4, a 3-thread
+backend on 5–7, oha with 6 worker threads alone on the second CCD's 8–13, and
+the OS on 0, 14 and 15 (`setup-host.sh --bench-cores 13`; `run.py
+--proxy-cores 4 --backend-cores 3 --client-cores 6`). The baseline runs at
+the same split. The proxy's CPU is the sum over the workers (CPU per request
+stays comparable with one worker), with the busiest worker's beside it.
+HAProxy (`nbthread`), nginx (`worker_processes`) and Traefik (`GOMAXPROCS`)
+on several cores come later: their configs stay single-threaded, and
+`run.py` refuses `--proxy-cores` above 1 for them.
+
+Not measured yet: how the client connections spread over the workers. On a
+cold start each worker binds its own listener with `SO_REUSEPORT` (`run.py`
+waits until all N listen before the first step), and the kernel assigns each
+connection to a listener by hashing its 4-tuple at SYN time, not by worker
+load. The spread is therefore fixed per connection for a whole step and
+changes only with the client's source ports: four workers need not get 16 of
+the 64 connections each, and an uneven spread caps the sweep at the busiest
+worker's knee, which `proxy_cpu_percent_max` only hints at (a traced run's
+`trace_workers.csv` shows the requests' spread). `sozu
+metrics get --workers` (per-worker connection counts) or `ss -tnp` on the
+listen port during a step are the planned ways to record it; that is
+deferred.
+
 For every step:
 
 - one 70 s run, of which the first 10 s are warm-up: their rows are dropped and
@@ -489,7 +520,8 @@ before any proxy config is written.
     *Done when* every proxy refuses resumption and S5–S6 are in the report.
 12. **Later phases:**
    - HTTP/2 on the client side (`--http2`), then backend H2;
-   - scaling with more workers / threads;
+   - scaling with more workers / threads (Sōzu's first step is §4's S1-W; the
+     other proxies' multi-core configs, and the connection spread, come later);
    - two machines, on the `sozu-bench` CI runners;
    - an optional CI job that flags regressions;
    - Envoy and Caddy.

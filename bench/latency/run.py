@@ -4,7 +4,8 @@
 Milestones 2 to 6: it checks the test bed, records the environment, starts
 the backend pinned to its cores, and for each target (``--proxy``: the
 backend directly, the baseline, or Sōzu, HAProxy, nginx or Traefik in front
-of it, on the proxy CPU) runs one client step per target rate and client.
+of it, on the proxy CPUs: one Sōzu worker per proxy core) runs one client
+step per target rate and client.
 It samples the client's, the backend's and the proxy's CPU over the
 measured window, applies the client-headroom and correctness checks of
 PLAN.md §6 and writes everything to ``results/<run-id>/``. The client is oha
@@ -57,18 +58,19 @@ SOZU_BIN = REPO_ROOT / "target" / "release" / "sozu"
 RESULTS_DIR = HERE / "results"
 SYSFS_CPU = Path("/sys/devices/system/cpu")
 
-# PLAN.md §3: physical cores given to each component. The SMT siblings of
-# these cores stay idle, and the remaining cores go to the OS and the runner.
-PROXY_CORES = 1
-BACKEND_CORES = 2
-CLIENT_CORES = 3
+# PLAN.md §3: physical cores given to each component, unless --proxy-cores,
+# --backend-cores or --client-cores say otherwise. The SMT siblings of these
+# cores stay idle, and the remaining cores go to the OS and the runner. Sōzu
+# runs one worker per proxy core, the backend one thread per backend core and
+# oha one worker thread per client core.
+DEFAULT_PROXY_CORES = 1
+DEFAULT_BACKEND_CORES = 2
+DEFAULT_CLIENT_CORES = 3
 # Cores kept for the OS before the benchmark's cores are handed out: core 0
 # takes housekeeping work (timers, interrupts that cannot be moved) that the
 # measured components should not share.
 OS_LEADING_CORES = 1
 
-# One backend worker thread per backend core.
-BACKEND_THREADS = BACKEND_CORES
 # Each endpoint's body size (backend/README.md), which every response must
 # have (PLAN.md §6, correctness).
 BACKEND_BODY_BYTES = {"/0b": 0, "/1kib": 1024, "/100kib": 102_400, "/1mib": 1_048_576}
@@ -156,8 +158,8 @@ GOVERNOR_REQUIRED = "performance"
 
 # The latency trace (`doc/latency_trace.md` on Sōzu's `feat/latency-trace-core`
 # branch, milestone T5): with --trace, each step runs on its own start of a
-# Sōzu built with the `latency-trace` feature, whose worker writes a dump of
-# per-request marks to its instance directory when it exits.
+# Sōzu built with the `latency-trace` feature, each of whose workers writes a
+# dump of per-request marks to its instance directory when it exits.
 TRACE_FEATURE = "+latency-trace"
 TRACE_DIR_ENV = "SOZU_LATENCY_TRACE_DIR"
 TRACE_CAPACITY_ENV = "SOZU_LATENCY_TRACE_CAPACITY"
@@ -263,30 +265,34 @@ class Allocation:
         }
 
 
-def allocate(cores: Sequence[Core]) -> Allocation:
-    """Splits the physical cores as PLAN.md §3 asks.
+def allocate(
+    cores: Sequence[Core],
+    proxy: int = DEFAULT_PROXY_CORES,
+    backend: int = DEFAULT_BACKEND_CORES,
+    client: int = DEFAULT_CLIENT_CORES,
+) -> Allocation:
+    """Splits the physical cores as PLAN.md §3 asks, with ``proxy``, ``backend`` and ``client`` cores.
 
     The first ``OS_LEADING_CORES`` cores go to the OS, then the proxy, the
     backend and the client each take their cores in order, using one
     hardware thread per core (its lowest-numbered one). That core's other
     threads are left idle, so nothing shares a core with a measured
     component. Every remaining core, with all its threads, goes to the OS.
+    setup-host.sh isolates its cores 1 to N by the same rule (its
+    ``--bench-cores``), so a split of N cores or fewer lands on them.
     """
-    needed = OS_LEADING_CORES + PROXY_CORES + BACKEND_CORES + CLIENT_CORES
+    if min(proxy, backend, client) < 1:
+        raise BenchError(f"every component needs a core: {proxy} proxy, {backend} backend, {client} client")
+    needed = OS_LEADING_CORES + proxy + backend + client
     if len(cores) < needed:
         raise BenchError(
             f"{len(cores)} physical cores online; PLAN.md §3 needs at least {needed}"
-            f" ({OS_LEADING_CORES} OS, {PROXY_CORES} proxy, {BACKEND_CORES} backend,"
-            f" {CLIENT_CORES} client)"
+            f" ({OS_LEADING_CORES} OS, {proxy} proxy, {backend} backend, {client} client)"
         )
     taken = iter(cores[OS_LEADING_CORES:])
     groups = {
         name: [next(taken) for _ in range(count)]
-        for name, count in (
-            ("proxy", PROXY_CORES),
-            ("backend", BACKEND_CORES),
-            ("client", CLIENT_CORES),
-        )
+        for name, count in (("proxy", proxy), ("backend", backend), ("client", client))
     }
     os_cores = list(cores[:OS_LEADING_CORES]) + list(taken)
     return Allocation(
@@ -295,6 +301,63 @@ def allocate(cores: Sequence[Core]) -> Allocation:
         client=tuple(c.cpus[0] for c in groups["client"]),
         os=tuple(sorted(cpu for c in os_cores for cpu in c.cpus)),
         idle=tuple(sorted(cpu for cs in groups.values() for c in cs for cpu in c.cpus[1:])),
+    )
+
+
+def parse_cpu_list(text: str) -> list[int]:
+    """The CPUs of a list as the kernel and ``format_cpu_list`` write it (``0,7-8,15``), sorted.
+
+    BenchError if it is not one: an empty list, or the kernel's other forms
+    (``all``, ``N`` for the last CPU, ``1-13:2/4`` strides), which this
+    runner never writes.
+    """
+    cpus: set[int] = set()
+    for part in text.split(","):
+        first, dash, last = part.partition("-")
+        if not first.isdigit() or (dash and not last.isdigit()):
+            raise BenchError(f"not a CPU list: {text!r}")
+        low, high = int(first), int(last if dash else first)
+        if high < low:
+            raise BenchError(f"not a CPU list: {text!r}")
+        cpus.update(range(low, high + 1))
+    return sorted(cpus)
+
+
+def isolated_cpus(cmdline: str | None) -> list[int] | None:
+    """The CPUs setup-host.sh keeps the OS off: its ``rcu_nocbs=`` on the kernel command line.
+
+    setup-host.sh writes ``rcu_nocbs=`` with exactly its benchmark CPUs (both
+    threads of its cores 1 to N). None when the command line has none, or
+    one this runner cannot read: the host was not set up by it. The kernel
+    takes the last one when it is given twice.
+    """
+    values = [arg.removeprefix("rcu_nocbs=") for arg in (cmdline or "").split() if arg.startswith("rcu_nocbs=")]
+    if not values:
+        return None
+    try:
+        return parse_cpu_list(values[-1])
+    except BenchError:
+        return None
+
+
+def isolation_problem(allocation: Allocation, isolated: Sequence[int] | None) -> str | None:
+    """Why the measured CPUs are not where setup-host.sh isolated them, or None.
+
+    The proxy's, the backend's and the client's CPUs must all be among the
+    isolated ones (``isolated_cpus``); unknown isolation (None) is not
+    checked here.
+    """
+    if isolated is None:
+        return None
+    measured = allocation.proxy + allocation.backend + allocation.client
+    outside = sorted(set(measured) - set(isolated))
+    if not outside:
+        return None
+    cores = len(allocation.proxy) + len(allocation.backend) + len(allocation.client)
+    return (
+        f"CPUs {format_cpu_list(outside)} of the split are not among those setup-host.sh isolated"
+        f" (rcu_nocbs={format_cpu_list(isolated)}): run setup-host.sh --bench-cores {cores} and reboot,"
+        " or give fewer --proxy-cores, --backend-cores or --client-cores"
     )
 
 
@@ -859,18 +922,27 @@ def shortfall_check(shortfall: int) -> dict[str, object]:
     }
 
 
-def trace_faults_check(minor_faults: float | None, rows_window: int) -> dict[str, object]:
-    """A traced step's worker takes almost no page fault in the CPU window (``TRACE_MAX_FAULTS_PER_REQUEST``).
+def trace_faults_check(worker_faults: Sequence[float | None], rows_window: int) -> dict[str, object]:
+    """A traced step's workers take almost no page fault in the CPU window (``TRACE_MAX_FAULTS_PER_REQUEST``).
 
-    Unmeasured counts as failed: the step then cannot show that the trace's
-    buffer was prefaulted.
+    ``worker_faults`` has each worker's minor faults. Each worker is held to
+    its even share of the requests, since the share it actually served is
+    not measured: one worker's buffer faulting in as it fills stands out
+    unless that worker served under about a third of its share. With one
+    worker, the value is its count, as before multi-worker runs; with
+    several, the list. Unmeasured counts as failed: the step then cannot
+    show that the trace's buffers were prefaulted.
     """
-    limit = round(TRACE_MAX_FAULTS_PER_REQUEST * rows_window, 6)
+    if not worker_faults:
+        raise BenchError("a traced step needs at least one worker")
+    limit = round(TRACE_MAX_FAULTS_PER_REQUEST * rows_window / len(worker_faults), 6)
+    one = len(worker_faults) == 1
     return {
-        "value": minor_faults,
+        "value": worker_faults[0] if one else list(worker_faults),
         "limit": limit,
-        "unit": "minor page faults of the worker in the CPU window, at most",
-        "passed": minor_faults is not None and minor_faults <= limit,
+        "unit": "minor page faults of the worker in the CPU window, at most" if one
+                else "minor page faults of each worker in the CPU window (its even share of the requests), at most",
+        "passed": all(faults is not None and faults <= limit for faults in worker_faults),
     }
 
 
@@ -1130,11 +1202,11 @@ def docker_run_command(
 
 
 def sozu_command(binary: Path, config: Path, cpus: Sequence[int]) -> list[str]:
-    """Sōzu's main process, pinned with ``taskset`` (it forks the worker).
+    """Sōzu's main process, pinned with ``taskset`` (it forks the workers).
 
-    ``cpus`` are the OS CPUs: the worker inherits them, and is then moved
-    alone to the proxy CPU (``SozuTarget``), so the main process never runs
-    there.
+    ``cpus`` are the OS CPUs: the workers inherit them, and each is then
+    moved alone to its proxy CPU (``SozuTarget``), so the main process never
+    runs there.
     """
     return ["taskset", "-c", format_cpu_list(cpus), str(binary), "start", "--config", str(config)]
 
@@ -1234,11 +1306,11 @@ def stop_process(proc: subprocess.Popen, timeout: float) -> int:
 
 
 class Backend:
-    """The backend process, started on entry and stopped on exit."""
+    """The backend process, started on entry and stopped on exit, with one thread per CPU of ``cpus``."""
 
     def __init__(self, recorder: Recorder, binary: Path, cpus: Sequence[int], log_path: Path):
         self.recorder = recorder
-        self.command = backend_command(binary, cpus, BACKEND_THREADS)
+        self.command = backend_command(binary, cpus, len(cpus))
         self.log_path = log_path
         self.proc: subprocess.Popen | None = None
         self.address: tuple[str, int] | None = None
@@ -1392,14 +1464,18 @@ def render_config(text: str, values: dict[str, str], name: str) -> str:
 
 
 def proxy_config_values(
-    template: str, listen: str, backend: str, command_socket: str | None = None
+    template: str, listen: str, backend: str, command_socket: str | None = None, workers: int = 1
 ) -> dict[str, str]:
     """The values of one config template (``configs/<template>``): addresses as ``IP:PORT``.
 
     Each template takes exactly its own (``render_config``): Traefik's static
     config has the listen address and where its dynamic config is mounted,
-    the dynamic config the backend.
+    the dynamic config the backend. ``workers`` is the proxy's core count:
+    Sōzu's ``worker_count``. The other proxies' configs run one worker or
+    thread, and refuse more.
     """
+    if workers != 1 and template != "sozu.toml":
+        raise BenchError(f"{template} runs on one core: only Sōzu runs one worker per proxy core")
     connections = str(PROXY_MAX_CONNECTIONS)
     if template == "traefik.toml":
         return {"listen_address": listen, "dynamic_config": f"{TRAEFIK_CONFIG_DIR}/{TRAEFIK_DYNAMIC_CONFIG}"}
@@ -1409,7 +1485,7 @@ def proxy_config_values(
     if template == "sozu.toml":
         if command_socket is None:
             raise BenchError("Sōzu's config needs a command socket path")
-        values.update(command_socket=command_socket, max_buffers=str(SOZU_MAX_BUFFERS))
+        values.update(command_socket=command_socket, max_buffers=str(SOZU_MAX_BUFFERS), worker_count=str(workers))
     elif template == "nginx.conf":
         values.update(worker_connections=str(NGINX_WORKER_CONNECTIONS), nofile=str(PROXY_NOFILE))
     return values
@@ -1553,8 +1629,14 @@ class Target:
         self.backend_address = backend_address
         self.instance = instance  # a proxy's directory, relative to the run's; None for the baseline
         self.address: tuple[str, int] | None = None
-        self.cpu_pid: int | None = None  # the process whose CPU is the proxy's
+        # The processes whose CPU is the proxy's: one, or Sōzu's workers.
+        self.cpu_pids: tuple[int, ...] = ()
         self.info: dict[str, object] = {"proxy": proxy.name, "instance": instance}
+
+    @property
+    def cpu_pid(self) -> int | None:
+        """The one process whose CPU is the proxy's; None for none (the baseline) or several."""
+        return self.cpu_pids[0] if len(self.cpu_pids) == 1 else None
 
     @property
     def base_url(self) -> str:
@@ -1586,7 +1668,11 @@ class Target:
         pass
 
     def step_record(self) -> dict[str, object]:
-        """The proxy's identity in step.json: what ran, with which config, where."""
+        """The proxy's identity in step.json: what ran, with which config, where.
+
+        ``pid`` is the process sampled; with several (Sōzu's workers) it is
+        None and ``pids`` lists them.
+        """
         record: dict[str, object] = {
             "name": self.proxy.name,
             "kind": self.proxy.kind,
@@ -1595,6 +1681,8 @@ class Target:
             "cpus": self.info.get("cpus"),
             "pid": self.cpu_pid,
         }
+        if len(self.cpu_pids) > 1:
+            record["pids"] = list(self.cpu_pids)
         binary = self.identity.get("binary")
         if isinstance(binary, dict):
             record["binary"] = {k: binary.get(k) for k in ("path", "sha256", "version")}
@@ -1626,9 +1714,9 @@ class ProxyTarget(Target):
         self.cpus = tuple(cpus)
         self.proc: subprocess.Popen | None = None
         self.stopped = False
-        # The worker a master process forked (Sōzu's, nginx's), when it is
-        # the process sampled.
-        self.worker_pid: int | None = None
+        # The workers a master process forked (Sōzu's, nginx's), when they
+        # are the processes sampled, lowest pid first.
+        self.worker_pids: tuple[int, ...] = ()
         assert proxy.configs
         self.log_path = self.dir / f"{proxy.name}.log"
         self.info.update(cpus=format_cpu_list(cpus), log=f"{instance}/{self.log_path.name}")
@@ -1641,7 +1729,8 @@ class ProxyTarget(Target):
         paths, records = [], []
         for name in self.proxy.configs:
             values = proxy_config_values(
-                name, format_address(self.address), format_address(self.backend_address), command_socket
+                name, format_address(self.address), format_address(self.backend_address), command_socket,
+                workers=len(self.cpus),
             )
             path = self.dir / name
             path.write_text(render_config((CONFIGS_DIR / name).read_text(), values, name))
@@ -1668,49 +1757,122 @@ class ProxyTarget(Target):
     def died(self, what: str) -> BenchError:
         return BenchError(f"{self.proxy.name} {what}: {log_tail(self.log_path)}")
 
-    def wait_worker(self, parent: int, exited: str) -> int:
-        """The one child of ``parent``, the master process, once it has forked it.
+    @property
+    def worker_pid(self) -> int | None:
+        """The one worker, or None for none or several."""
+        return self.worker_pids[0] if len(self.worker_pids) == 1 else None
+
+    def wait_workers(self, parent: int, exited: str, count: int = 1) -> list[int]:
+        """The ``count`` children of ``parent``, the master process, once it has forked them all, lowest pid first.
 
         ``exited`` says what ``self.proc`` exiting meanwhile means (the
-        master, or its container's docker client). More than one child is
-        refused: the config asks for one worker.
+        master, or its container's docker client). More children are
+        refused: the config asks for ``count`` workers.
         """
         assert self.proc is not None
         deadline = time.monotonic() + PROXY_READY_TIMEOUT_S
+        children: list[int] = []
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
                 raise self.died(f"{exited} with status {self.proc.returncode}")
             children = child_pids(parent)
-            if len(children) > 1:
+            if len(children) > count:
                 raise BenchError(
                     f"{self.proxy.name} started {len(children)} workers ({children}),"
-                    f" configs/{self.proxy.configs[0]} asks for one"
+                    f" configs/{self.proxy.configs[0]} asks for {'one' if count == 1 else count}"
                 )
-            if children:
-                return children[0]
+            if len(children) == count:
+                return children
             time.sleep(PROXY_POLL_S)
+        if children:
+            raise self.died(f"started {len(children)} of its {count} workers in {PROXY_READY_TIMEOUT_S} s")
         raise self.died(f"started no worker in {PROXY_READY_TIMEOUT_S} s")
 
     def check_worker(self, parent: int) -> None:
-        """Raises if the sampled worker exited, or is no longer ``parent``'s (a restarted one is not it)."""
-        worker = proc_identity(self.worker_pid) if self.worker_pid is not None else None
-        if not is_running(worker) or worker[1] != parent:  # type: ignore[index]
-            raise self.died(f"worker {self.worker_pid} is gone")
+        """Raises if a sampled worker exited, or is no longer ``parent``'s (a restarted one is not it)."""
+        for pid in self.worker_pids or (None,):
+            worker = proc_identity(pid) if pid is not None else None
+            if not is_running(worker) or worker[1] != parent:  # type: ignore[index]
+                raise self.died(f"worker {pid} is gone")
+
+
+# The state column of /proc/net/tcp for a listening socket (TCP_LISTEN).
+TCP_LISTEN_STATE = "0A"
+
+
+def parse_tcp_listeners(text: str, address: tuple[str, int]) -> int:
+    """How many sockets of ``/proc/net/tcp`` listen on ``address``, an IPv4 address.
+
+    Each Sōzu worker binds its own listener with ``SO_REUSEPORT``
+    (``server_bind`` in ``lib/src/socket.rs``), so with N workers there are
+    N such lines once all of them listen. The kernel prints a local address
+    as the IPv4 address's 32-bit word in host byte order, then the port, both
+    in hexadecimal.
+    """
+    host, port = address
+    local = f"{int.from_bytes(socket.inet_aton(host), sys.byteorder):08X}:{port:04X}"
+    count = 0
+    for line in text.splitlines()[1:]:
+        fields = line.split()
+        if len(fields) < 4:
+            raise BenchError(f"unexpected /proc/net/tcp line: {line!r}")
+        if fields[1] == local and fields[3] == TCP_LISTEN_STATE:
+            count += 1
+    return count
+
+
+def worker_cpus(workers: Sequence[int], cpus: Sequence[int]) -> list[tuple[int, int]]:
+    """Which proxy CPU each worker is pinned to, alone: the i-th lowest pid to the i-th CPU.
+
+    Sōzu forks its workers in order, so this is usually its worker ids'
+    order too; what matters is that each worker has a CPU of its own.
+    """
+    if len(workers) != len(cpus) or len(set(workers)) != len(workers):
+        raise BenchError(
+            f"{len(workers)} workers ({list(workers)}) for {len(cpus)} proxy CPUs ({format_cpu_list(cpus)})"
+        )
+    return list(zip(sorted(workers), cpus))
+
+
+def combine_trace_dumps(dumps: Sequence[dict[str, object]]) -> dict[str, object]:
+    """The trace record of a step from its workers' dumps (``check_trace_dump``), one per worker.
+
+    One dump is the record itself, as with one worker. Several are listed
+    in ``dumps``, with their records and drops added up (None if a dump's
+    count is unknown) and every problem prefixed with its dump's name.
+    """
+    if len(dumps) == 1:
+        return dumps[0]
+
+    def total(key: str) -> int | None:
+        values = [dump.get(key) for dump in dumps]
+        return sum(values) if all(isinstance(v, int) for v in values) else None  # type: ignore[arg-type]
+
+    problems = [
+        f"{dump['path']}: {problem}" for dump in dumps for problem in dump["problems"]  # type: ignore[attr-defined]
+    ]
+    return {"records": total("records"), "dropped": total("dropped"), "problems": problems, "dumps": list(dumps)}
 
 
 class SozuTarget(ProxyTarget):
-    """Sōzu: its main process on the OS CPUs, its one worker alone on the proxy CPU.
+    """Sōzu: its main process on the OS CPUs, one worker per proxy CPU, each alone on its CPU.
 
-    The main process is started with ``taskset`` on ``os_cpus`` and forks
-    the worker, which inherits them; the worker, every thread of it, is
-    then moved to the proxy CPU before the first request. The main process
-    only answers the command socket, so it stays off the measured CPU, where
-    it would compete with the worker.
+    The config asks for one worker per proxy CPU (``worker_count``). The
+    main process is started with ``taskset`` on ``os_cpus`` and forks the
+    workers, which inherit them; each worker, every thread of it, is then
+    moved to its own proxy CPU (``worker_cpus``) before the first request,
+    and every worker's listener is waited for (``wait_listening``).
+    The main process only answers the command socket, so it stays off the
+    measured CPUs, where it would compete with the workers. ``info["workers"]``
+    records each worker's pid, CPU, threads, affinity and descriptor limit;
+    with one worker, ``worker_pid``, ``worker_threads``, ``affinity`` and
+    ``worker_nofile`` say the same, as before multi-worker runs.
 
-    With ``trace_capacity``, the latency trace is on: the worker inherits
-    ``SOZU_LATENCY_TRACE_DIR`` (this instance's directory) and the capacity,
-    and writes ``latency-<worker pid>.bin`` there when it exits. ``stop``
-    checks that dump (``check_trace_dump``) into ``info["trace"]``.
+    With ``trace_capacity``, the latency trace is on: every worker inherits
+    ``SOZU_LATENCY_TRACE_DIR`` (this instance's directory) and the capacity
+    (a whole step's, for each), and writes ``latency-<worker pid>.bin``
+    there when it exits. ``stop`` checks each dump (``check_trace_dump``)
+    into ``info["trace"]`` (``combine_trace_dumps``).
     """
 
     def __init__(
@@ -1749,11 +1911,58 @@ class SozuTarget(ProxyTarget):
         self.spawn(sozu_command(self.binary, config, self.os_cpus), env=env)
         assert self.proc is not None
         self.info["main_pid"] = self.proc.pid
-        self.worker_pid = self.wait_worker(self.proc.pid, "exited")
-        self.info["worker_pid"] = self.cpu_pid = self.worker_pid
-        self.info["worker_threads"] = pin_threads(self.worker_pid, self.cpus)
-        self.info["affinity"] = {"main": affinity(self.proc.pid), "worker": affinity(self.worker_pid)}
-        self.info["worker_nofile"] = read_parsed(PROC / str(self.worker_pid) / "limits", parse_nofile_limit)
+        self.worker_pids = self.cpu_pids = tuple(self.wait_workers(self.proc.pid, "exited", len(self.cpus)))
+        workers = [
+            {"pid": pid, "cpu": cpu, "threads": pin_threads(pid, (cpu,))}
+            for pid, cpu in worker_cpus(self.worker_pids, self.cpus)
+        ]
+        for worker in workers:  # once every worker is pinned
+            pid: int = worker["pid"]  # type: ignore[assignment]
+            worker.update(affinity=affinity(pid), nofile=read_parsed(PROC / str(pid) / "limits", parse_nofile_limit))
+        self.info["listeners"] = self.wait_listening()
+        main_affinity = affinity(self.proc.pid)
+        if len(workers) == 1:
+            (worker,) = workers
+            self.info.update(worker_pid=worker["pid"], worker_threads=worker["threads"],
+                             affinity={"main": main_affinity, "worker": worker["affinity"]},
+                             worker_nofile=worker["nofile"])  # fmt: skip
+        else:
+            self.info["affinity"] = {"main": main_affinity}
+        self.info["workers"] = workers
+
+    def wait_listening(self) -> int:
+        """Waits until every worker has its listener on the address; returns their number.
+
+        A worker binds its own ``SO_REUSEPORT`` listener once it has started
+        (after prefaulting its trace buffer, with ``--trace``), and the
+        kernel spreads the client's connections over the listeners there
+        are when it connects: one worker answering ``wait_routable`` does
+        not mean that all of them are in the step. More listeners than
+        workers are refused too: they would not all be the workers'.
+        """
+        assert self.address is not None
+        count = len(self.worker_pids)
+        deadline = time.monotonic() + PROXY_READY_TIMEOUT_S
+        listeners = None
+        while True:
+            self.check_alive()
+            listeners = read_parsed(PROC / "net" / "tcp", lambda text: parse_tcp_listeners(text, self.address))
+            if listeners == count:
+                return count
+            if isinstance(listeners, int) and listeners > count:
+                raise BenchError(
+                    f"{listeners} sockets listen on {format_address(self.address)},"
+                    f" for {count} {self.proxy.name} workers"
+                )
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(PROXY_POLL_S)
+        if listeners is None:
+            raise BenchError(f"cannot read the listening sockets in {PROC / 'net' / 'tcp'}")
+        raise self.died(
+            f"has {listeners} listeners for its {count} workers on {format_address(self.address)}"
+            f" after {PROXY_READY_TIMEOUT_S} s"
+        )
 
     def check_alive(self) -> None:
         assert self.proc is not None
@@ -1764,18 +1973,22 @@ class SozuTarget(ProxyTarget):
     def stop(self) -> None:
         if self.proc is not None and not self.stopped:
             self.stopped = True
-            # The workers, the one not yet seen by wait_worker included (the
-            # main process may have forked it just before a failure).
+            # The workers, those not yet seen by wait_workers included (the
+            # main process may have forked one just before a failure).
             workers = set(child_pids(self.proc.pid)) if self.proc.poll() is None else set()
-            # SIGTERM: a soft stop, which ends once the worker's connections have.
+            # SIGTERM: a soft stop, which ends once the workers' connections have.
             self.info["exit_status"] = stop_process(self.proc, PROXY_STOP_TIMEOUT_S)
-            if self.worker_pid is not None:
-                self.info["worker_stopped"] = wait_gone(self.worker_pid, self.proc.pid, PROXY_STOP_TIMEOUT_S)
-            for pid in sorted(workers - {self.worker_pid}):
+            stopped = {pid: wait_gone(pid, self.proc.pid, PROXY_STOP_TIMEOUT_S) for pid in self.worker_pids}
+            for record in self.info.get("workers") or []:  # type: ignore[attr-defined]
+                record["stopped"] = stopped[record["pid"]]
+            if len(stopped) == 1:
+                self.info["worker_stopped"] = stopped[self.worker_pids[0]]
+            for pid in sorted(workers - set(self.worker_pids)):
                 wait_gone(pid, self.proc.pid, PROXY_STOP_TIMEOUT_S)
-            if self.trace_capacity is not None and self.worker_pid is not None:
-                stopped: bool | None = self.info.get("worker_stopped")  # type: ignore[assignment]
-                self.info["trace"] = check_trace_dump(self.dir / f"latency-{self.worker_pid}.bin", stopped)
+            if self.trace_capacity is not None and self.worker_pids:
+                self.info["trace"] = combine_trace_dumps([
+                    check_trace_dump(self.dir / f"latency-{pid}.bin", stopped[pid]) for pid in self.worker_pids
+                ])
         if self.socket_dir is not None:
             shutil.rmtree(self.socket_dir, ignore_errors=True)
             self.socket_dir = None
@@ -1838,10 +2051,11 @@ class ContainerTarget(ProxyTarget):
         self.address = (host, free_port(host))
         configs = self.write_configs()
         self.spawn(container_command(self.proxy, self.image, self.cpus, self.container, configs))
-        self.main_pid = self.cpu_pid = self.wait_container()
+        self.main_pid = self.wait_container()
+        self.cpu_pids = (self.main_pid,)
         self.info["pid"] = self.main_pid
         if self.spec.worker:
-            self.worker_pid = self.cpu_pid = self.wait_worker(self.main_pid, "container exited")
+            self.worker_pids = self.cpu_pids = tuple(self.wait_workers(self.main_pid, "container exited"))
             self.info["worker_pid"] = self.worker_pid
         self.info["affinity"] = affinity(self.cpu_pid)
         self.info["nofile"] = read_parsed(PROC / str(self.cpu_pid) / "limits", parse_nofile_limit)
@@ -2011,6 +2225,58 @@ def parse_or_none(text: str | None, parse: Callable[[str], object]) -> object | 
         return None
 
 
+# What sample_step reads of each proxy process, per sample: cumulative CPU
+# (µs), resident memory (KiB), minor faults, run-queue wait (ns) and
+# involuntary switches.
+PROXY_SAMPLE_KEYS = ("proxy_usec", "proxy_rss_kib", "proxy_minflt", "proxy_runqueue_ns", "proxy_nonvoluntary")
+
+
+def worker_key(key: str, worker: int, workers: int) -> str:
+    """A proxy sample's key for one of its ``workers`` processes: the key itself for one, else ``<key>_w<i>``."""
+    return key if workers == 1 else f"{key}_w{worker}"
+
+
+def sum_or_none(values: Sequence[float | None]) -> float | None:
+    """The sum of ``values``; None if there is none, or one is missing."""
+    if not values or any(value is None for value in values):
+        return None
+    return sum(values)  # type: ignore[arg-type]
+
+
+def proxy_sample(pid: int, clock_ticks: int) -> dict[str, float | None]:
+    """One reading of a proxy process's ``PROXY_SAMPLE_KEYS``; a value it cannot read is None."""
+    proxy_dir = PROC / str(pid)
+    stat, status = read_text(proxy_dir / "stat"), read_text(proxy_dir / "status")
+
+    def cpu_usec(text: str) -> int:
+        return parse_proc_pid_stat(text, clock_ticks)
+
+    return {
+        "proxy_usec": parse_or_none(stat, cpu_usec),  # type: ignore[dict-item]
+        "proxy_rss_kib": parse_or_none(status, parse_vm_rss_kib),  # type: ignore[dict-item]
+        # Page faults, run-queue wait and preemption of the proxy: whether a
+        # traced worker's buffer was faulted in at start, and how much of its
+        # latency the scheduler adds (doc/latency_trace.md §4).
+        "proxy_minflt": parse_or_none(stat, parse_proc_pid_minflt),  # type: ignore[dict-item]
+        "proxy_runqueue_ns": read_parsed(proxy_dir / "schedstat", parse_runqueue_wait),  # type: ignore[dict-item]
+        "proxy_nonvoluntary": parse_or_none(status, parse_nonvoluntary_switches),  # type: ignore[dict-item]
+    }
+
+
+def proxy_sample_fields(readings: Sequence[dict[str, float | None]]) -> dict[str, float | None]:
+    """A sample's proxy fields from one reading per proxy process (``proxy_sample``).
+
+    ``PROXY_SAMPLE_KEYS`` hold the sum over the processes (None for none,
+    or when one is unread): with one, its own values, as before multi-worker
+    runs. With several, each process's values follow under ``worker_key``.
+    """
+    fields = {key: sum_or_none([reading[key] for reading in readings]) for key in PROXY_SAMPLE_KEYS}
+    if len(readings) > 1:
+        for i, reading in enumerate(readings):
+            fields.update({worker_key(key, i, len(readings)): reading[key] for key in PROXY_SAMPLE_KEYS})
+    return fields
+
+
 def sample_step(
     proc: subprocess.Popen,
     container: str,
@@ -2018,7 +2284,7 @@ def sample_step(
     warmup_s: int,
     duration_s: int,
     deadline: float,
-    proxy_pid: int | None = None,
+    proxy_pids: Sequence[int] = (),
 ) -> dict[str, object]:
     """Samples the client container's, the backend's and the proxy's CPU once a second.
 
@@ -2026,9 +2292,10 @@ def sample_step(
     within about a tenth of a second of oha's own start, and runs to the end
     of the CPU window (``cpu_window``). The client is read from its cgroup's
     ``cpu.stat`` (every thread of the container), the backend and the proxy
-    (Sōzu's and nginx's worker, HAProxy's and Traefik's process, every
-    thread of it) from ``/proc/<pid>/stat``, the
-    proxy's resident memory from ``/proc/<pid>/status``, and every CPU's
+    (each of Sōzu's workers, nginx's worker, HAProxy's and Traefik's
+    process, every thread of it) from ``/proc/<pid>/stat``, the proxy's
+    resident memory from ``/proc/<pid>/status`` (``proxy_sample_fields``:
+    summed over Sōzu's workers, and each worker's too), and every CPU's
     busy time from ``/proc/stat`` at the two ends of the window, which shows
     how much else ran on the measured CPUs. None of it needs root. Returns
     early if the process exits.
@@ -2065,27 +2332,11 @@ def sample_step(
         stat = read_parsed(cgroup_dir / "cpu.stat", parse_cgroup_cpu_stat) if cgroup_dir else None
         for key in ("usage_usec", "user_usec", "system_usec"):
             sample[f"client_{key}"] = stat[key] if isinstance(stat, dict) else None
-        def cpu_usec(text: str) -> int:
-            return parse_proc_pid_stat(text, clock_ticks)
-
         sample["backend_usec"] = (
-            read_parsed(PROC / str(backend_pid) / "stat", cpu_usec) if backend_pid is not None else None
-        )  # type: ignore[assignment]
-        proxy_dir = PROC / str(proxy_pid) if proxy_pid is not None else None
-        proxy_stat = read_text(proxy_dir / "stat") if proxy_dir else None
-        proxy_status = read_text(proxy_dir / "status") if proxy_dir else None
-        sample["proxy_usec"] = parse_or_none(proxy_stat, cpu_usec)  # type: ignore[assignment]
-        sample["proxy_rss_kib"] = parse_or_none(proxy_status, parse_vm_rss_kib)  # type: ignore[assignment]
-        # Page faults, run-queue wait and preemption of the proxy: whether a
-        # traced worker's buffer was faulted in at start, and how much of its
-        # latency the scheduler adds (doc/latency_trace.md §4).
-        sample["proxy_minflt"] = parse_or_none(proxy_stat, parse_proc_pid_minflt)  # type: ignore[assignment]
-        sample["proxy_runqueue_ns"] = (
-            read_parsed(proxy_dir / "schedstat", parse_runqueue_wait) if proxy_dir else None
-        )  # type: ignore[assignment]
-        sample["proxy_nonvoluntary"] = parse_or_none(
-            proxy_status, parse_nonvoluntary_switches
-        )  # type: ignore[assignment]
+            read_parsed(PROC / str(backend_pid) / "stat", lambda text: parse_proc_pid_stat(text, clock_ticks))
+            if backend_pid is not None else None
+        )  # type: ignore[assignment]  # fmt: skip
+        sample.update(proxy_sample_fields([proxy_sample(pid, clock_ticks) for pid in proxy_pids]))
         if k in window:
             host.append(read_parsed(PROC / "stat", parse_proc_stat_cpus))
         samples.append(sample)
@@ -2096,23 +2347,51 @@ def sample_step(
     return record
 
 
-def cpu_summary(record: dict[str, object], warmup_s: int, duration_s: int) -> dict[str, object]:
-    """The window averages of ``sample_step``'s samples, in percent of one CPU."""
+def proxy_window(samples: Sequence[dict[str, float]], start: float, end: float, key: Callable[[str], str]
+                 ) -> dict[str, float | None]:  # fmt: skip
+    """The window's proxy quantities, from the samples' keys ``key(<PROXY_SAMPLE_KEYS key>)``."""
+    return {
+        "percent": window_cpu_percent(samples, key("proxy_usec"), start, end),
+        "rss_max_kib": window_max(samples, key("proxy_rss_kib"), start, end),
+        "minor_faults": window_delta(samples, key("proxy_minflt"), start, end),
+        "runqueue_wait_ns": window_delta(samples, key("proxy_runqueue_ns"), start, end),
+        "nonvoluntary_switches": window_delta(samples, key("proxy_nonvoluntary"), start, end),
+    }
+
+
+def cpu_summary(record: dict[str, object], warmup_s: int, duration_s: int, workers: int = 1) -> dict[str, object]:
+    """The window averages of ``sample_step``'s samples, in percent of one CPU.
+
+    ``workers`` is how many proxy processes were sampled. The ``proxy_*``
+    quantities are their sums (``proxy_percent`` stays the proxy's CPU per
+    request when it runs several workers), ``proxy_percent_max`` the
+    busiest one's CPU; with several workers, ``proxy_workers`` has each
+    one's quantities, in ``worker_cpus`` order.
+    """
     start, end = cpu_window(warmup_s, duration_s)
     samples: list[dict[str, float]] = record["samples"]  # type: ignore[assignment]
-    return {
+    total = proxy_window(samples, start, end, lambda key: key)
+    per_worker = [
+        proxy_window(samples, start, end, lambda key, i=i: worker_key(key, i, workers)) for i in range(workers)
+    ]
+    percents = [worker["percent"] for worker in per_worker]
+    summary: dict[str, object] = {
         "window_s": [start, end],
         "client_percent": window_cpu_percent(samples, "client_usage_usec", start, end),
         "client_user_percent": window_cpu_percent(samples, "client_user_usec", start, end),
         "client_system_percent": window_cpu_percent(samples, "client_system_usec", start, end),
         "backend_percent": window_cpu_percent(samples, "backend_usec", start, end),
-        "proxy_percent": window_cpu_percent(samples, "proxy_usec", start, end),
-        "proxy_rss_max_kib": window_max(samples, "proxy_rss_kib", start, end),
-        "proxy_minor_faults": window_delta(samples, "proxy_minflt", start, end),
-        "proxy_runqueue_wait_ns": window_delta(samples, "proxy_runqueue_ns", start, end),
-        "proxy_nonvoluntary_switches": window_delta(samples, "proxy_nonvoluntary", start, end),
+        "proxy_percent": total["percent"],
+        "proxy_percent_max": max(percents) if percents and None not in percents else None,  # type: ignore[type-var]
+        "proxy_rss_max_kib": total["rss_max_kib"],
+        "proxy_minor_faults": total["minor_faults"],
+        "proxy_runqueue_wait_ns": total["runqueue_wait_ns"],
+        "proxy_nonvoluntary_switches": total["nonvoluntary_switches"],
         "host_cpu_busy_percent": record.get("host_cpu_busy_percent"),
     }
+    if workers > 1:
+        summary["proxy_workers"] = per_worker
+    return summary
 
 
 def window_max(samples: Sequence[dict[str, float]], key: str, start_s: float, end_s: float) -> float | None:
@@ -2145,6 +2424,10 @@ def gzip_and_summarize(raw: Path, warmup_s: int, duration_s: int) -> tuple[Path,
     return packed, summary
 
 
+def kernel_cmdline() -> str | None:
+    return read_text(PROC / "cmdline")
+
+
 def loadavg() -> list[str] | None:
     text = read_text(PROC / "loadavg")
     return text.split()[:3] if text else None
@@ -2160,7 +2443,7 @@ def run_step(
     image: str,
     client_cpus: Sequence[int],
     backend_pid: int | None = None,
-    proxy_pid: int | None = None,
+    proxy_pids: Sequence[int] = (),
     proxy: dict[str, object] | None = None,
     traced: bool = False,
 ) -> dict[str, object]:
@@ -2169,7 +2452,8 @@ def run_step(
     ``image`` is what ``docker run`` is given for ``spec.client``: a digest
     reference or a local image id (``LockedImage.run_reference``).
     ``base_url`` is the target's (the backend, or the proxy in front of it),
-    ``proxy`` the proxy's identity for step.json (``Target.step_record``).
+    ``proxy`` the proxy's identity for step.json (``Target.step_record``),
+    ``proxy_pids`` the processes whose CPU is the proxy's (``Target.cpu_pids``).
     While the client runs, its CPU, the backend's and the proxy's are sampled
     (``sample_step``); once it is done, oha's csv is gzipped and counted.
     Then the client-headroom and correctness checks of PLAN.md §6 (and in a
@@ -2235,7 +2519,7 @@ def run_step(
             )
         deadline = time.monotonic() + spec.duration_s + STEP_GRACE_S
         sampled = sample_step(
-            proc, container, backend_pid, spec.warmup_s, spec.duration_s, deadline, proxy_pid=proxy_pid
+            proc, container, backend_pid, spec.warmup_s, spec.duration_s, deadline, proxy_pids=proxy_pids
         )
         meta["loadavg_end"] = loadavg()
         if not wait_exit(proc, deadline - time.monotonic()):
@@ -2249,7 +2533,7 @@ def run_step(
         meta["csv"] = packed.name
         requests = request_accounting(summary, spec.rate, spec.warmup_s, spec.duration_s)
         correctness = correctness_check(requests, BACKEND_BODY_BYTES[spec.path])
-        cpu = cpu_summary(sampled, spec.warmup_s, spec.duration_s)
+        cpu = cpu_summary(sampled, spec.warmup_s, spec.duration_s, workers=len(proxy_pids))
         checks = client_checks(
             spec.rate,
             requests["achieved_rate"],  # type: ignore[arg-type]
@@ -2261,9 +2545,9 @@ def run_step(
         # setup and the buffer pool's growth, hundreds of faults that have
         # nothing to do with the trace's buffer.
         if traced and not spec.smoke:
-            checks["trace_page_faults"] = trace_faults_check(
-                cpu["proxy_minor_faults"], requests["rows_window"]  # type: ignore[arg-type]
-            )
+            workers: list[dict[str, object]] = cpu.get("proxy_workers") or []  # type: ignore[assignment]
+            faults = [worker["minor_faults"] for worker in workers] or [cpu["proxy_minor_faults"]]
+            checks["trace_page_faults"] = trace_faults_check(faults, requests["rows_window"])  # type: ignore[arg-type]
         if spec.smoke:
             checks["shortfall"] = shortfall_check(requests["shortfall"])  # type: ignore[arg-type]
         valid, failed = validity(checks)
@@ -2282,10 +2566,11 @@ def run_step(
             verdict = "INVALID: " + ", ".join(
                 f"{check} {checks[check]['value']} vs limit {checks[check]['limit']}" for check in failed
             )
+        busiest = f" (busiest worker {cpu['proxy_percent_max']}%)" if len(proxy_pids) > 1 else ""
         print(
             f"step {name}: achieved {requests['achieved_rate']:.1f} req/s of {spec.rate},"
             f" client CPU {cpu['client_percent']}%, backend CPU {cpu['backend_percent']}%,"
-            f" proxy CPU {cpu['proxy_percent']}%: {verdict}",
+            f" proxy CPU {cpu['proxy_percent']}%{busiest}: {verdict}",
             flush=True,
         )
     except BaseException as err:
@@ -2390,7 +2675,6 @@ def backend_binary(recorder: Recorder, given: Path | None) -> tuple[Path, dict[s
         path=str(binary),
         sha256=sha256_file(binary),
         crate_version=manifest["package"]["version"],
-        threads=BACKEND_THREADS,
         built_here=given is None,
     )
     return binary, info
@@ -2438,13 +2722,14 @@ def sozu_binary(recorder: Recorder, given: Path | None, git: dict[str, object]) 
 
 def proxy_identities(
     recorder: Recorder, names: Sequence[str], images: dict[str, LockedImage], sozu_bin: Path | None,
-    git: dict[str, object],
+    git: dict[str, object], workers: int = 1,
 ) -> tuple[dict[str, dict[str, object]], Path | None]:
     """run.json's record of each proxy, and Sōzu's binary if it runs.
 
     Before any timed step: the image is pulled or checked, Sōzu is built,
-    and each config template is rendered once with placeholder values, so
-    that a broken template stops the run before the baseline's steps.
+    and each config template is rendered once with placeholder values and
+    the proxy's ``workers``, so that a broken template stops the run before
+    the baseline's steps.
     """
     identities: dict[str, dict[str, object]] = {}
     sozu_path = None
@@ -2454,8 +2739,8 @@ def proxy_identities(
         templates = []
         for config in proxy.configs:
             template = CONFIGS_DIR / config
-            render_config(template.read_text(), proxy_config_values(config, "127.0.0.1:1", "127.0.0.1:2", "/s"),
-                          config)  # fmt: skip
+            values = proxy_config_values(config, "127.0.0.1:1", "127.0.0.1:2", "/s", workers=workers)
+            render_config(template.read_text(), values, config)
             templates.append({"path": str(template.relative_to(HERE)), "sha256": sha256_file(template)})
         if templates:
             identity["config_templates"] = templates
@@ -2593,6 +2878,15 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
                              " each writing a dump that analyze.py breaks down. Needs --sozu-bin built with the"
                              " latency-trace feature; implies --restart-per-step; the other proxies are not traced"
                              " and are refused, the baseline is allowed")
+    parser.add_argument("--proxy-cores", type=positive, default=DEFAULT_PROXY_CORES,
+                        help=f"physical cores of the proxy, default {DEFAULT_PROXY_CORES}: Sōzu runs one worker per"
+                             " core, each pinned alone to its core; HAProxy, nginx and Traefik run on one only")
+    parser.add_argument("--backend-cores", type=positive, default=DEFAULT_BACKEND_CORES,
+                        help=f"physical cores of the backend, one thread each, default {DEFAULT_BACKEND_CORES}")
+    parser.add_argument("--client-cores", type=positive, default=DEFAULT_CLIENT_CORES,
+                        help=f"physical cores of the client, one oha worker thread each, default"
+                             f" {DEFAULT_CLIENT_CORES}. The cores are handed out in order after the OS's first one:"
+                             " proxy, backend, client; setup-host.sh --bench-cores must cover their sum")
     parser.add_argument("--results-dir", type=Path, default=RESULTS_DIR, help="default: results/ here")
     parser.add_argument("--dry-run", action="store_true",
                         help="check the test bed and print the CPU allocation, then exit")
@@ -2619,6 +2913,11 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         if others or "sozu" not in args.proxy:
             parser.error("--trace traces Sōzu: --proxy must list sozu, and may add the baseline only")
         args.restart_per_step = True
+    single = [proxy for proxy in args.proxy if PROXIES[proxy].kind == "container"]
+    if args.proxy_cores > 1 and single:
+        verb = "runs" if len(single) == 1 else "run"
+        parser.error(f"--proxy-cores {args.proxy_cores}: only Sōzu runs one worker per core;"
+                     f" {', '.join(single)} {verb} on one core (single-threaded configs)")  # fmt: skip
     return args
 
 
@@ -2659,14 +2958,19 @@ def make_target(
 
 
 def attach_trace(meta: dict[str, object], trace: dict[str, object], instance: str) -> None:
-    """Adds a completed traced step's dump check (``check_trace_dump``) to its step.json.
+    """Adds a completed traced step's dump checks (``combine_trace_dumps``) to its step.json.
 
     A dump with problems makes the step invalid, as a failed client check
     does. ``meta["trace"]["dump"]`` is the dump's path relative to the run
-    directory, for analyze.py.
+    directory, for analyze.py; with several workers, each of
+    ``meta["trace"]["dumps"]`` has its own.
     """
     problems: list[str] = list(trace["problems"])  # type: ignore[call-overload]
-    meta["trace"] = {**trace, "dump": f"{instance}/{trace['path']}"}
+    if "dumps" in trace:
+        dumps: list[dict[str, object]] = trace["dumps"]  # type: ignore[assignment]
+        meta["trace"] = {**trace, "dumps": [{**dump, "dump": f"{instance}/{dump['path']}"} for dump in dumps]}
+    else:
+        meta["trace"] = {**trace, "dump": f"{instance}/{trace['path']}"}
     checks: dict[str, dict[str, object]] = meta.setdefault("checks", {})  # type: ignore[assignment]
     checks["trace_dump"] = {
         "value": problems,
@@ -2704,10 +3008,25 @@ def main(argv: Sequence[str]) -> int:
         ["lscpu", "-e=CPU,CORE,SOCKET,NODE,ONLINE"], "cpu topology", env={**os.environ, "LC_ALL": "C"}
     )
     cores = parse_lscpu_e(lscpu)
-    allocation = allocate(cores)
+    split = {"os_leading": OS_LEADING_CORES, "proxy": args.proxy_cores, "backend": args.backend_cores,
+             "client": args.client_cores}  # fmt: skip
+    allocation = allocate(cores, args.proxy_cores, args.backend_cores, args.client_cores)
     online = sorted(cpu for core in cores for cpu in core.cpus)
     frequency, problems, boost = frequency_state(online)
+    print("cores:", ", ".join(f"{k} {v}" for k, v in split.items()))
     print("cpus:", ", ".join(f"{k} {v}" for k, v in allocation.as_dict().items()))
+    # setup-host.sh's isolation must cover the split, or the OS shares the
+    # measured CPUs; a host it did not set up (a laptop's smoke test) is not
+    # checked.
+    isolated = isolated_cpus(kernel_cmdline())
+    misplaced = isolation_problem(allocation, isolated)
+    if isolated is None:
+        print("warning: no rcu_nocbs= CPU list on the kernel command line: setup-host.sh has not isolated the"
+              " benchmark CPUs, so the split is not checked against them")  # fmt: skip
+    elif misplaced and not args.smoke:
+        raise BenchError(misplaced)
+    elif misplaced:
+        print(f"warning: {misplaced}; allowed for the smoke test only")
     governor: dict[str, str] = frequency["governor"]  # type: ignore[assignment]
     print(f"governor: {'; '.join(f'{g} on {cpus}' for g, cpus in governor.items())}; boost: {boost.state}")
     not_usable = measurement_blockers(problems, governor, args.smoke)
@@ -2741,7 +3060,8 @@ def main(argv: Sequence[str]) -> int:
             "extra_args": list(client.extra_args),
             "image": resolve_image(recorder, images[client.image]),
         }
-    proxy_records, sozu_path = proxy_identities(recorder, proxies, images, args.sozu_bin, git)
+    proxy_records, sozu_path = proxy_identities(recorder, proxies, images, args.sozu_bin, git,
+                                                workers=len(allocation.proxy))
     if args.trace:
         sozu_binary_info: dict[str, object] = proxy_records["sozu"]["binary"]  # type: ignore[assignment]
         if not has_trace_feature(sozu_binary_info.get("features")):  # type: ignore[arg-type]
@@ -2753,6 +3073,7 @@ def main(argv: Sequence[str]) -> int:
             if spec.proxy == "sozu":
                 trace_capacity(spec.rate, spec.duration_s)  # refuses a step too large before any runs
     binary, backend_info = backend_binary(recorder, args.backend_bin)
+    backend_info["threads"] = len(allocation.backend)
 
     started = utc_now()
     run_dir = create_run_dir(args.results_dir, make_run_id(started, str(git["sha"]), bool(git["dirty"])))
@@ -2774,8 +3095,10 @@ def main(argv: Sequence[str]) -> int:
             "python": platform.python_version(),
             "docker_server": docker_server.strip(),
             "rlimit_nofile": nofile,
+            "isolated_cpus": None if isolated is None else format_cpu_list(isolated),
         },
         "git": git,
+        "cores": split,
         "cpus": allocation.as_dict(),
         "backend": backend_info,
         "clients": clients,
@@ -2819,7 +3142,7 @@ def main(argv: Sequence[str]) -> int:
                         image: dict[str, object] = clients[spec.client]["image"]  # type: ignore[assignment]
                         meta = run_step(
                             recorder, run_dir, name, index, spec, target.base_url, str(image["run"]),
-                            allocation.client, backend_pid=backend.proc.pid, proxy_pid=target.cpu_pid,
+                            allocation.client, backend_pid=backend.proc.pid, proxy_pids=target.cpu_pids,
                             proxy=target.step_record(), traced=traced,
                         )  # fmt: skip
                         done.append((name, meta))
@@ -2827,7 +3150,7 @@ def main(argv: Sequence[str]) -> int:
                         target.check_alive()
                         write_json(run_dir / "run.json", run)
                 if traced:
-                    # The dump exists only once the worker has exited, so the
+                    # The dumps exist only once the workers have exited, so the
                     # step's own check is added after its proxy stopped.
                     name, meta = done[-1]
                     attach_trace(meta, target.info["trace"], target.instance)  # type: ignore[arg-type]

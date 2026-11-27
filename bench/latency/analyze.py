@@ -11,7 +11,9 @@ as run.py counts them), and computes from the full distribution of
 mean; p50 and p99 of ``Response-delay`` (TTFB); and p50 and p99 of
 ``request-duration − Response-delay``, oha's wait before the send plus the
 body's transfer (PLAN.md §2). Status codes, body sizes, shortfall, rates,
-CPU and validity are taken from step.json, as run.py recorded them.
+CPU and validity are taken from step.json, as run.py recorded them: the
+proxy's CPU is the sum over its processes (Sōzu's workers), and
+``proxy_cpu_percent_max`` the busiest one's.
 
 Percentiles are **nearest rank**: the p-th percentile of n sorted values is
 the ``ceil(p/100 × n)``-th smallest (1-based), an observed value, exact,
@@ -101,13 +103,14 @@ STEP_COLUMNS = (
     "repetition", "mode", "usable_for_measurement", "status", "valid", "excluded", "source",
     "duration_s", "warmup_s", "scheduled", "rows_window", "shortfall", "achieved_rate",
     "wrong_status", "wrong_size", "status_counts",
-    "client_cpu_percent", "backend_cpu_percent", "proxy_cpu_percent", "proxy_rss_max_kib",
+    "client_cpu_percent", "backend_cpu_percent", "proxy_cpu_percent", "proxy_cpu_percent_max", "proxy_rss_max_kib",
     "count", *METRICS, "withheld", "proxy_version", "proxy_configs", "note",
 )  # fmt: skip
 
 KEY_COLUMNS = ("proxy", "path", "keepalive", "connections", "target_rate", "client")
 CONTEXT_MEDIANS = (
     "count", "achieved_rate", "shortfall", "client_cpu_percent", "backend_cpu_percent", "proxy_cpu_percent",
+    "proxy_cpu_percent_max",
 )
 SUMMARY_COLUMNS = (
     "run_id", "usable_for_measurement", *KEY_COLUMNS, "steps", "valid_steps", "excluded", "source",
@@ -469,6 +472,8 @@ def analyse_step(step_dir: Path, info: RunInfo) -> dict[str, object]:
         "client_cpu_percent": cpu.get("client_percent"),
         "backend_cpu_percent": cpu.get("backend_percent"),
         "proxy_cpu_percent": cpu.get("proxy_percent"),
+        # Before multi-worker runs, the one process sampled was the busiest.
+        "proxy_cpu_percent_max": cpu.get("proxy_percent_max", cpu.get("proxy_percent")),
         "proxy_rss_max_kib": cpu.get("proxy_rss_max_kib"),
         "proxy_version": proxy_version(identity),
         "proxy_configs": step_configs(identity),
@@ -1141,7 +1146,10 @@ def analyse_run(info: RunInfo, out_dir: Path, log=print) -> dict[str, object]:
                             " on the wall clock (step.json's client.client_seen_wall_ns)",
             "trace_cells": "differences of consecutive marks from request_epoll on (doc/latency_trace.md §2.2), in us",
             "trace_slept": f"a response's epoll_wait slept when upstream/sleeping >= {SLEPT_MIN_NS} ns",
-            "trace_loop": "the worker loop's totals divided by every record of the dump, warm-up included",
+            "trace_loop": "the worker loop's totals divided by every record of the dump, warm-up included;"
+                          " with several workers, both summed over their dumps",
+            "trace_workers": "with several workers, one dump each: their records merged for the distributions,"
+                             " one row each in trace_workers.csv",
         },
     }
     (out_dir / "analysis.json").write_text(json.dumps(report, indent=2) + "\n")
@@ -1232,6 +1240,8 @@ TRACE_EXEMPLAR_COLUMNS = ("run_id", "step", "target_rate", "kind", "request_id",
     f"{name}_us" for name in CELL_NAMES
 )
 TRACE_FORWARD_COLUMNS = ("run_id", "step", "target_rate", "from_ns", "to_ns", "count")
+TRACE_WORKER_COLUMNS = ("run_id", "step", "target_rate", "dump", "records", "step_records", "window_records",
+                        "window_share", "total_mean_us", "turns_per_request")
 
 
 def us(ns: float) -> float:
@@ -1300,12 +1310,19 @@ class TraceCounts:
 
 @dataclasses.dataclass
 class TraceWindow:
-    """The complete, regular records in the window: each cell, the aggregates' two spans and the ids."""
+    """The complete, regular records in the window: each cell, the aggregates' two spans and the ids.
+
+    A window merged from several workers' dumps (``merge_windows``) names
+    them in ``sources``, and ``source`` has each record's dump, an index
+    into it: a session id is only unique within its worker.
+    """
 
     cells: dict[str, array]
     total: array
     waiting: array  # waiting_on_peers
     ids: array  # three words per record: the session id's low word, the request id's high and low words
+    source: array = dataclasses.field(default_factory=lambda: array("H"))
+    sources: tuple[str, ...] = ()
 
     def __len__(self) -> int:
         return len(self.total)
@@ -1366,6 +1383,36 @@ def trace_window(
         window.ids.extend(words[base : base + TRACE_ID_WORDS])
     assert all(len(column) == counts.window_records for column in window.cells.values())
     return counts, window
+
+
+def add_counts(counts: Sequence[TraceCounts]) -> TraceCounts:
+    """The counts of several dumps' records, added up."""
+    total = TraceCounts()
+    for one in counts:
+        for field in dataclasses.fields(TraceCounts):
+            setattr(total, field.name, getattr(total, field.name) + getattr(one, field.name))
+    return total
+
+
+def merge_windows(windows: Sequence[TraceWindow], names: Sequence[str]) -> TraceWindow:
+    """One window of several workers' records (one window per dump, named ``names``), in that order.
+
+    One window is returned as it is. The distributions, bands and checks are
+    then read from every worker's records at once; `Ti` was checked within
+    each dump, since a session belongs to one worker.
+    """
+    if len(windows) == 1:
+        return windows[0]
+    merged = TraceWindow({name: array("q") for name in CELL_NAMES}, array("q"), array("q"), array("Q"),
+                         array("H"), tuple(names))  # fmt: skip
+    for index, window in enumerate(windows):
+        for name in CELL_NAMES:
+            merged.cells[name].extend(window.cells[name])
+        merged.total.extend(window.total)
+        merged.waiting.extend(window.waiting)
+        merged.ids.extend(window.ids)
+        merged.source.extend([index] * len(window))
+    return merged
 
 
 def trace_distribution(values: Iterable[int]) -> dict[str, object]:
@@ -1455,8 +1502,10 @@ def trace_exemplars(
     rows = []
     for kind, i in picks:
         session, high, low = window.ids[3 * i : 3 * i + 3]
-        row: dict[str, object] = {"kind": kind, "request_id": ulid(high << 64 | low), "session": f"{session:016x}",
-                                  "total_us": us(window.total[i])}  # fmt: skip
+        # With several workers, the session is named with its worker's dump.
+        where = f"{window.sources[window.source[i]]}:" if window.sources else ""
+        row: dict[str, object] = {"kind": kind, "request_id": ulid(high << 64 | low),
+                                  "session": f"{where}{session:016x}", "total_us": us(window.total[i])}  # fmt: skip
         row.update({f"{name}_us": us(window.cells[name][i]) for name in CELL_NAMES})
         rows.append(row)
     return rows
@@ -1502,16 +1551,30 @@ def forward_histogram(forward: Sequence[int]) -> list[tuple[int, int, int]]:
     return [(edge(index), edge(index + 1), bins[index]) for index in sorted(bins)]
 
 
-def loop_per_request(header: dict[str, object]) -> dict[str, object]:
-    """§2.5: the worker loop's activities and turns, divided by every record of the dump (they can't be cut)."""
-    records = header.get("records") or 0
-    out: dict[str, object] = {}
-    loop_ns = header.get("loop_ns") or []
-    for name, ns in zip(header.get("activities") or [], loop_ns):  # type: ignore[call-overload]
-        out[f"{name}_us_per_request"] = us(ns / records) if records else None
-    turns = sum(header.get("busy_buckets") or [])  # type: ignore[arg-type]
+def loop_per_request(headers: Sequence[dict[str, object]]) -> dict[str, object]:
+    """§2.5: the worker loop's activities and turns, divided by every record of the dumps (they can't be cut).
+
+    One header per worker's dump: each activity's time and the turns are
+    summed over the workers, as are the records they are divided by.
+    """
+    records = sum(int(header.get("records") or 0) for header in headers)  # type: ignore[call-overload]
+    loop_ns: dict[str, float] = {}
+    for header in headers:
+        for name, ns in zip(header.get("activities") or [], header.get("loop_ns") or []):  # type: ignore[call-overload]
+            loop_ns[name] = loop_ns.get(name, 0) + ns
+    out: dict[str, object] = {f"{name}_us_per_request": us(ns / records) if records else None
+                              for name, ns in loop_ns.items()}  # fmt: skip
+    turns = sum(sum(header.get("busy_buckets") or []) for header in headers)  # type: ignore[arg-type]
     out["turns_per_request"] = round(turns / records, 3) if records else None
     return out
+
+
+def trace_dump_paths(trace: dict[str, object]) -> list[str]:
+    """The dumps of a traced step, relative to the run directory: ``dump``, or each of ``dumps`` (several workers)."""
+    dumps = trace.get("dumps")
+    if isinstance(dumps, list):
+        return [str(dump["dump"]) for dump in dumps]
+    return [str(trace["dump"])] if trace.get("dump") else []
 
 
 def trace_checks(counts: TraceCounts, oha_rows: int | None, forward_slow: float | None) -> list[str]:
@@ -1562,7 +1625,13 @@ def runqueue_per_request(cpu: dict[str, object], requests: dict[str, object]) ->
 def analyse_trace_step(
     step_dir: Path, info: RunInfo, step_row: dict[str, object], steps: Sequence[dict[str, object]]
 ) -> tuple[dict[str, object], dict[str, list[dict[str, object]]]]:
-    """One traced step: its trace.csv row, and its rows of each of TRACE_OUTPUTS, by key."""
+    """One traced step: its trace.csv row, and its rows of each of TRACE_OUTPUTS (and TRACE_WORKERS_OUTPUT), by key.
+
+    With several Sōzu workers, the step has one dump per worker: each is cut
+    to the window on its own clock, then their records are merged for the
+    distributions, bands, exemplars and checks, and their loop accounting
+    added up (``loop_per_request``); ``workers`` has a row per dump.
+    """
     meta = json.loads((step_dir / "step.json").read_text())
     trace = meta["trace"]
     keys = ("path", "connections", "target_rate", "client", "repetition")
@@ -1574,14 +1643,28 @@ def analyse_trace_step(
         proxy_runqueue_wait_us_per_request=runqueue_per_request(cpu, requests),
         records=trace.get("records"), dropped=trace.get("dropped"),
     )  # fmt: skip
-    outputs: dict[str, list[dict[str, object]]] = {"cells": [], "bands": [], "exemplars": [], "forward": []}
-    if meta.get("status") != "completed" or not trace.get("dump"):
+    outputs: dict[str, list[dict[str, object]]] = {"cells": [], "bands": [], "exemplars": [], "forward": [],
+                                                   "workers": []}  # fmt: skip
+    paths = trace_dump_paths(trace)
+    if meta.get("status") != "completed" or not paths:
         row["excluded"] = f"no dump to analyse: step {meta.get('status')}"
         return row, outputs
-    dump = read_trace_dump(info.path / trace["dump"])
     seen = int(meta["client"]["client_seen_wall_ns"])
     span = (seen + int(meta["warmup_s"]) * 10**9, seen + int(meta["duration_s"]) * 10**9)
-    counts, window = trace_window(dump, int(meta["client_launched_wall_ns"]), span)
+    # One dump per worker, each on its own clock: cut one at a time, then merged.
+    headers, all_counts, windows = [], [], []
+    for path in paths:
+        dump = read_trace_dump(info.path / path)
+        counts, window = trace_window(dump, int(meta["client_launched_wall_ns"]), span)
+        headers.append(dump.header)
+        all_counts.append(counts)
+        windows.append(window)
+        del dump
+    common = {"run_id": info.run_id, "step": step_dir.name, "target_rate": step_row.get("target_rate")}
+    if len(paths) > 1:
+        outputs["workers"] = trace_workers(common, paths, headers, all_counts, windows)
+    counts, window = add_counts(all_counts), merge_windows(windows, [Path(path).stem for path in paths])
+    del windows
     row.update(dataclasses.asdict(counts), oha_rows=requests.get("rows"))
     row["forward_slow_share"] = forward_slow_share(window.cells["forward"])
     failed = trace_checks(counts, requests.get("rows"), row["forward_slow_share"])  # type: ignore[arg-type]
@@ -1590,7 +1673,7 @@ def analyse_trace_step(
         if (name == "trace_dump" or name in checks) and not (checks.get(name) or {}).get("passed", False):
             failed.append(name)
     row["failed_checks"] = ",".join(failed)
-    row.update(loop_per_request(dump.header))
+    row.update(loop_per_request(headers))
     if not len(window):
         row["excluded"] = "no complete, regular record in the window"
         return row, outputs
@@ -1609,7 +1692,6 @@ def analyse_trace_step(
             row["baseline_mean_us"] = round(base * 1000, US_DECIMALS)
             row["client_delta_us"] = round(delta_us, US_DECIMALS)
             row["residual_us"] = round(delta_us - (total - waiting) / 1000, US_DECIMALS)
-    common = {"run_id": info.run_id, "step": step_dir.name, "target_rate": step_row.get("target_rate")}
     order, ranges = band_ranges(window.total)
     outputs["cells"] = [{**common, **quantity} for quantity in trace_quantities(window)]
     outputs["bands"] = [{**common, **band} for band in trace_bands(window, order, ranges)]
@@ -1619,6 +1701,28 @@ def analyse_trace_step(
         for low, high, count in forward_histogram(window.cells["forward"])
     ]
     return row, outputs
+
+
+def trace_workers(
+    common: dict[str, object], paths: Sequence[str], headers: Sequence[dict[str, object]],
+    counts: Sequence[TraceCounts], windows: Sequence[TraceWindow],
+) -> list[dict[str, object]]:
+    """trace_workers.csv's rows: each worker's dump, its records, its share of the window's and its mean `total`.
+
+    How evenly the workers shared the requests, as far as the trace sees it:
+    the window's records, a worker's turns per record of its own dump.
+    """
+    in_window = sum(len(window) for window in windows)
+    rows = []
+    for path, header, count, window in zip(paths, headers, counts, windows):
+        n = len(window)
+        rows.append({
+            **common, "dump": path, "records": header.get("records"), "step_records": count.step_records,
+            "window_records": n, "window_share": round(n / in_window, 4) if in_window else None,
+            "total_mean_us": us(math.fsum(window.total) / n) if n else None,
+            "turns_per_request": loop_per_request([header])["turns_per_request"],
+        })  # fmt: skip
+    return rows
 
 
 # The breakdown chart's segments: the cells, with the three near-zero ones of
@@ -1711,14 +1815,19 @@ TRACE_OUTPUTS = (
     ("trace_exemplars.csv", TRACE_EXEMPLAR_COLUMNS, "exemplars"),
     ("trace_forward.csv", TRACE_FORWARD_COLUMNS, "forward"),
 )
+# The per-worker table, written only for a run whose Sōzu ran several workers.
+TRACE_WORKERS_OUTPUT = ("trace_workers.csv", TRACE_WORKER_COLUMNS, "workers")
 
 
 def analyse_traces(
     info: RunInfo, steps: Sequence[dict[str, object]], out_dir: Path, log=print
 ) -> tuple[list[dict[str, object]], dict[str, str]]:
-    """Every traced step of a run: writes trace.csv and the TRACE_OUTPUTS, returns trace.csv's rows and the charts."""
+    """Every traced step of a run: writes trace.csv and the TRACE_OUTPUTS, returns trace.csv's rows and the charts.
+
+    trace_workers.csv is written only when a step had several workers' dumps.
+    """
     rows: list[dict[str, object]] = []
-    collected: dict[str, list[dict[str, object]]] = {key: [] for _, _, key in TRACE_OUTPUTS}
+    collected: dict[str, list[dict[str, object]]] = {key: [] for _, _, key in (*TRACE_OUTPUTS, TRACE_WORKERS_OUTPUT)}
     charts: dict[str, str] = {}
     by_step = {str(row["step"]): row for row in steps}
     for step_dir in step_dirs(info.path):
@@ -1739,6 +1848,9 @@ def analyse_traces(
         write_csv(out_dir / "trace.csv", TRACE_COLUMNS, rows)
         for name, columns, key in TRACE_OUTPUTS:
             write_csv(out_dir / name, columns, collected[key])
+    name, columns, key = TRACE_WORKERS_OUTPUT
+    if collected[key]:
+        write_csv(out_dir / name, columns, collected[key])
     return rows, charts
 
 

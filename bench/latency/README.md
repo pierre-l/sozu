@@ -29,7 +29,9 @@ against a direct-to-backend baseline. It is meant to answer the comparison asked
 [`setup-host.sh`](setup-host.sh) prepares a dedicated Debian or Ubuntu machine
 with at least 7 physical cores: it installs Docker, the build tools and Rust,
 and keeps everything but the benchmark off the CPUs `run.py` uses for the
-proxy, backend and client.
+proxy, backend and client: cores 1 to 6 by default, 1 to N with
+`--bench-cores N` (for a larger split, [below](#several-sōzu-workers)), by
+the same in-order rule as `run.py`'s split.
 
 ```bash
 sudo ./setup-host.sh --dry-run   # what it would do
@@ -37,6 +39,13 @@ sudo ./setup-host.sh             # then reboot, for the kernel parameters
 ./setup-host.sh --check          # the host's state, no root needed
 bench-run python3 -I run.py ...  # run.py, its backend and its containers in bench.slice
 ```
+
+Running it again with another `--bench-cores` rewrites its settings and its
+GRUB drop-in (the kernel parameters replace the previous ones, they are not
+added to them); reboot afterwards. `run.py` reads `rcu_nocbs=` back from the
+kernel command line and refuses a measurement whose proxy, backend or client
+CPUs are outside the isolated ones (the smoke test only warns); on a host
+`setup-host.sh` did not set up, it warns that the split is not checked.
 
 It isolates with cgroup cpusets, not `isolcpus`, whose CPUs get no load
 balancing: systemd confines `init.scope`, `system.slice` and `user.slice` to
@@ -75,6 +84,8 @@ python3 -I run.py --rate 50000 100000 150000  # one step per rate, in order, on 
 python3 -I run.py --rate 50000 100000 --client oha oha-prealloc --repetitions 3
                                               # at each rate one step per client; the order rotates per repetition
 python3 -I run.py --rate 20000 --dry-run      # only check the machine and print the CPU split
+python3 -I run.py --rate 100000 --proxy baseline sozu --proxy-cores 4 --backend-cores 3 --client-cores 6
+                                              # four Sōzu workers, see "Several Sōzu workers" below
 python3 -I run.py --rate 20000 --proxy baseline sozu --trace --sozu-bin <traced sozu>
                                               # Sōzu's latency trace, see below
 python3 -I run.py --help                      # --connections, --path, --duration, --warmup, --backend-bin, ...
@@ -119,10 +130,12 @@ SIGTERM).
   is started with `taskset` on the OS CPUs, and its one worker, every thread
   of it, is then moved to the proxy CPU: the worker does all the proxying,
   and the main process, which only serves the command socket, stays off the
-  measured CPU. The command socket is in a temporary directory, removed on
-  stop. One worker, 20,000 connections, access logs off (`log_level =
-  "warn"`: Sōzu logs a successful request at info, and has no other switch for
-  it), `buffer_size = 16393`, the default timeouts written out.
+  measured CPU. With `--proxy-cores N`, it runs N workers (`worker_count`),
+  each moved alone to a proxy CPU of its own. The command socket is in a
+  temporary directory, removed on stop. One worker by default, 20,000
+  connections (per worker), access logs off (`log_level = "warn"`: Sōzu
+  logs a successful request at info, and has no other switch for it),
+  `buffer_size = 16393`, the default timeouts written out.
 - **HAProxy** ([`configs/haproxy.cfg`](configs/haproxy.cfg)) is the official
   3.4 LTS image pinned in `images.lock`, run like the client (`docker run
   --rm --network host --cpuset-cpus <proxy CPU> --ulimit nofile=65536:65536`,
@@ -159,7 +172,45 @@ Traefik's Go runtime among them.
 
 The proxy's CPU (Sōzu's and nginx's worker, HAProxy's and Traefik's
 process, every thread of it) is sampled over the window like the backend's,
-with its resident memory; no check applies to it yet.
+with its resident memory; no check applies to it yet. With several Sōzu
+workers, each is sampled: `proxy_percent` (and the RSS, faults, run-queue
+wait and switches) is their sum, so the CPU per request stays comparable,
+`proxy_percent_max` the busiest worker's, and `proxy_workers` each worker's.
+
+### Several Sōzu workers
+
+`--proxy-cores`, `--backend-cores` and `--client-cores` (default 1, 2 and 3,
+PLAN.md §3's split) set how many physical cores each component gets. The
+cores are handed out in order after the OS's core 0: the proxy's, then the
+backend's, then the client's; whatever is left goes to the OS. Sōzu runs one
+worker per proxy core, each pinned alone to its core, the backend one thread
+per backend core, and oha one worker thread per client core (its client-CPU
+limit is 70% of its cores). HAProxy, nginx and Traefik run on one core only
+(their configs are single-threaded): `run.py` refuses `--proxy-cores` above 1
+for them. The baseline runs at any split.
+
+On a 16-core Ryzen 9 9950X (two CCDs, cores 0–7 and 8–15), four Sōzu workers
+on cores 1–4, the backend on 5–7, oha alone on the second CCD's 8–13, and
+the OS on 0, 14 and 15:
+
+```bash
+sudo ./setup-host.sh --bench-cores 13          # cores 1-13 for the benchmark (and their SMT siblings)
+sudo reboot                                    # for irqaffinity= and rcu_nocbs=
+./setup-host.sh --check --bench-cores 13
+bench-run python3 -I run.py --dry-run --rate 1 --proxy-cores 4 --backend-cores 3 --client-cores 6
+                                               # cpus: proxy 1-4, backend 5-7, client 8-13, os 0,14-16,30,31, idle 17-29
+bench-run python3 -I run.py --rate 50000 100000 200000 --proxy baseline sozu \
+    --proxy-cores 4 --backend-cores 3 --client-cores 6 --repetitions 3
+```
+
+Each worker binds its own `SO_REUSEPORT` listener, so before the first step
+`run.py` also waits until the listen port has exactly N listening sockets in
+`/proc/net/tcp` (one per worker; `proxy_instances`' `listeners`): a worker
+not yet listening when the client connects would get no connection for the
+whole step. `run.json` records the split (`cores`) and every worker
+(`proxy_instances`' `workers`: pid, CPU, threads, affinity, descriptor limit,
+whether it stopped by itself). How the connections spread over the workers
+is not measured yet (PLAN.md §4).
 
 `--smoke` is the smoke test of milestone 5: for the baseline and each
 `--proxy`, one 5 s step per endpoint (`/0b`, `/1kib`, `/100kib`, `/1mib`) at
@@ -188,12 +239,15 @@ What a run does, in order:
 
 1. Reads the SMT sibling pairs from `lscpu -e` and splits the physical cores as
    PLAN.md §3 says: core 0 for the OS, then 1 core for the proxy, 2 for the
-   backend and 3 for the client, one hardware thread each; the other threads of
+   backend and 3 for the client (or `--proxy-cores`, `--backend-cores` and
+   `--client-cores`), one hardware thread each; the other threads of
    those cores stay idle, and the remaining cores go to the OS and to `run.py`
    itself. On the test bed that is proxy `1`, backend `2,3`, client `4-6`,
    OS `0,7,8,15`, idle `9-14`. "Idle" means that `run.py` puts nothing there;
    it does not keep the rest of the system off those CPUs (that would take
-   `isolcpus` or systemd `AllowedCPUs=`, both root), so close what you can.
+   `isolcpus` or systemd `AllowedCPUs=`, both root, which `setup-host.sh`
+   sets up), so close what you can. On a host `setup-host.sh` set up, it
+   refuses a split outside the CPUs it isolated.
 2. Refuses to start unless every CPU's governor is `performance`, and records the
    boost state (with a warning when it is not off).
 3. Raises its soft `RLIMIT_NOFILE` for the backend if needed, pulls or checks
@@ -243,11 +297,11 @@ Each run writes `results/<UTC time>-<git sha>[-dirty]/` (gitignored):
 
 | File | Content |
 |---|---|
-| `run.json` | Status, `mode` (`measurement` or `smoke`), `usable_for_measurement` and why not, start and end times, kernel, CPU model, governor, boost, git SHA and dirty state, the CPU split, every client's image (`clients`: its lock name, the reference or id it runs by, its id, and for a local image its tag's id and how it was built), every proxy (`proxies`: its config templates and their SHA-256; Sōzu's binary path, SHA-256, `--version`, features, and the build command, rustc and git SHA when built here; the image of HAProxy, nginx and Traefik), every proxy start (`proxy_instances`: address, rendered configs and their SHA-256, command, pids (the worker's for Sōzu and nginx), CPU affinity, file-descriptor limit, the routing check, exit status), the repetitions, the backend binary's SHA-256 and version, the smoke test's verdict, and every command run |
+| `run.json` | Status, `mode` (`measurement` or `smoke`), `usable_for_measurement` and why not, start and end times, kernel, CPU model, governor, boost, the CPUs `setup-host.sh` isolated (`environment.isolated_cpus`, from `rcu_nocbs=`), git SHA and dirty state, the cores of each component (`cores`) and the CPU split (`cpus`), every client's image (`clients`: its lock name, the reference or id it runs by, its id, and for a local image its tag's id and how it was built), every proxy (`proxies`: its config templates and their SHA-256; Sōzu's binary path, SHA-256, `--version`, features, and the build command, rustc and git SHA when built here; the image of HAProxy, nginx and Traefik), every proxy start (`proxy_instances`: address, rendered configs and their SHA-256, command, pids (the worker's for Sōzu and nginx), CPU affinity, file-descriptor limit, the routing check, exit status; for Sōzu, `listeners`, the listening sockets on its port, and `workers`, each worker's pid, CPU, threads, affinity, descriptor limit and whether it stopped by itself), the repetitions, the backend binary's SHA-256, version and thread count, the smoke test's verdict, and every command run |
 | `lscpu-e.txt` | The `lscpu -e` output the CPU split was derived from |
 | `backend.log` | The backend's stdout and stderr |
 | `proxies/r<rep>-<proxy>/` | One proxy start: its rendered configs (`sozu.toml`, `haproxy.cfg`, `nginx.conf`, `traefik.toml` and `traefik-dynamic.toml`) and its stdout and stderr (`<proxy>.log`) |
-| `steps/<NNN>-<proxy>-<path>-c<conns>-q<rate>-<client>/step.json` | `mode` and `usable_for_measurement`, target rate, connections, URL, proxy (`baseline`, `sozu`, `haproxy`, `nginx` or `traefik`) and `proxy_identity` (its start, address, CPUs, sampled pid, binary or image, and `configs`: each rendered config and its template, with their SHA-256), the client (`client_name`, `client_tool`), the exact `image` it ran, its `client_args` and the whole `command`, the repetition, duration and warm-up, start and end times, load average, exit code; then `requests` (scheduled, rows before, in and after the window, shortfall, achieved rate, status codes and body sizes in the window and in the whole csv), `cpu` (client total, user and system, backend and proxy CPU over the window, in percent of one CPU, the proxy's largest RSS in KiB, and every CPU's busy share), `client` (the container's pid, cgroup and file-descriptor limit), `checks` with each check's value, limit and verdict, `valid`, `invalid_reasons`, and the raw once-a-second `cpu_samples` |
+| `steps/<NNN>-<proxy>-<path>-c<conns>-q<rate>-<client>/step.json` | `mode` and `usable_for_measurement`, target rate, connections, URL, proxy (`baseline`, `sozu`, `haproxy`, `nginx` or `traefik`) and `proxy_identity` (its start, address, CPUs, sampled pid (`pids` with several Sōzu workers), binary or image, and `configs`: each rendered config and its template, with their SHA-256), the client (`client_name`, `client_tool`), the exact `image` it ran, its `client_args` and the whole `command`, the repetition, duration and warm-up, start and end times, load average, exit code; then `requests` (scheduled, rows before, in and after the window, shortfall, achieved rate, status codes and body sizes in the window and in the whole csv), `cpu` (client total, user and system, backend and proxy CPU over the window, in percent of one CPU, the busiest proxy process's (`proxy_percent_max`), the proxy's largest RSS in KiB, each Sōzu worker's figures when there are several (`proxy_workers`), and every CPU's busy share), `client` (the container's pid, cgroup and file-descriptor limit), `checks` with each check's value, limit and verdict, `valid`, `invalid_reasons`, and the raw once-a-second `cpu_samples` |
 | `steps/.../oha.csv.gz` | oha's csv (both oha clients), gzipped, one row per successful request (about 20 MB for 70 s at 20,000 req/s, 200 MB at 200,000); left as `oha.csv` if oha failed or its csv is not oha's |
 | `steps/.../oha.stderr` | the client's stderr |
 
@@ -277,13 +331,18 @@ and a binary whose `--version` does not list `+latency-trace`.
   `SOZU_LATENCY_TRACE_DIR` (that directory) and
   `SOZU_LATENCY_TRACE_CAPACITY` (the step's rate × duration, plus 10% and
   10,000 records), and writes `latency-<worker pid>.bin` there when it stops.
+  With several workers, each gets the whole step's capacity and writes its
+  own dump.
 - After the step, its `step.json` gets `trace` (the dump, its records and
-  drops) and a `trace_dump` check, which fails when the worker did not stop
-  by itself, the dump is missing, its header is not format 1, its length
-  does not match its record count, or records were dropped. A traced step
-  outside the smoke test also has a `trace_page_faults` check: the worker's
-  minor faults over the CPU window stay under 1 per 100 requests, since its
-  buffer is faulted in at start. (A smoke step has no warm-up, so its window
+  drops; with several workers, `dumps` lists each one and `records` and
+  `dropped` are their sums) and a `trace_dump` check, which fails when a
+  worker did not stop by itself, a dump is missing, its header is not
+  format 1, its length does not match its record count, or records were
+  dropped. A traced step outside the smoke test also has a
+  `trace_page_faults` check: the worker's minor faults over the CPU window
+  stay under 1 per 100 requests, since its buffer is faulted in at start
+  (with several workers, each worker's, against its even share of the
+  requests). (A smoke step has no warm-up, so its window
   holds the connections' setup and hundreds of faults of Sōzu's own.)
 - Every step, traced or not, now records the proxy's minor faults, run-queue
   wait (`/proc/<pid>/schedstat`) and involuntary context switches over the
@@ -349,7 +408,7 @@ dropped), and checks that it finds as many as `step.json`'s `rows_window`.
 
 | Output | Content |
 |---|---|
-| `steps.csv` | One row per step: its settings, `valid` and `excluded` (empty when it counts), `source` (`csv` or `compare.json`), requests and correctness from `step.json`, CPU, then `count`, `p50_ms` ... `p99.99_ms`, `max_ms`, `mean_ms`, `ttfb_p50_ms`, `ttfb_p99_ms`, `client_wait_p50_ms`, `client_wait_p99_ms`, `withheld`, the proxy's version (binary or image) and config templates (`path@sha256`) |
+| `steps.csv` | One row per step: its settings, `valid` and `excluded` (empty when it counts), `source` (`csv` or `compare.json`), requests and correctness from `step.json`, CPU (`proxy_cpu_percent` summed over Sōzu's workers, `proxy_cpu_percent_max` the busiest one's), then `count`, `p50_ms` ... `p99.99_ms`, `max_ms`, `mean_ms`, `ttfb_p50_ms`, `ttfb_p99_ms`, `client_wait_p50_ms`, `client_wait_p99_ms`, `withheld`, the proxy's version (binary or image) and config templates (`path@sha256`) |
 | `summary.csv` | One row per aggregate: its key, `steps`, `valid_steps`, `excluded`, the medians of count, achieved rate, shortfall and CPU, then for each metric above `<metric>_median`, `_min`, `_max` and `_spread_pct`, `spread_warning`, `spread_over_limit`, `withheld`, `p<p>_ms_minus_baseline`, and the proxy's identity (with a note when it differs between repetitions) |
 | `spectrum.csv` | The percentile spectrum of each aggregate, one row per percentile (p50 to p99.999, under the same sample rule): median, min and max |
 | `analysis.json` | Whether the run is usable for measurement and why not, notes (an older run format, a failed run), its host, its proxies, every excluded step and why, the chart files, and the definitions above |
@@ -358,8 +417,9 @@ dropped), and checks that it finds as many as `step.json`'s `rows_window`.
 | `trace.csv` | Traced runs only: one row per traced step. The dump's records and drops; the records before oha's launch (the route checks), in the step, incomplete, out of order, and in the window; how many records had a negative `Ti`; the share of records whose `forward` took over 4 times its median; `failed_checks` (below); the means of `total`, `sozu_own` and `waiting_on_peers`; the queueing bound (the share of responses whose `epoll_wait` slept, ≥ 5 µs; the mean `upstream/running + upstream/sleeping` of those, the backend's time plus the worker's wake-up; the same mean of the others; and the others' excess over the first, per request: a lower bound on the queueing in the worker); the client's mean latency, the baseline's at the same load, their difference and its `residual` beyond `sozu_own`, which the trace can't see; the worker loop's activities and turns per request (divided by every record of the dump, warm-up included, since they can't be cut); the worker's minor faults, run-queue wait per request, involuntary switches and CPU |
 | `trace_cells.csv` | Per traced step, every cell of the trace (`receive/busy` … `forward`), the aggregates, and HAProxy's `TR` (the receive cells) and `Tr` (`send` to `response_head/work`): count, mean and p50 … p99.99 and max in µs, under the sample rule above. `haproxy` names HAProxy's timer for a quantity that is one (`Tw` is `route`, `Tc` `connect`, `Td` `forward`, `Ta` the total; naming only, doc/latency_trace.md §2.6) |
 | `trace_bands.csv` | Per traced step, the breakdown by band of `total` (≤ p50, p50–p90, p90–p99, p99–p99.9, > p99.9): count, mean total, each cell's mean (they add up to the mean total) and the cell largest in the most requests |
-| `trace_exemplars.csv` | Per traced step, three records evenly spread over each band, then the ten slowest: their request id (the ULID of Sōzu's access logs), session (its id's low 64 bits), total and cells |
+| `trace_exemplars.csv` | Per traced step, three records evenly spread over each band, then the ten slowest: their request id (the ULID of Sōzu's access logs), session (its id's low 64 bits; with several workers, prefixed with its worker's dump, `latency-<pid>:`), total and cells |
 | `trace_forward.csv` | Per traced step, `forward` in quarter-octave bins: one mode means each response was written in one pass |
+| `trace_workers.csv` | Traced runs of several Sōzu workers only: one row per worker's dump, its records, those in the step and in the window, its share of the window's records, its mean `total` and its turns per record |
 | `charts/trace-<step>.svg` | Per traced step, one bar per band, split into the cells' shares of its mean total (`route`, `connect` and `send`, near zero on a reused connection, share one segment) |
 
 Columns keep their order; latencies are in ms rounded to 0.1 µs, spreads in
@@ -369,6 +429,12 @@ percent, empty cells mean "not available" (the reason is in `withheld`,
 proxy in a fixed colour and marker shape, a hover tooltip on every point,
 and a dark variant that follows the viewer's colour scheme. A second
 analysis replaces the outputs and the charts of the first.
+
+With several Sōzu workers, each dump is cut to the window on its own clock
+(each worker has its own tick origin) and checked for negative `Ti` on its
+own (a session belongs to one worker); then their records are merged for
+the distributions, bands, exemplars and checks, and their loop accounting
+is added up and divided by all their records.
 
 The trace's records are kept when all twelve marks are set and in order,
 and cut to the window by their `request_epoll` on the wall clock, from the

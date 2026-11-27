@@ -15,6 +15,7 @@ import re
 import resource
 import shlex
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -65,6 +66,11 @@ def adjacent_siblings(cores: int) -> str:
 
 def no_smt(cores: int) -> str:
     return lscpu([(cpu, cpu, 0, "yes") for cpu in range(cores)])
+
+
+def siblings_apart(cores: int) -> str:
+    """The AMD layout of the test beds: CPUs n and n + cores share core n."""
+    return lscpu([(cpu, cpu % cores, 0, "yes") for cpu in range(2 * cores)])
 
 
 class ParseLscpuTest(unittest.TestCase):
@@ -152,11 +158,15 @@ class AllocateTest(unittest.TestCase):
         )
 
     def test_every_cpu_has_exactly_one_role(self):
-        layouts = [LSCPU_5800X3D, adjacent_siblings(8), no_smt(7), no_smt(12), adjacent_siblings(16)]
-        for text in layouts:
-            with self.subTest(text=text.splitlines()[1:3]):
-                cores = run.parse_lscpu_e(text)
-                allocation = run.allocate(cores)
+        layouts = [LSCPU_5800X3D, adjacent_siblings(8), no_smt(7), no_smt(12), adjacent_siblings(16),
+                   siblings_apart(16)]
+        for text, split in itertools.product(layouts, [(1, 2, 3), (2, 2, 3), (4, 3, 6), (1, 1, 1)]):
+            cores = run.parse_lscpu_e(text)
+            if len(cores) < 1 + sum(split):
+                continue
+            with self.subTest(text=text.splitlines()[1:3], split=split):
+                allocation = run.allocate(cores, *split)
+                self.assertEqual((len(allocation.proxy), len(allocation.backend), len(allocation.client)), split)
                 roles = [allocation.proxy, allocation.backend, allocation.client, allocation.os, allocation.idle]
                 assigned = sorted(cpu for role in roles for cpu in role)
                 self.assertEqual(assigned, sorted(cpu for c in cores for cpu in c.cpus))
@@ -185,6 +195,116 @@ class AllocateTest(unittest.TestCase):
         self.assertEqual(allocation.os, (0,))
         with self.assertRaisesRegex(BenchError, "6 physical cores online; PLAN.md §3 needs at least 7"):
             run.allocate(run.parse_lscpu_e(adjacent_siblings(6)))
+
+    def test_multi_worker_layout(self):
+        # A Ryzen 9 9950X (16 cores in two CCDs, 0-7 and 8-15; siblings n and
+        # n + 16): Sōzu's four workers and the backend on the first CCD, oha
+        # alone on the second, the OS on cores 0, 14 and 15.
+        allocation = run.allocate(run.parse_lscpu_e(siblings_apart(16)), 4, 3, 6)
+        self.assertEqual(allocation.as_dict(), {"proxy": "1-4", "backend": "5-7", "client": "8-13",
+                                                "os": "0,14-16,30,31", "idle": "17-29"})
+        self.assertEqual(allocation.idle, tuple(cpu + 16 for cpu in range(1, 14)))
+        # The defaults are the split of PLAN.md §3 on any machine.
+        self.assertEqual(run.allocate(run.parse_lscpu_e(siblings_apart(16))).as_dict(),
+                         {"proxy": "1", "backend": "2,3", "client": "4-6", "os": "0,7-16,23-31", "idle": "17-22"})
+
+    def test_a_split_too_large_for_the_machine(self):
+        cores = run.parse_lscpu_e(siblings_apart(16))
+        self.assertEqual(run.allocate(cores, 4, 3, 8).os, (0, 16))  # every core but the OS's first one
+        with self.assertRaisesRegex(BenchError, r"16 physical cores online; PLAN.md §3 needs at least 17"
+                                                r" \(1 OS, 4 proxy, 3 backend, 9 client\)"):
+            run.allocate(cores, 4, 3, 9)
+        with self.assertRaisesRegex(BenchError, "6 physical cores online; PLAN.md §3 needs at least 8"):
+            run.allocate(run.parse_lscpu_e(no_smt(6)), 2, 2, 3)
+        for split in ((0, 2, 3), (1, 0, 3), (1, 2, 0)):
+            with self.subTest(split=split), self.assertRaisesRegex(BenchError, "every component needs a core"):
+                run.allocate(cores, *split)
+
+
+class WorkerCpusTest(unittest.TestCase):
+    def test_one_cpu_per_worker_in_pid_order(self):
+        self.assertEqual(run.worker_cpus([42], [1]), [(42, 1)])
+        self.assertEqual(run.worker_cpus([70, 12, 31, 45], [1, 2, 3, 4]), [(12, 1), (31, 2), (45, 3), (70, 4)])
+        for workers, cpus in (([1, 2], [1]), ([1], [1, 2]), ([], [1]), ([5, 5], [1, 2])):
+            with self.subTest(workers=workers, cpus=cpus), self.assertRaisesRegex(BenchError, "workers"):
+                run.worker_cpus(workers, cpus)
+
+
+class TcpListenersTest(unittest.TestCase):
+    # 127.0.0.1 as /proc/net/tcp prints it: its 32-bit word in host byte order.
+    LOOPBACK = "0100007F" if sys.byteorder == "little" else "7F000001"
+
+    def table(self, *rows: tuple[str, str]) -> str:
+        header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+        return header + "".join(
+            f"   {i}: {local} 00000000:0000 {state} 00000000:00000000 00:00000000 00000000  1000        0 {100 + i} 1\n"
+            for i, (local, state) in enumerate(rows)
+        )
+
+    def test_counts_the_listeners_on_the_address(self):
+        lo = self.LOOPBACK
+        text = self.table(
+            (f"{lo}:1F90", "0A"), (f"{lo}:1F90", "0A"),  # two workers on 127.0.0.1:8080
+            (f"{lo}:1F90", "01"),  # a connection to it, not a listener
+            (f"{lo}:1F91", "0A"), ("00000000:1F90", "0A"),  # another port, another address
+        )
+        self.assertEqual(run.parse_tcp_listeners(text, ("127.0.0.1", 8080)), 2)
+        self.assertEqual(run.parse_tcp_listeners(text, ("127.0.0.1", 8081)), 1)
+        self.assertEqual(run.parse_tcp_listeners(text, ("127.0.0.1", 9000)), 0)
+        self.assertEqual(run.parse_tcp_listeners(self.table(), ("127.0.0.1", 8080)), 0)
+
+    def test_a_listener_here_is_counted(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            address = listener.getsockname()
+            text = Path("/proc/net/tcp").read_text()
+            self.assertEqual(run.parse_tcp_listeners(text, address), 0)
+            listener.listen()
+            self.assertEqual(run.parse_tcp_listeners(Path("/proc/net/tcp").read_text(), address), 1)
+
+    def test_a_damaged_table_is_refused(self):
+        with self.assertRaisesRegex(BenchError, "unexpected /proc/net/tcp line"):
+            run.parse_tcp_listeners(self.table() + "   0: 0100007F:1F90\n", ("127.0.0.1", 8080))
+
+
+class IsolationTest(unittest.TestCase):
+    """The split against the CPUs setup-host.sh isolated (its rcu_nocbs=)."""
+
+    LAYOUT = run.allocate(run.parse_lscpu_e(siblings_apart(16)), 4, 3, 6)
+
+    def test_parse_cpu_list(self):
+        for text, cpus in {"3": [3], "1-13,17-29": [*range(1, 14), *range(17, 30)], "0,7,8,15": [0, 7, 8, 15],
+                           "5,1-2": [1, 2, 5], "4-4": [4]}.items():
+            with self.subTest(text=text):
+                self.assertEqual(run.parse_cpu_list(text), cpus)
+                self.assertEqual(run.parse_cpu_list(run.format_cpu_list(cpus)), cpus)
+        for bad in ("", "all", "1-", "-3", "3-1", "1-13:2/4", "a", "1,,2", "N"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(BenchError, "not a CPU list"):
+                run.parse_cpu_list(bad)
+
+    def test_kernel_cmdline(self):
+        self.assertEqual(run.kernel_cmdline(), Path("/proc/cmdline").read_text().strip())
+
+    def test_isolated_cpus(self):
+        cmdline = "BOOT_IMAGE=/vmlinuz ro quiet irqaffinity=0,14-16,30-31 rcu_nocbs=1-13,17-29"
+        self.assertEqual(run.isolated_cpus(cmdline), [*range(1, 14), *range(17, 30)])
+        self.assertEqual(run.isolated_cpus("rcu_nocbs=1-6 rcu_nocbs=1-3"), [1, 2, 3])  # the last one counts
+        for cmdline in (None, "", "ro quiet", "rcu_nocbs=all", "rcu_nocbs=", "xrcu_nocbs=1-3"):
+            with self.subTest(cmdline=cmdline):
+                self.assertIsNone(run.isolated_cpus(cmdline))
+
+    def test_isolation_problem(self):
+        # setup-host.sh --bench-cores 13 isolates cores 1-13, both threads of each.
+        self.assertIsNone(run.isolation_problem(self.LAYOUT, [*range(1, 14), *range(17, 30)]))
+        self.assertIsNone(run.isolation_problem(self.LAYOUT, None))  # not set up: not checked
+        # The default --bench-cores 6: the backend's last core and the client's are not isolated.
+        problem = run.isolation_problem(self.LAYOUT, [*range(1, 7), *range(17, 23)])
+        self.assertEqual(problem, "CPUs 7-13 of the split are not among those setup-host.sh isolated"
+                                  " (rcu_nocbs=1-6,17-22): run setup-host.sh --bench-cores 13 and reboot, or give"
+                                  " fewer --proxy-cores, --backend-cores or --client-cores")
+        # A smaller split than the isolation is fine.
+        default = run.allocate(run.parse_lscpu_e(siblings_apart(16)))
+        self.assertIsNone(run.isolation_problem(default, [*range(1, 14), *range(17, 30)]))
 
 
 class FormatCpuListTest(unittest.TestCase):
@@ -479,8 +599,8 @@ class CpuAccountingTest(unittest.TestCase):
         self.assertEqual(run.cpu_summary(record, 10, 70), {
             "window_s": [10, 69], "client_percent": 200.0, "client_user_percent": 100.0,
             "client_system_percent": 100.0, "backend_percent": None, "proxy_percent": None,
-            "proxy_rss_max_kib": None, "proxy_minor_faults": None, "proxy_runqueue_wait_ns": None,
-            "proxy_nonvoluntary_switches": None, "host_cpu_busy_percent": {"4": 99.0},
+            "proxy_percent_max": None, "proxy_rss_max_kib": None, "proxy_minor_faults": None,
+            "proxy_runqueue_wait_ns": None, "proxy_nonvoluntary_switches": None, "host_cpu_busy_percent": {"4": 99.0},
         })
         # The proxy's CPU like the backend's; its largest RSS within the window only.
         record["samples"][0].update(proxy_usec=0, proxy_rss_kib=900)
@@ -488,6 +608,11 @@ class CpuAccountingTest(unittest.TestCase):
         record["samples"].append({"k": 70, "t": 70.0, "proxy_rss_kib": 5000})
         summary = run.cpu_summary(record, 10, 70)
         self.assertEqual((summary["proxy_percent"], summary["proxy_rss_max_kib"]), (50.0, 1200))
+        # One worker is the busiest; no per-worker list (step.json as before multi-worker runs).
+        self.assertEqual(summary["proxy_percent_max"], 50.0)
+        self.assertNotIn("proxy_workers", summary)
+        # The baseline samples no proxy process.
+        self.assertIsNone(run.cpu_summary(record, 10, 70, workers=0)["proxy_percent_max"])
         # Page faults, run-queue wait and preemption: their growth over the window.
         record["samples"][0].update(proxy_minflt=100, proxy_runqueue_ns=5_000, proxy_nonvoluntary=3)
         record["samples"][1].update(proxy_minflt=104, proxy_runqueue_ns=9_000, proxy_nonvoluntary=10)
@@ -496,6 +621,52 @@ class CpuAccountingTest(unittest.TestCase):
             (summary["proxy_minor_faults"], summary["proxy_runqueue_wait_ns"], summary["proxy_nonvoluntary_switches"]),
             (4, 4_000, 7),
         )
+
+    def test_proxy_sample_fields(self):
+        one = {"proxy_usec": 10, "proxy_rss_kib": 100, "proxy_minflt": 1, "proxy_runqueue_ns": 5,
+               "proxy_nonvoluntary": 2}
+        two = {"proxy_usec": 30, "proxy_rss_kib": 200, "proxy_minflt": 3, "proxy_runqueue_ns": 7,
+               "proxy_nonvoluntary": None}
+        # None, one process (its own keys, nothing else), several (sums, then each).
+        self.assertEqual(run.proxy_sample_fields([]), dict.fromkeys(run.PROXY_SAMPLE_KEYS))
+        self.assertEqual(run.proxy_sample_fields([one]), one)
+        fields = run.proxy_sample_fields([one, two])
+        self.assertEqual({key: fields[key] for key in run.PROXY_SAMPLE_KEYS},
+                         {"proxy_usec": 40, "proxy_rss_kib": 300, "proxy_minflt": 4, "proxy_runqueue_ns": 12,
+                          "proxy_nonvoluntary": None})  # a worker's unread value leaves the sum unread
+        self.assertEqual((fields["proxy_usec_w0"], fields["proxy_usec_w1"], fields["proxy_nonvoluntary_w1"]),
+                         (10, 30, None))
+        self.assertEqual(len(fields), 3 * len(run.PROXY_SAMPLE_KEYS))
+        self.assertEqual(run.worker_key("proxy_usec", 0, 1), "proxy_usec")
+        self.assertEqual(run.worker_key("proxy_usec", 3, 4), "proxy_usec_w3")
+        self.assertEqual((run.sum_or_none([]), run.sum_or_none([1, None]), run.sum_or_none([1, 2.5])),
+                         (None, None, 3.5))  # fmt: skip
+
+    def test_cpu_summary_of_several_workers(self):
+        # Two workers: 1.5 and 0.5 CPUs over the window; the proxy's CPU is their sum.
+        def sample(k: int, t: float, usec: tuple[int, int], rss: tuple[int, int], faults: tuple[int, int]) -> dict:
+            readings = [{"proxy_usec": u, "proxy_rss_kib": r, "proxy_minflt": f, "proxy_runqueue_ns": 10 * f,
+                         "proxy_nonvoluntary": f} for u, r, f in zip(usec, rss, faults)]
+            return {"k": k, "t": t, **run.proxy_sample_fields(readings)}
+
+        record = {"samples": [sample(10, 10.0, (0, 0), (900, 800), (5, 7)),
+                              sample(69, 69.0, (88_500_000, 29_500_000), (1000, 1200), (6, 9))]}
+        summary = run.cpu_summary(record, 10, 70, workers=2)
+        self.assertEqual((summary["proxy_percent"], summary["proxy_percent_max"]), (200.0, 150.0))
+        self.assertEqual((summary["proxy_rss_max_kib"], summary["proxy_minor_faults"],
+                          summary["proxy_runqueue_wait_ns"], summary["proxy_nonvoluntary_switches"]),
+                         (2200, 3, 30, 3))  # fmt: skip
+        self.assertEqual(summary["proxy_workers"], [
+            {"percent": 150.0, "rss_max_kib": 1000, "minor_faults": 1, "runqueue_wait_ns": 10,
+             "nonvoluntary_switches": 1},
+            {"percent": 50.0, "rss_max_kib": 1200, "minor_faults": 2, "runqueue_wait_ns": 20,
+             "nonvoluntary_switches": 2},
+        ])
+        # A worker unread at an end of the window: no sum and no busiest.
+        record["samples"][1]["proxy_usec_w1"] = record["samples"][1]["proxy_usec"] = None
+        summary = run.cpu_summary(record, 10, 70, workers=2)
+        self.assertEqual((summary["proxy_percent"], summary["proxy_percent_max"]), (None, None))
+        self.assertEqual(summary["proxy_workers"][0]["percent"], 150.0)
 
     def test_window_max(self):
         samples = [{"k": 0, "x": 9}, {"k": 1, "x": None}, {"k": 2, "x": 3}, {"k": 3}, {"k": 4, "x": 7}]
@@ -670,15 +841,25 @@ class SampleStepTest(unittest.TestCase):
                 mock.patch.object(run, "container_pid", return_value=client.pid):
             # The proxy alone (this process), then the backend alone: each is
             # read from its own pid, never from the other's.
-            proxy_only = run.sample_step(client, "c", None, 0, 2, time.monotonic() + 0.5, proxy_pid=os.getpid())
+            proxy_only = run.sample_step(client, "c", None, 0, 2, time.monotonic() + 0.5, proxy_pids=[os.getpid()])
             backend_only = run.sample_step(client, "c", os.getpid(), 0, 2, time.monotonic() + 0.5)
+            # Two workers (this process and the client): each read, and summed.
+            workers = run.sample_step(client, "c", None, 0, 2, time.monotonic() + 0.5,
+                                      proxy_pids=[os.getpid(), client.pid])
         (sample,) = proxy_only["samples"]
         self.assertIsNone(sample["backend_usec"])
         self.assertIsNotNone(sample["proxy_usec"])
         self.assertGreater(sample["proxy_rss_kib"], 0)
+        self.assertEqual(set(sample) - {"k", "t", "client_usage_usec", "client_user_usec", "client_system_usec",
+                                        "backend_usec"}, set(run.PROXY_SAMPLE_KEYS))  # fmt: skip
         (sample,) = backend_only["samples"]
         self.assertIsNotNone(sample["backend_usec"])
         self.assertEqual((sample["proxy_usec"], sample["proxy_rss_kib"]), (None, None))
+        (sample,) = workers["samples"]
+        self.assertGreater(sample["proxy_rss_kib_w0"], 0)
+        self.assertGreater(sample["proxy_rss_kib_w1"], 0)
+        for key in run.PROXY_SAMPLE_KEYS:
+            self.assertEqual(sample[key], sample[f"{key}_w0"] + sample[f"{key}_w1"], key)
 
     def test_host_busy_covers_the_window_not_the_warmup(self):
         # warm-up 1 s, duration 3 s: the window is [1, 2] s after the start.
@@ -968,6 +1149,12 @@ class CommandsTest(unittest.TestCase):
         self.assertEqual(run.parse_args(["--rate", "1", "--client", "oha", "--warmup", "20"]).warmup, 20)
         args = run.parse_args(["--rate", "1", "--proxy", "sozu", "haproxy", "--sozu-bin", "/s"])
         self.assertEqual((args.proxy, args.sozu_bin, args.smoke), (["sozu", "haproxy"], Path("/s"), False))
+        # The CPU split: PLAN.md §3's by default, Sōzu's workers with the baseline beside them.
+        self.assertEqual((args.proxy_cores, args.backend_cores, args.client_cores), (1, 2, 3))
+        args = run.parse_args(["--rate", "1", "--proxy", "baseline", "sozu", "--sozu-bin", "/s", "--proxy-cores", "4",
+                               "--backend-cores", "3", "--client-cores", "6"])
+        self.assertEqual((args.proxy_cores, args.backend_cores, args.client_cores), (4, 3, 6))
+        self.assertEqual(run.parse_args(["--rate", "1", "--proxy", "haproxy", "--backend-cores", "3"]).backend_cores, 3)
         # The smoke test: every endpoint, a low rate and short steps, measured from the start.
         args = run.parse_args(["--smoke", "--proxy", "sozu", "haproxy", "nginx", "traefik"])
         self.assertEqual((args.smoke, args.rate, args.duration, args.warmup, args.path, args.proxy),
@@ -986,11 +1173,26 @@ class CommandsTest(unittest.TestCase):
             ["--rate", "1", "--duration", "5", "--warmup", "5"],
             ["--rate", "1", "--warmup", "-1"],
             ["--rate", "1", "--client", "ab"], ["--rate", "1", "--client"], ["--rate", "1", "--repetitions", "0"],
+            ["--rate", "1", "--proxy-cores", "0"], ["--rate", "1", "--backend-cores", "0"],
+            ["--rate", "1", "--client-cores", "-1"],
         )
         with mock.patch("sys.stderr"):
             for bad in bads:
                 with self.subTest(argv=bad), self.assertRaises(SystemExit):
                     run.parse_args(bad)
+
+
+    def test_several_proxy_cores_are_for_sozu_only(self):
+        for proxies, single in ((["haproxy"], "haproxy runs"), (["sozu", "nginx"], "nginx runs"),
+                                (["traefik", "baseline", "haproxy"], "traefik, haproxy run")):
+            err = io.StringIO()
+            with self.subTest(proxies=proxies), contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+                run.parse_args(["--rate", "1", "--proxy", *proxies, "--sozu-bin", "/s", "--proxy-cores", "2"])
+            self.assertIn(f"--proxy-cores 2: only Sōzu runs one worker per core; {single} on one core",
+                          err.getvalue())
+        # The smoke test of several Sōzu workers, and the baseline at any split.
+        self.assertEqual(run.parse_args(["--smoke", "--proxy", "sozu", "--proxy-cores", "2"]).proxy_cores, 2)
+        self.assertEqual(run.parse_args(["--rate", "1", "--proxy-cores", "4"]).proxy_cores, 4)
 
 
 class LatencyTraceTest(unittest.TestCase):
@@ -1083,11 +1285,25 @@ class LatencyTraceTest(unittest.TestCase):
                     self.assertEqual(len(run.check_trace_dump(path, True)["problems"]), 1)
 
     def test_faults_check(self):
-        self.assertTrue(run.trace_faults_check(0, 1_000_000)["passed"])
-        self.assertTrue(run.trace_faults_check(10_000, 1_000_000)["passed"])
+        self.assertTrue(run.trace_faults_check([0], 1_000_000)["passed"])
+        self.assertTrue(run.trace_faults_check([10_000], 1_000_000)["passed"])
         # A buffer faulting in as it fills: one fault per 34 records.
-        self.assertFalse(run.trace_faults_check(1_000_000 // 34, 1_000_000)["passed"])
-        self.assertFalse(run.trace_faults_check(None, 1_000_000)["passed"])
+        self.assertFalse(run.trace_faults_check([1_000_000 // 34], 1_000_000)["passed"])
+        self.assertFalse(run.trace_faults_check([None], 1_000_000)["passed"])
+        # One worker: its count, as before multi-worker runs.
+        self.assertEqual(run.trace_faults_check([7], 1_000_000), {
+            "value": 7, "limit": 10_000.0, "unit": "minor page faults of the worker in the CPU window, at most",
+            "passed": True})  # fmt: skip
+        # Four workers: each held to its even share of the requests.
+        check = run.trace_faults_check([0, 2500, 3, 1], 1_000_000)
+        self.assertEqual((check["value"], check["limit"], check["passed"]), ([0, 2500, 3, 1], 2500.0, True))
+        self.assertIn("each worker", check["unit"])
+        # One worker of four whose buffer faults in as it fills, at half its share.
+        self.assertFalse(run.trace_faults_check([0, 250_000 // 2 // 34, 0, 0], 1_000_000)["passed"])
+        self.assertFalse(run.trace_faults_check([0, 2501, 0, 0], 1_000_000)["passed"])
+        self.assertFalse(run.trace_faults_check([0, None], 1_000_000)["passed"])
+        with self.assertRaisesRegex(BenchError, "at least one worker"):
+            run.trace_faults_check([], 1_000_000)
 
     def test_one_start_per_step(self):
         specs = run.plan_steps([1000, 2000], ["oha"], 2, ["baseline", "sozu"], ["/1kib"], 64, 70, 10)
@@ -1106,6 +1322,28 @@ class LatencyTraceTest(unittest.TestCase):
         self.assertEqual(meta["trace"]["dump"], "proxies/r1-sozu-s001/latency-9.bin")
         self.assertEqual((meta["valid"], meta["checks"]["trace_dump"]["passed"]), (True, True))
         run.attach_trace(meta, {"path": "latency-9.bin", "problems": ["no dump"]}, "proxies/r1-sozu-s001")
+        self.assertEqual((meta["valid"], meta["invalid_reasons"]), (False, ["trace_dump"]))
+
+    def test_several_workers_dumps(self):
+        good = {"path": "latency-9.bin", "records": 5, "dropped": 0, "problems": []}
+        other = {"path": "latency-10.bin", "records": 3, "dropped": 0, "problems": []}
+        self.assertIs(run.combine_trace_dumps([good]), good)  # one worker: its record, as before
+        trace = run.combine_trace_dumps([good, other])
+        self.assertEqual(trace, {"records": 8, "dropped": 0, "problems": [], "dumps": [good, other]})
+        meta = {"checks": {}, "valid": True, "invalid_reasons": []}
+        run.attach_trace(meta, trace, "proxies/r1-sozu-s001")
+        self.assertEqual([dump["dump"] for dump in meta["trace"]["dumps"]],
+                         ["proxies/r1-sozu-s001/latency-9.bin", "proxies/r1-sozu-s001/latency-10.bin"])
+        self.assertNotIn("dump", meta["trace"])
+        self.assertEqual((meta["valid"], meta["trace"]["records"]), (True, 8))
+        # One worker's missing dump: its problems, named, make the step invalid.
+        missing = {"path": "latency-11.bin", "records": None, "dropped": None,
+                   "problems": ["the worker did not stop by itself", "no dump"]}
+        trace = run.combine_trace_dumps([good, missing])
+        self.assertEqual((trace["records"], trace["dropped"]), (None, None))
+        self.assertEqual(trace["problems"], ["latency-11.bin: the worker did not stop by itself",
+                                             "latency-11.bin: no dump"])
+        run.attach_trace(meta, trace, "proxies/r1-sozu-s001")
         self.assertEqual((meta["valid"], meta["invalid_reasons"]), (False, ["trace_dump"]))
 
     def test_trace_arguments(self):
@@ -1143,9 +1381,15 @@ class ConfigTest(unittest.TestCase):
                           "max_connections": "20000"})
         self.assertEqual(run.proxy_config_values("sozu.toml", "l", "b", "/t/sozu.sock"),
                          {"listen_address": "l", "backend_address": "b", "max_connections": "20000",
-                          "command_socket": "/t/sozu.sock", "max_buffers": "40000"})
+                          "command_socket": "/t/sozu.sock", "max_buffers": "40000", "worker_count": "1"})
+        # One Sōzu worker per proxy core.
+        self.assertEqual(run.proxy_config_values("sozu.toml", "l", "b", "/s", workers=4)["worker_count"], "4")
         with self.assertRaisesRegex(BenchError, "Sōzu's config needs a command socket"):
             run.proxy_config_values("sozu.toml", "l", "b")
+        # The other proxies' configs run on one core.
+        for template in ("haproxy.cfg", "nginx.conf", "traefik.toml", "traefik-dynamic.toml"):
+            with self.subTest(template=template), self.assertRaisesRegex(BenchError, "runs on one core"):
+                run.proxy_config_values(template, "l", "b", workers=2)
         # nginx counts its backend connections in worker_connections.
         self.assertEqual(run.proxy_config_values("nginx.conf", "l", "b"),
                          {"listen_address": "l", "backend_address": "b", "max_connections": "20000",
@@ -1176,6 +1420,9 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(config["command_socket"], "/tmp/x/sozu.sock")
         self.assertEqual((config["worker_count"], config["worker_automatic_restart"],
                           config["handle_process_affinity"]), (1, False, False))
+        values = run.proxy_config_values("sozu.toml", "127.0.0.1:8080", "127.0.0.1:9090", "/s", workers=4)
+        rendered = tomllib.loads(run.render_config((run.CONFIGS_DIR / "sozu.toml").read_text(), values, "sozu.toml"))
+        self.assertEqual(rendered["worker_count"], 4)
         # Access logs off: a successful request is logged at info.
         self.assertEqual(config["log_level"], "warn")
         self.assertNotIn("access_logs_target", config)
@@ -1495,8 +1742,12 @@ server.serve_forever()
 """
 
 # A proxy: `FAKE_FORWARDER <listen IP:PORT> <backend IP:PORT>` forwards GETs.
+# It listens with SO_REUSEPORT, like a Sōzu worker, so that several can share
+# the address.
 FAKE_FORWARDER = """\
 import http.client, http.server, sys
+class Server(http.server.ThreadingHTTPServer):
+    allow_reuse_port = True
 listen_host, listen_port = sys.argv[1].rsplit(":", 1)
 backend_host, backend_port = sys.argv[2].rsplit(":", 1)
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -1513,13 +1764,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
     def log_message(self, *args):
         pass
-http.server.ThreadingHTTPServer((listen_host, int(listen_port)), Handler).serve_forever()
+Server((listen_host, int(listen_port)), Handler).serve_forever()
 """
 
-# Sōzu's main process: reads the rendered config and forks one "worker", the
-# forwarder. FAKE_SOZU_MODE "crash" exits at once, "no-worker" starts none.
-# SIGTERM stops the worker, then the main process; in "orphan" mode it kills
-# the main process alone.
+# Sōzu's main process: reads the rendered config and forks its worker_count
+# "workers", each a forwarder with a listener of its own on the address.
+# FAKE_SOZU_MODE "crash" exits at once, "no-worker" starts none, "deaf" makes
+# every worker but the first one only wait, never listening. SIGTERM stops the
+# workers, then the main process; in "orphan" mode it kills the main process
+# alone.
 FAKE_SOZU = """\
 import json, os, signal, subprocess, sys, time, tomllib
 if sys.argv[1:] == ["--version"]:
@@ -1534,18 +1787,21 @@ if mode == "crash":
 if mode == "no-worker":
     time.sleep(60)
 (cluster,) = config["clusters"].values()
-worker = subprocess.Popen([sys.executable, "-I", os.environ["FAKE_FORWARDER"], config["listeners"][0]["address"],
-                           cluster["backends"][0]["address"]])
+forwarder = [sys.executable, "-I", os.environ["FAKE_FORWARDER"], config["listeners"][0]["address"],
+             cluster["backends"][0]["address"]]
+waiter = [sys.executable, "-I", "-c", "import signal; signal.pause()"]
+workers = [subprocess.Popen(forwarder if i == 0 or mode != "deaf" else waiter) for i in range(config["worker_count"])]
 def stop(*_):
-    worker.terminate()
-    worker.wait()
-    # A traced worker dumps two empty records when it stops, and says what
-    # capacity it was given.
-    if os.environ.get("SOZU_LATENCY_TRACE_DIR"):
-        header = {"format": 1, "record_words": 15, "records": 2, "dropped": 0,
-                  "capacity": os.environ["SOZU_LATENCY_TRACE_CAPACITY"]}
-        with open(os.path.join(os.environ["SOZU_LATENCY_TRACE_DIR"], f"latency-{worker.pid}.bin"), "wb") as f:
-            f.write(json.dumps(header).encode() + b"\\n" + bytes(2 * 15 * 8))
+    for worker in workers:
+        worker.terminate()
+        worker.wait()
+        # A traced worker dumps two empty records when it stops, and says
+        # what capacity it was given.
+        if os.environ.get("SOZU_LATENCY_TRACE_DIR"):
+            header = {"format": 1, "record_words": 15, "records": 2, "dropped": 0,
+                      "capacity": os.environ["SOZU_LATENCY_TRACE_CAPACITY"]}
+            with open(os.path.join(os.environ["SOZU_LATENCY_TRACE_DIR"], f"latency-{worker.pid}.bin"), "wb") as f:
+                f.write(json.dumps(header).encode() + b"\\n" + bytes(2 * 15 * 8))
     sys.exit(0)
 if mode != "orphan":
     signal.signal(signal.SIGTERM, stop)
@@ -2032,10 +2288,11 @@ class TargetTest(FakeToolsTest):
             identity["image"] = {"reference": "h@sha256:x", "id": "sha256:id", "run": "h@sha256:x"}
         return identity
 
-    def sozu_target(self) -> run.SozuTarget:
+    def sozu_target(self, cpus: Sequence[int] | None = None, trace_capacity: int | None = None,
+                    instance: str = "proxies/r1-sozu") -> run.SozuTarget:  # fmt: skip
         return run.SozuTarget(run.Recorder(), run.PROXIES["sozu"], self.identity("sozu"), self.backend.address,
-                              self.run_dir, "proxies/r1-sozu", self.cpus, binary=self.sozu,
-                              os_cpus=self.os_cpus)
+                              self.run_dir, instance, self.cpus if cpus is None else cpus, binary=self.sozu,
+                              os_cpus=self.os_cpus, trace_capacity=trace_capacity)
 
     def container_target(self, proxy: str, repetition: int = 1) -> run.ContainerTarget:
         return run.ContainerTarget(run.Recorder(), run.PROXIES[proxy], self.identity(proxy),
@@ -2116,10 +2373,117 @@ class TargetTest(FakeToolsTest):
             self.assertEqual((record["pid"], record["cpus"], record["configs"]),
                              (worker, run.format_cpu_list(self.cpus), info["configs"]))
         self.assertEqual((info["exit_status"], info["worker_stopped"]), (0, True))
+        # The per-worker record says the same.
+        self.assertEqual(info["workers"], [{"pid": worker, "cpu": self.cpus[0], "threads": info["worker_threads"],
+                                            "affinity": run.format_cpu_list(self.cpus), "nofile": info["worker_nofile"],
+                                            "stopped": True}])  # fmt: skip
+        self.assertNotIn("pids", record)
         self.assertFalse(socket_dir.exists())
         self.assertIsNone(run.proc_identity(worker))
         target.stop()  # idempotent
         self.assertEqual(info["exit_status"], 0)
+
+    def test_sozu_with_several_workers(self):
+        if len(self.os_cpus) < 3:
+            self.skipTest("needs three CPUs: two proxy CPUs, told apart from the OS CPUs")
+        cpus = self.os_cpus[:2]
+        target = self.sozu_target(cpus, trace_capacity=1000)
+        with target:
+            info = target.info
+            master = info["main_pid"]
+            workers = run.child_pids(master)
+            self.assertEqual(len(workers), 2)
+            self.assertEqual(tomllib.loads((self.run_dir / "proxies/r1-sozu/sozu.toml").read_text())["worker_count"], 2)
+            # Every worker is sampled; each is pinned, every thread of it, to its own proxy CPU.
+            self.assertEqual((target.cpu_pids, target.worker_pids, target.cpu_pid, target.worker_pid),
+                             (tuple(workers), tuple(workers), None, None))
+            self.assertEqual([(w["pid"], w["cpu"], w["affinity"]) for w in info["workers"]],
+                             [(pid, cpu, str(cpu)) for pid, cpu in zip(workers, cpus)])
+            for worker, cpu in zip(info["workers"], cpus):
+                self.assertEqual(worker["threads"], run.thread_ids(worker["pid"]))
+                for tid in worker["threads"]:
+                    self.assertEqual(sorted(os.sched_getaffinity(tid)), [cpu])
+                self.assertEqual(set(worker["nofile"]), {"soft", "hard"})
+            # The main process stays on the OS CPUs; no single-worker keys.
+            self.assertEqual(info["affinity"], {"main": run.format_cpu_list(self.os_cpus)})
+            for key in ("worker_pid", "worker_threads", "worker_nofile"):
+                self.assertNotIn(key, info)
+            target.check_alive()
+            record = target.step_record()
+            self.assertEqual((record["pid"], record["pids"], record["cpus"]),
+                             (None, workers, run.format_cpu_list(cpus)))
+        self.assertEqual([worker["stopped"] for worker in info["workers"]], [True, True])
+        self.assertNotIn("worker_stopped", info)
+        # Each worker wrote its dump; both are checked.
+        dumps = [f"latency-{pid}.bin" for pid in workers]
+        self.assertEqual(info["trace"], {"records": 4, "dropped": 0, "problems": [], "dumps": [
+            {"path": dump, "records": 2, "dropped": 0, "problems": []} for dump in dumps]})
+        for pid in workers:
+            self.assertIsNone(run.proc_identity(pid))
+
+    def test_sozu_waits_for_every_worker_to_listen(self):
+        os.environ["FAKE_SOZU_MODE"] = "deaf"  # the second worker never listens
+        target = self.sozu_target(self.os_cpus[:1] * 2)
+        with mock.patch.object(run, "PROXY_READY_TIMEOUT_S", 0.5), \
+                self.assertRaisesRegex(BenchError, "sozu has 1 listeners for its 2 workers on 127.0.0.1:\\d+"
+                                                   " after 0.5 s"):
+            target.__enter__()
+        self.assertEqual(target.info["exit_status"], 0)
+        self.assertNotIn("listeners", target.info)
+        self.assertEqual(self.forwarders(), [])
+
+    def test_sozu_refuses_a_listener_that_is_not_a_worker(self):
+        host = self.backend.address[0]
+        target = self.sozu_target()
+        real_free_port = run.free_port
+        strangers = []
+
+        def taken_port(host):  # two others listen on the port too, with SO_REUSEPORT
+            port = real_free_port(host)
+            for _ in range(2):
+                stranger = socket.socket()
+                self.addCleanup(stranger.close)
+                stranger.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                stranger.bind((host, port))
+                stranger.listen()
+                strangers.append(stranger)
+            return port
+
+        # Two or three: the worker may not listen yet.
+        with mock.patch.object(run, "free_port", side_effect=taken_port), \
+                self.assertRaisesRegex(BenchError, f"[23] sockets listen on {host}:\\d+, for 1 sozu workers"):
+            target.__enter__()
+        self.assertEqual(len(strangers), 2)
+        self.assertEqual(self.forwarders(), [])
+
+    def test_one_of_several_sozu_workers_dying_is_reported(self):
+        with self.sozu_target(self.os_cpus[:1] * 2) as target:
+            second = target.worker_pids[1]
+            os.kill(second, signal.SIGKILL)
+            time.sleep(0.3)
+            with self.assertRaisesRegex(BenchError, f"sozu worker {second} is gone"):
+                target.check_alive()
+
+    def test_sozu_that_starts_too_few_or_too_many_workers(self):
+        real_child_pids = run.child_pids
+        target = self.sozu_target(self.os_cpus[:1] * 2)
+        with mock.patch.object(run, "child_pids", side_effect=lambda parent: real_child_pids(parent)[:1]), \
+                mock.patch.object(run, "PROXY_READY_TIMEOUT_S", 0.5), \
+                self.assertRaisesRegex(BenchError, "sozu started 1 of its 2 workers in 0.5 s"):
+            target.__enter__()
+        self.assertEqual(target.info["exit_status"], 0)
+        # A third worker once both real ones run (a pid no process has).
+        target = self.sozu_target(self.os_cpus[:1] * 2, instance="proxies/r2-sozu")
+
+        def one_too_many(parent):
+            real = real_child_pids(parent)
+            return real + [99_999_999] if len(real) == 2 else real
+
+        with mock.patch.object(run, "child_pids", side_effect=one_too_many), \
+                self.assertRaisesRegex(BenchError, r"sozu started 3 workers \(\[\d+, \d+, 99999999\]\),"
+                                                   " configs/sozu.toml asks for 2"):
+            target.__enter__()
+        self.assertEqual(self.forwarders(), [])
 
     def test_sozu_worker_death_is_reported(self):
         with self.sozu_target() as target:
@@ -2382,26 +2746,65 @@ class MainChecksTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.sysfs = Path(self.tmp.name)
+        # setup-host.sh's default isolation on the test bed: cores 1-6.
+        self.cmdline = mock.MagicMock(return_value="BOOT_IMAGE=/vmlinuz ro irqaffinity=0,7-8,15 rcu_nocbs=1-6,9-14")
+        self.lscpu = mock.MagicMock(return_value=LSCPU_5800X3D)
         for patch in (
             mock.patch.object(run, "SYSFS_CPU", self.sysfs),
             mock.patch.object(run.shutil, "which", return_value="/usr/bin/true"),
-            mock.patch.object(run.Recorder, "output", return_value=LSCPU_5800X3D),
+            mock.patch.object(run.Recorder, "output", self.lscpu),
+            mock.patch.object(run, "kernel_cmdline", self.cmdline),
         ):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def dry_run(self, governors: dict[int, str], boost: str) -> str:
+    def dry_run(self, governors: dict[int, str], boost: str, *extra: str) -> str:
         files = {f"cpu{cpu}/cpufreq/scaling_governor": g for cpu, g in governors.items()}
         fake_sysfs(self.sysfs, {**files, "cpufreq/boost": boost})
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            self.assertEqual(run.main(["--rate", "1", "--dry-run"]), 0)
+            self.assertEqual(run.main(["--rate", "1", "--dry-run", *extra]), 0)
         return out.getvalue()
 
     def test_ready_test_bed(self):
         out = self.dry_run({cpu: "performance" for cpu in range(16)}, "0")
+        self.assertIn("cores: os_leading 1, proxy 1, backend 2, client 3", out)
         self.assertIn("cpus: proxy 1, backend 2,3, client 4-6, os 0,7,8,15, idle 9-14", out)
         self.assertNotIn("warning", out)
+
+    def test_multi_worker_layout(self):
+        # The 9950X of PLAN.md §4's multi-worker S1, set up with setup-host.sh --bench-cores 13.
+        self.lscpu.return_value = siblings_apart(16)
+        self.cmdline.return_value = "ro quiet irqaffinity=0,14-16,30-31 rcu_nocbs=1-13,17-29"
+        out = self.dry_run({cpu: "performance" for cpu in range(32)}, "0", "--proxy", "sozu", "--sozu-bin", "/s",
+                           "--proxy-cores", "4", "--backend-cores", "3", "--client-cores", "6")
+        self.assertIn("cores: os_leading 1, proxy 4, backend 3, client 6", out)
+        self.assertIn("cpus: proxy 1-4, backend 5-7, client 8-13, os 0,14-16,30,31, idle 17-29", out)
+        self.assertNotIn("warning", out)
+        # The same split on a host isolated for the default one: refused, or a warning for the smoke test.
+        self.cmdline.return_value = "ro quiet irqaffinity=0,7-16,23-31 rcu_nocbs=1-6,17-22"
+        split = ["--proxy-cores", "4", "--backend-cores", "3", "--client-cores", "6"]
+        with self.assertRaisesRegex(BenchError, "CPUs 7-13 of the split are not among those setup-host.sh isolated"
+                                                r" \(rcu_nocbs=1-6,17-22\): run setup-host.sh --bench-cores 13"):
+            self.dry_run({cpu: "performance" for cpu in range(32)}, "0", *split)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(run.main(["--smoke", "--dry-run", *split]), 0)
+        self.assertIn("warning: CPUs 7-13 of the split are not among those setup-host.sh isolated", out.getvalue())
+        self.assertIn("allowed for the smoke test only", out.getvalue())
+        # The default split fits in any isolation setup-host.sh makes.
+        self.assertNotIn("warning", self.dry_run({cpu: "performance" for cpu in range(32)}, "0"))
+
+    def test_a_host_setup_host_did_not_set_up_only_warns(self):
+        self.cmdline.return_value = "BOOT_IMAGE=/vmlinuz ro quiet splash"
+        out = self.dry_run({cpu: "performance" for cpu in range(16)}, "0")
+        self.assertIn("warning: no rcu_nocbs= CPU list on the kernel command line", out)
+        self.cmdline.return_value = None  # unreadable
+        self.assertIn("warning: no rcu_nocbs=", self.dry_run({cpu: "performance" for cpu in range(16)}, "0"))
+
+    def test_split_too_large_for_the_machine(self):
+        with self.assertRaisesRegex(BenchError, "8 physical cores online; PLAN.md §3 needs at least 9"):
+            self.dry_run({cpu: "performance" for cpu in range(16)}, "0", "--proxy-cores", "2", "--client-cores", "4")
 
     def test_boost_on_only_warns(self):
         out = self.dry_run({cpu: "performance" for cpu in range(16)}, "1")
@@ -2609,6 +3012,8 @@ class MainRunTest(FakeToolsTest):
             mock.patch.object(run.os, "sched_setaffinity", self.setaffinity),
             mock.patch.object(run.resource, "setrlimit"),
             mock.patch.object(run, "STEP_GRACE_S", 5),
+            # A host setup-host.sh did not set up: the split is not checked.
+            mock.patch.object(run, "kernel_cmdline", return_value=None),
         ):
             patch.start()
             self.addCleanup(patch.stop)
@@ -2719,6 +3124,62 @@ class MainRunTest(FakeToolsTest):
             self.assertEqual(header["capacity"], str(run.trace_capacity(20000, 2)))
             self.assertEqual(instance["trace_capacity"], run.trace_capacity(20000, 2))
 
+    def test_several_sozu_workers(self):
+        os.environ.update(FAKE_DOCKER_RUN_S="1.4", FAKE_SOZU_FEATURES="+jemallocator +latency-trace")
+        isolation = mock.patch.object(run, "kernel_cmdline", return_value="ro rcu_nocbs=1-7,9-15")
+        isolation.start()
+        self.addCleanup(isolation.stop)
+        # Two workers on the test bed's cores 1 and 2, the backend's three threads on 3-5,
+        # and oha's two on 6-7; traced, so each worker dumps.
+        split = ["--proxy-cores", "2", "--backend-cores", "3", "--client-cores", "2"]
+        run_dir = self.main(extra=["--duration", "2", "--proxy", "sozu", "--sozu-bin", str(self.sozu), "--trace",
+                                   *split])  # fmt: skip
+        meta = json.loads((run_dir / "run.json").read_text())
+        self.assertEqual(meta["status"], "completed")
+        self.assertEqual(meta["cores"], {"os_leading": 1, "proxy": 2, "backend": 3, "client": 2})
+        self.assertEqual(meta["cpus"], {"proxy": "1,2", "backend": "3-5", "client": "6,7", "os": "0,8",
+                                        "idle": "9-15"})
+        self.assertEqual((meta["backend"]["threads"], meta["environment"]["isolated_cpus"]), (3, "1-7,9-15"))
+        (instance,) = meta["proxy_instances"]
+        workers = [worker["pid"] for worker in instance["workers"]]
+        self.assertEqual([(w["cpu"], w["stopped"]) for w in instance["workers"]], [(1, True), (2, True)])
+        # run.py on the OS CPUs, then each worker, every thread of it, alone on its proxy CPU.
+        self.assertEqual(self.setaffinity.call_args_list,
+                         [mock.call(0, (0, 8))] + [mock.call(tid, (w["cpu"],)) for w in instance["workers"]
+                                                   for tid in w["threads"]])  # fmt: skip
+        rendered = tomllib.loads((run_dir / instance["configs"][0]["path"]).read_text())
+        self.assertEqual(rendered["worker_count"], 2)
+        (step,) = meta["steps"]
+        step_meta = json.loads((run_dir / step / "step.json").read_text())
+        self.assertIn("--worker-threads 2", shlex.join(step_meta["client_args"]))
+        self.assertEqual(step_meta["checks"]["client_cpu"]["limit"], 140.0)
+        self.assertEqual((step_meta["proxy_identity"]["pid"], step_meta["proxy_identity"]["pids"]), (None, workers))
+        # Both workers sampled: their sum, the busiest, and each.
+        cpu = step_meta["cpu"]
+        self.assertEqual(len(cpu["proxy_workers"]), 2)
+        self.assertIsNotNone(cpu["proxy_percent"])
+        self.assertEqual(cpu["proxy_percent_max"], max(w["percent"] for w in cpu["proxy_workers"]))
+        for sample in step_meta["cpu_samples"]:
+            self.assertEqual(sample["proxy_usec"], sample["proxy_usec_w0"] + sample["proxy_usec_w1"])
+        faults = step_meta["checks"]["trace_page_faults"]
+        self.assertEqual(faults["value"], [w["minor_faults"] for w in cpu["proxy_workers"]])
+        # One dump per worker, each checked.
+        dumps = [f"latency-{pid}.bin" for pid in workers]
+        self.assertEqual(step_meta["trace"], {"records": 4, "dropped": 0, "problems": [], "dumps": [
+            {"path": dump, "records": 2, "dropped": 0, "problems": [], "dump": f"{instance['instance']}/{dump}"}
+            for dump in dumps]})  # fmt: skip
+        self.assertTrue(step_meta["checks"]["trace_dump"]["passed"])
+
+    def test_one_of_several_sozu_workers_dying_fails_the_run(self):
+        killed = self.kill_proxy_after_first_step()
+        with self.assertRaisesRegex(BenchError, "^sozu worker \\d+ is gone"):
+            self.main("10", "20", extra=["--proxy", "sozu", "--sozu-bin", str(self.sozu), "--proxy-cores", "2"])
+        (run_dir,) = self.results.iterdir()
+        meta = json.loads((run_dir / "run.json").read_text())
+        self.assertEqual(killed, [meta["proxy_instances"][0]["workers"][1]["pid"]])
+        self.assertRegex(meta["error"], f"^sozu worker {killed[0]} is gone")
+        self.assertEqual(len(meta["steps"]), 1)
+
     def test_trace_refuses_a_sozu_without_the_feature(self):
         with contextlib.redirect_stdout(io.StringIO()), \
                 self.assertRaisesRegex(BenchError, "built without the latency-trace feature"):
@@ -2784,7 +3245,7 @@ class MainRunTest(FakeToolsTest):
 
         def run_step(*args, **kwargs):
             meta = real_run_step(*args, **kwargs)
-            pid = kwargs["proxy_pid"]
+            pid = kwargs["proxy_pids"][-1] if kwargs["proxy_pids"] else None
             if not killed and pid is not None:
                 os.kill(pid, signal.SIGKILL)
                 killed.append(pid)
@@ -2849,6 +3310,10 @@ class MainRunTest(FakeToolsTest):
         self.assertEqual(meta["status"], "completed")
         self.assertEqual(meta["steps"], [step])
         self.assertEqual(meta["cpus"]["client"], "4-6")
+        # PLAN.md §3's split: two backend threads, three oha worker threads.
+        self.assertEqual(meta["cores"], {"os_leading": 1, "proxy": 1, "backend": 2, "client": 3})
+        self.assertEqual(meta["backend"]["threads"], 2)
+        self.assertIsNone(meta["environment"]["isolated_cpus"])
         # The client and the image it ran, pulled or found by its digest.
         (oha_ref,) = {image.reference for image in run.parse_images_lock(run.IMAGES_LOCK.read_text()).values()
                       if image.name == "oha"}

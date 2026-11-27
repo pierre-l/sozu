@@ -11,8 +11,14 @@
 # 1. Installs Docker, git, Python 3, a C toolchain, protoc and rustup with the
 #    repo's pinned Rust toolchain, and adds the benchmark user to the docker group.
 # 2. Splits the CPUs the same way run.py does (`allocate` in run.py): the first
-#    physical core and every core past the seventh go to the OS; cores 1-6
-#    (proxy 1, backend 2, client 3) are the benchmark's, both SMT threads of each.
+#    physical core and every core past the benchmark's go to the OS; cores 1 to N
+#    are the benchmark's, both SMT threads of each. N is `--bench-cores`, 6 by
+#    default: run.py's default split (proxy 1, backend 2, client 3). A larger
+#    split needs as many cores as run.py's --proxy-cores, --backend-cores and
+#    --client-cores add up to: `--bench-cores 13` for 4 Sōzu workers, a 3-thread
+#    backend and 6 oha threads (README.md). run.py refuses a split that does not
+#    fit (it reads `rcu_nocbs=` back from the kernel command line); running this
+#    script again with another N rewrites the settings and the kernel parameters.
 # 3. Keeps other work off the benchmark CPUs with cgroup cpusets, not isolcpus:
 #    - init.scope, system.slice and user.slice (dockerd, sshd, every login) may
 #      only use the OS CPUs;
@@ -37,8 +43,7 @@
 set -euo pipefail
 
 TOOLCHAIN="1.93.1"          # keep in step with the repo's rust-toolchain file
-BENCH_CORES=6               # proxy 1 + backend 2 + client 3 (PLAN.md §3)
-MIN_CORES=$((BENCH_CORES + 1))
+BENCH_CORES=6               # proxy 1 + backend 2 + client 3 (PLAN.md §3); --bench-cores
 
 PREFIX="bench-latency"
 SLICE="bench.slice"
@@ -62,6 +67,9 @@ usage() {
   cat <<'EOF'
 
 Options:
+  --bench-cores N             physical cores 1 to N for the benchmark (default: 6, run.py's
+                              default split); at least run.py's --proxy-cores + --backend-cores
+                              + --client-cores
   --user NAME                 user who runs the benchmark (default: the sudo caller, else root)
   --toolchain VERSION         Rust toolchain to install (default: 1.93.1)
   --max-cstate-latency US     disable idle states with an exit latency above US microseconds
@@ -74,6 +82,7 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --bench-cores) BENCH_CORES="${2-}"; shift $(( $# > 1 ? 2 : 1 )) ;;
     --user) BENCH_USER="$2"; shift 2 ;;
     --toolchain) TOOLCHAIN="$2"; shift 2 ;;
     --max-cstate-latency) MAX_CSTATE_LATENCY_US="$2"; shift 2 ;;
@@ -91,6 +100,11 @@ if [[ -n "$MAX_CSTATE_LATENCY_US" && ! "$MAX_CSTATE_LATENCY_US" =~ ^[0-9]+$ ]]; 
   echo "setup-host.sh: --max-cstate-latency takes a whole number of microseconds" >&2
   exit 2
 fi
+if [[ ! "$BENCH_CORES" =~ ^[1-9][0-9]*$ ]]; then
+  echo "setup-host.sh: --bench-cores takes a whole number of cores, at least 1" >&2
+  exit 2
+fi
+MIN_CORES=$((BENCH_CORES + 1))  # the OS keeps core 0
 
 log() { printf '==> %s\n' "$*"; }
 die() { printf 'setup-host.sh: %s\n' "$*" >&2; exit 1; }
@@ -117,8 +131,9 @@ write_file() {
 
 # --------------------------------------------------------------------------
 # CPU split, the same rule as `allocate` in run.py: physical cores keyed by
-# (socket, core), ordered by their lowest CPU number; core 0 and cores past
-# the seventh go to the OS, cores 1-6 to the benchmark.
+# (socket, core), ordered by their lowest CPU number; core 0 and the cores
+# past the first BENCH_CORES + 1 go to the OS, cores 1 to BENCH_CORES to the
+# benchmark.
 
 compress_list() {  # "0 1 2 5 7 8" -> "0-2,5,7-8"
   tr ' ' '\n' | sort -n | awk '
@@ -150,7 +165,7 @@ split_cpus() {
 
 check() {
   split_cpus
-  echo "cores: $CORE_COUNT physical; benchmark CPUs $BENCH_CPUS, OS CPUs $OS_CPUS"
+  echo "cores: $CORE_COUNT physical; with --bench-cores $BENCH_CORES, benchmark CPUs $BENCH_CPUS, OS CPUs $OS_CPUS"
   echo "kernel: $(uname -r)"
   echo "cmdline: $(cat /proc/cmdline)"
   local gov
@@ -419,14 +434,18 @@ EOF
 
   log "kernel parameters: irqaffinity=$OS_CPUS rcu_nocbs=$BENCH_CPUS"
   if [[ -d /etc/default/grub.d ]] || command -v update-grub >/dev/null; then
+    # The drop-in is rewritten whole, never appended to, and its line extends the
+    # distribution's own GRUB_CMDLINE_LINUX_DEFAULT: a run with another
+    # --bench-cores replaces the parameters of the previous one.
     write_file "$GRUB_DROPIN" 0644 <<EOF
-# Written by bench/latency/setup-host.sh: device interrupts on the OS CPUs,
-# RCU callbacks off the benchmark CPUs.
+# Written by bench/latency/setup-host.sh (--bench-cores $BENCH_CORES): device
+# interrupts on the OS CPUs, RCU callbacks off the benchmark CPUs.
 GRUB_CMDLINE_LINUX_DEFAULT="\$GRUB_CMDLINE_LINUX_DEFAULT irqaffinity=$OS_CPUS rcu_nocbs=$BENCH_CPUS"
 EOF
     run update-grub
     if [[ "$MODE" == "apply" ]]; then
-      grep -q "irqaffinity=$OS_CPUS rcu_nocbs=$BENCH_CPUS" "$GRUB_CFG" \
+      # Whole parameters: rcu_nocbs=1-6 must not match a stale rcu_nocbs=1-6,17-22.
+      grep -Eq -- "[[:space:]]irqaffinity=$OS_CPUS rcu_nocbs=$BENCH_CPUS([[:space:]]|\$)" "$GRUB_CFG" \
         || die "the kernel parameters are not in $GRUB_CFG: another GRUB drop-in or setting overrides $GRUB_DROPIN"
     fi
   else
@@ -450,7 +469,7 @@ apply() {
   if [[ "$MODE" == "apply" && $EUID -ne 0 ]]; then die "run it as root (sudo), or with --dry-run or --check"; fi
   [[ -d /sys/fs/cgroup/system.slice || "$MODE" == "dry-run" ]] || die "needs cgroup v2 with systemd"
   split_cpus
-  log "$CORE_COUNT physical cores: benchmark CPUs $BENCH_CPUS (proxy, backend, client), OS CPUs $OS_CPUS"
+  log "$CORE_COUNT physical cores: benchmark CPUs $BENCH_CPUS (cores 1-$BENCH_CORES: proxy, backend, client), OS CPUs $OS_CPUS"
 
   (( INSTALL_PACKAGES )) && install_packages
   configure_cpusets
@@ -469,6 +488,9 @@ and on every boot. After the reboot:
   ./setup-host.sh --check                       # verify
   cd <repo>/bench/latency
   bench-run python3 -I run.py --rate 50000      # run.py and its backend in $SLICE
+
+run.py's --proxy-cores, --backend-cores and --client-cores must add up to at most
+$BENCH_CORES (--bench-cores); it refuses a split outside the isolated CPUs.
 
 Containers go to $SLICE on their own. Anything started outside bench-run stays on
 the OS CPUs ($OS_CPUS), including run.py, whose backend then cannot be pinned.

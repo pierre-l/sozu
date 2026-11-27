@@ -5,9 +5,10 @@
 # port is dynamic), writes the result to the run directory and records its
 # SHA-256 with the results. Everything else is fixed here.
 #
-# run.py starts the main process with taskset on the OS CPUs and moves the
-# worker, every thread of it, to the proxy CPU before the first timed step,
-# so that the main process (idle once the worker runs) never competes with it.
+# run.py starts the main process with taskset on the OS CPUs and moves each
+# worker, every thread of it, to a proxy CPU of its own before the first timed
+# step, so that the main process (idle once the workers run) never competes
+# with them.
 
 # A temporary directory, never the repository: a unix socket path is limited
 # to 108 bytes.
@@ -21,9 +22,10 @@ command_socket = "${command_socket}"
 log_level = "warn"
 log_target = "stdout"
 
-# One worker (PLAN.md §3). A crashed worker is not restarted: run.py checks
-# after every step that the worker it pinned is still the one running.
-worker_count = 1
+# One worker per proxy core (run.py --proxy-cores, default 1, PLAN.md §3).
+# A crashed worker is not restarted: run.py checks after every step that the
+# workers it pinned are still the ones running.
+worker_count = ${worker_count}
 worker_automatic_restart = false
 # run.py pins the processes itself: this option would put the main process on
 # CPU 0 and the worker on CPU 1, whatever the CPU split.
